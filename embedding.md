@@ -226,6 +226,12 @@ environment overrides are separate from the worker's host environment.
 Unlisted inherited descriptors are closed before the worker begins storage
 operations. Arguments are passed directly to `exec`, never through a shell.
 
+For a managed launch, set `shroot_launch_options.network` to `"none"`,
+`"bridge"` or `"routed"`. Add `SHROOT_PACKET_NETWORK` to `flags` to select
+[`--network-stack packet`](networking.md#tunnels-and-packet-observation).
+Leaving the bit clear selects automatic transport. The bit is invalid with
+native host networking; it never changes port publication or privileges.
+
 `shroot_launch_options.owner_fds` supplies optional opaque lifetime resources.
 Submission duplicates them without changing the caller's descriptors or flags;
 the supervisor retains its copies until the guest tree ends. They are neither

@@ -23,14 +23,17 @@ struct md_network_family_config {
  * network byte order; parsing is shared with the freestanding runner. */
 struct md_network_profile {
     enum md_network_policy policy;
-    unsigned selected, auto_publish, count, dns_count;
+    unsigned selected, stack_selected, packet_mode, auto_publish, count, dns_count;
     struct md_network_public_port ports[MD_NETWORK_PUBLICATIONS_MAX];
     const char *dns[MD_NETWORK_DNS_MAX];
     struct md_network_family_options families[2];
 };
 int md_network_profile_option(const char *);
 int md_network_profile_add(struct md_network_profile *, const char *, const char *);
-int md_network_profile_validate(const struct md_network_profile *);
+int md_network_profile_check(const struct md_network_profile *,const char **reason);
+static inline int md_network_profile_validate(const struct md_network_profile *p) {
+    return md_network_profile_check(p,0);
+}
 int md_network_profile_family(const struct md_network_profile *,unsigned,struct md_network_family_config *);
 unsigned md_network_profile_arguments(const struct md_network_profile *, char **);
 int md_network_profile_ipv4(const char *, uint32_t *);

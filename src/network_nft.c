@@ -201,6 +201,7 @@ long md_network_nft(struct md_network_namespace *n,const struct md_identity *ide
             next=md_network_filter_copy(n->filter);
             if (!next) { error=-ENOMEM; break; }
             next->generation=md_network_filter_next_generation(n->filter);
+            next->packet_mode=n->fabric->packet_mode;
             error=md_network_message_done(&out,h,port,0,0,capped);
             if (error) break;
             continue;

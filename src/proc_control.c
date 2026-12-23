@@ -220,14 +220,6 @@ long md_proc_control_call(long nr, const unsigned long *a, int kind) {
 #ifdef MD_USE_LIBC
     (void)nr; (void)a; (void)kind; return MD_CALL_NATIVE;
 #else
-    if (nr==SYS_mmap) {
-        long memory=md_adapter_buffer_take();
-        if (memory<0) return memory;
-        long result=md_guest_buffer_control(MD_BUFFER_CONTROL_MAP,0,0);
-        if (!result) result=md_guest_buffer_control(MD_BUFFER_MEMORY_MAP,0,0);
-        long released=md_adapter_buffer_release();
-        return result<0 ? result : released<0 ? released : result;
-    }
     if (nr==SYS_ioctl) {
         if (!md_proc_file_namespace((enum md_proc_file_kind)kind)) {
             struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_CONTROL_IOCTL_LAYOUT,0,0);

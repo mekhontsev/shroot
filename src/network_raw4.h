@@ -10,7 +10,7 @@ struct md_network_raw4 {
     struct md_network_raw4 *next;
     struct md_network_namespace *space;
     int peer, protocol, connected, bound, overflow;
-    int header, broadcast, info, receive_ttl, timestamp, ttl, tos;
+    int header, broadcast, info, receive_ttl, ttl, tos;
     uint32_t local, remote;
     struct md_network_device device;
 };

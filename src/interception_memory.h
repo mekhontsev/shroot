@@ -100,12 +100,19 @@ struct md_memory_backing;
 struct md_memory_file_range;
 enum md_mapping_operation { MD_MAPPING_MAP, MD_MAPPING_UNMAP, MD_MAPPING_REMAP };
 enum { MD_MAPPING_NOEXEC=1, MD_MAPPING_NOWRITE=2 };
+/* A provider mapping has a lifetime distinct from both the descriptor and
+ * the source used to establish the mapping. Owned on the supervisor thread. */
+struct md_mapping_lease {
+    unsigned references;
+    void (*destroy)(struct md_mapping_lease *);
+};
 struct md_mapping_change {
     enum md_mapping_operation operation;
     uintptr_t address;
     size_t length, new_length;
     unsigned flags;
     int restrictions, prepared;
+    struct md_mapping_lease *lease;
     struct md_memory_backing *backing;
     uint64_t offset;
     struct md_memory_file_range *moving;

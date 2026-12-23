@@ -5,6 +5,7 @@
 #include "lwip/ip.h"
 #include <errno.h>
 #include <linux/if.h>
+#include <linux/netfilter.h>
 #include <stdlib.h>
 #include <sys/epoll.h>
 #include <unistd.h>
@@ -14,6 +15,16 @@ struct md_stack_listener {
     struct md_stack_listener *next;
     struct tcp_pcb *pcb;
     struct md_stack_interface *interface;
+};
+/* The passive PCB owns admission until the final ACK. Only a real socket
+ * boundary needs an upstream FD; managed peers already have a listener. */
+struct md_stack_admission {
+    struct md_network_flow_path path;
+    struct md_stack_interface *interface;
+    struct tcp_pcb *pcb;
+    struct md_network_event_source *watch;
+    struct md_network_fabric *reservation;
+    int native, upstream;
 };
 struct md_stack_channel {
     struct md_stack_channel *next, **previous;
@@ -25,12 +36,38 @@ struct md_stack_channel {
     size_t queued, packets;
     int fd, result, write_closed, read_closed, blocked;
     void *policy_context;
+    struct md_network_flow_path *path;
     unsigned policy_direction;
-    int (*check_policy)(void *,unsigned,size_t,struct md_network_rejection *);
+    md_stack_policy check_policy;
 };
 void md_network_stack_set_policy(struct md_stack_channel *c,void *context,unsigned direction,
-        int (*check)(void *,unsigned,size_t,struct md_network_rejection *)) {
-    if(c) { c->policy_context=context; c->policy_direction=direction; c->check_policy=check; }
+        md_stack_policy check,struct md_network_flow_path *path) {
+    if(c) { c->path=path; c->policy_context=context; c->policy_direction=direction; c->check_policy=check; }
+}
+static int active_open(const struct md_network_flow_path *path) {
+    return path->native_ingress || path->steps[0].hook==NF_INET_LOCAL_OUT;
+}
+const struct md_network_flow_path *md_network_stack_publication(struct md_network_namespace *n,
+        unsigned input,const struct md_filter_packet *p,unsigned reverse) {
+    struct md_stack_interface *i=n->stack ? md_stack_edge(n->stack,input) : NULL;
+    for(struct md_stack_channel *c=i ? i->channels : NULL;c;c=c->next)
+        if(c->path && c->path->native_ingress && (c->tcp || c->udp)
+                && md_network_tuple_matches(p,&c->path->original,reverse)) return c->path;
+    return NULL;
+}
+static void forget_path(u8_t id,void *data) {
+    (void)id;
+    struct md_stack_admission *a=data;
+    if(!a) return;
+    md_network_event_remove(a->watch);
+    if(a->upstream>=0) close(a->upstream);
+    if(a->reservation) --a->reservation->pending_streams;
+    md_lwip_free(a);
+}
+static const struct tcp_ext_arg_callbacks retained_path={.destroy=forget_path};
+static void retain_path(struct tcp_pcb *pcb,u8_t id,struct md_stack_admission *path) {
+    tcp_ext_arg_set_callbacks(pcb,id,&retained_path);
+    tcp_ext_arg_set(pcb,id,path);
 }
 static void fail(struct md_stack_channel *c,int error) {
     if(!c->source) return;
@@ -62,19 +99,30 @@ static struct tcp_pcb *release_tcp(struct md_stack_channel *c) {
 static void finish_half_close(struct md_stack_channel *c) {
     /* Once both FINs are admitted, lwIP owns the closing handshake and
      * TIME_WAIT. Queued carrier payload retains its own pbuf references. */
-    if(c->write_closed && c->read_closed) release_tcp(c);
+    if(!c->write_closed || !c->read_closed) return;
+    struct tcp_pcb *pcb=release_tcp(c);
+    if(c->path && c->path->packet_policy) {
+        struct md_stack_admission *closing=md_lwip_malloc(sizeof(*closing));
+        if(closing) {
+            *closing=(struct md_stack_admission){.path=*c->path,.upstream=-1};
+            retain_path(pcb,c->interface->owner->syn_slot,closing);
+        }
+    }
 }
 /* The relay owns the result until close. Only a live interface owns the
  * transport. Detach outside its callbacks, before lwIP removes the netif. */
 static void detach(struct md_stack_channel *c,int error) {
     if(error) fail(c,error);
     else md_network_event_remove(c->source);
-    *c->previous=c->next;
-    if(c->next) c->next->previous=c->previous;
     if(c->tcp) {
         /* Don't emit a reset on a retired route or in reply to ICMP. */
-        tcp_abandon(release_tcp(c),!error);
+        struct tcp_pcb *pcb=c->tcp;
+        tcp_arg(pcb,NULL); tcp_err(pcb,NULL);
+        tcp_abandon(pcb,!error);
+        c->tcp=NULL;
     }
+    *c->previous=c->next;
+    if(c->next) c->next->previous=c->previous;
     if(c->udp) udp_remove(c->udp);
     while(c->head) { struct received *q=c->head; c->head=q->next; pbuf_free(q->packet); free(q); }
     close(c->fd);
@@ -235,11 +283,13 @@ void md_network_stack_nat_ports(struct md_network_namespace *n,const struct md_f
             ports->used[pcb->local_port/64]|=UINT64_C(1)<<(pcb->local_port%64);
     md_lwip_leave(previous);
 }
-int md_network_stack_connect(struct md_network_fabric *fabric,const struct md_network_flow_path *path,
+int md_network_stack_connect(struct md_network_fabric *fabric,struct md_network_flow_path *path,
         int type,struct md_stack_channel **out) {
     *out=NULL;
     struct md_network_namespace *n=md_network_space_find(fabric,path->packet_space);
-    struct md_stack_interface *i=n && n->stack ? md_stack_interface(n->stack,path->packet_output) : NULL;
+    if(!n || !n->stack) return -ENETUNREACH;
+    struct md_stack_interface *i=path->native_ingress ? md_stack_edge(n->stack,path->packet_output)
+        : md_stack_interface(n->stack,path->packet_output);
     if(!i || !(i->netif.flags&NETIF_FLAG_UP)) return -ENETUNREACH;
     int peer;
     struct md_stack_channel *c=new_channel(i,type,&peer); if(!c) return peer;
@@ -248,6 +298,7 @@ int md_network_stack_connect(struct md_network_fabric *fabric,const struct md_ne
     ip_addr_t local=md_stack_ip(path->translated.source),remote=md_stack_ip(path->translated.destination);
     if(IP_IS_V6(&local)) ip6_addr_assign_zone(ip_2_ip6(&local),IP6_UNICAST,&i->netif);
     if(IP_IS_V6(&remote)) ip6_addr_assign_zone(ip_2_ip6(&remote),IP6_UNICAST,&i->netif);
+    if(path->packet_policy && active_open(path)) c->path=path;
     if(type==SOCK_STREAM) {
         c->tcp=tcp_new_ip_type(IP_GET_TYPE(&local));
         if(!c->tcp) error=-ENOMEM;
@@ -269,6 +320,55 @@ int md_network_stack_connect(struct md_network_fabric *fabric,const struct md_ne
     if(error) { close(peer); md_network_stack_close(c); return error; }
     *out=c; return peer;
 }
+int md_stack_defer_synack(struct tcp_pcb *pcb) {
+    if(!pcb->listener) return 0;
+    struct md_network_stack *s=pcb->listener->callback_arg;
+    struct md_stack_admission *a=tcp_ext_arg_get(pcb,s->syn_slot);
+    return a && a->watch;
+}
+static void upstream_ready(void *context,uint32_t events) {
+    (void)events;
+    struct md_stack_admission *a=context;
+    struct md_network_stack *s=a->interface->owner;
+    struct md_lwip_context *previous=md_lwip_enter(s->context);
+    md_network_event_remove(a->watch); a->watch=NULL;
+    int error=0;
+    socklen_t size=sizeof(error);
+    if(getsockopt(a->upstream,SOL_SOCKET,SO_ERROR,&error,&size) || error) {
+        struct tcp_pcb *pcb=a->pcb;
+        tcp_rst_netif(&a->interface->netif,0,pcb->rcv_nxt,&pcb->local_ip,&pcb->remote_ip,
+            pcb->local_port,pcb->remote_port);
+        tcp_abandon(pcb,0);
+    } else tcp_output(a->pcb);
+    md_stack_arm(s);
+    md_lwip_leave(previous);
+}
+/* The SYN's policy path lives with the embryonic PCB, including retries.
+ * lwIP destroys it on abort; successful accept transfers it to the relay. */
+static err_t passive_open(u8_t id,struct tcp_pcb_listen *listener,struct tcp_pcb *pcb) {
+    struct md_network_stack *s=listener->callback_arg;
+    if(!s->opening) return ERR_ABRT;
+    if(s->space->fabric->pending_streams>=MD_NETWORK_FORWARD_TCP_LIMIT) return ERR_ABRT;
+    struct md_stack_admission *a=s->opening;
+    a->reservation=s->space->fabric;
+    ++a->reservation->pending_streams;
+    retain_path(pcb,id,a);
+    s->opening=NULL;
+    if(a->native) {
+        int pending;
+        a->upstream=md_network_forward_upstream(&a->path,&pending);
+        if(a->upstream<0) {
+            tcp_rst_netif(&a->interface->netif,0,pcb->rcv_nxt,&pcb->local_ip,&pcb->remote_ip,
+                pcb->local_port,pcb->remote_port);
+            return ERR_ABRT;
+        }
+        a->pcb=pcb;
+        if(pending && md_network_event_add(s->space->fabric,a->upstream,EPOLLOUT,upstream_ready,a,&a->watch))
+            return ERR_ABRT;
+    }
+    return ERR_OK;
+}
+static const struct tcp_ext_arg_callbacks admission={.passive_open=passive_open};
 static err_t accept_packet(void *context,struct tcp_pcb *pcb,err_t status) {
     struct md_network_stack *s=context;
     if(!pcb) return status;
@@ -278,56 +378,128 @@ static err_t accept_packet(void *context,struct tcp_pcb *pcb,err_t status) {
     struct md_stack_channel *c=new_channel(i,SOCK_STREAM,&peer);
     if(!c) { tcp_abort(pcb); return ERR_ABRT; }
     attach_tcp(c,pcb);
-    struct md_filter_packet p={.source=md_stack_address(&pcb->remote_ip),.destination=md_stack_address(&pcb->local_ip),
-        .source_port=htons(pcb->remote_port),.destination_port=htons(pcb->local_port),.protocol=IPPROTO_TCP,.state=8};
-    int error=md_network_forward_packet(s->space,i->index,SOCK_STREAM,&p,peer,c);
+    struct md_network_flow_path legacy,*path=&legacy;
+    struct md_stack_admission *a=NULL;
+    int error=0;
+    if(s->space->fabric->packet_mode) {
+        a=tcp_ext_arg_get(pcb,s->syn_slot);
+        tcp_ext_arg_set(pcb,s->syn_slot,NULL);
+        if(!a || a->watch) error=-ENETUNREACH;
+        else path=&a->path;
+    } else {
+        struct md_filter_packet p={.source=md_stack_address(&pcb->remote_ip),.destination=md_stack_address(&pcb->local_ip),
+            .source_port=htons(pcb->remote_port),.destination_port=htons(pcb->local_port),.protocol=IPPROTO_TCP,.state=8};
+        error=md_network_flow_route(s->space,&p,1,i->index,path);
+    }
+    if(!error) error=md_network_forward_packet(s->space,SOCK_STREAM,path,peer,c,a ? &a->upstream : NULL);
+    forget_path(s->syn_slot,a);
     if(error) { close(peer); md_network_stack_close(c); return ERR_ABRT; }
     interests(c); return ERR_OK;
 }
-int md_stack_channel_input(struct md_stack_interface *i,struct pbuf *buffer,const struct md_stack_transport *t) {
+static int matches_tcp(const struct tcp_pcb *pcb,const ip_addr_t *local,const ip_addr_t *remote,
+        u16_t port,u16_t remote_port) {
+    return pcb && pcb->local_port==port && pcb->remote_port==remote_port
+        && ip_addr_cmp_zoneless(&pcb->local_ip,local) && ip_addr_cmp_zoneless(&pcb->remote_ip,remote);
+}
+static int channel_policy(struct md_stack_interface *i,const ip_addr_t *local,const ip_addr_t *remote,
+        u16_t port,u16_t remote_port,unsigned protocol,unsigned output,const struct md_filter_wire *wire,
+        size_t bytes,struct md_network_rejection *rejection,int *found) {
+    struct md_network_stack *s=i->owner;
+    *found=1;
+    for(struct md_stack_channel *c=i->channels;c;c=c->next) {
+        int matches=protocol==IPPROTO_UDP
+            ? c->udp && c->udp->local_port==port && c->udp->remote_port==remote_port
+                && ip_addr_cmp_zoneless(&c->udp->local_ip,local) && ip_addr_cmp_zoneless(&c->udp->remote_ip,remote)
+            : matches_tcp(c->tcp,local,remote,port,remote_port);
+        if(!matches) continue;
+        if(c->path && !c->check_policy) {
+            int error=md_network_flow_wire(s->space->fabric,c->path,!output,wire,NULL);
+            *rejection=c->path->rejection[!output];
+            return error;
+        }
+        return c->check_policy ? c->check_policy(c->policy_context,c->policy_direction^output,wire,bytes,rejection) : 0;
+    }
+    if(wire && protocol==IPPROTO_TCP) {
+        struct tcp_pcb *lists[]={tcp_active_pcbs,tcp_tw_pcbs};
+        for(unsigned k=0;k<2;++k) for(struct tcp_pcb *pcb=lists[k];pcb;pcb=pcb->next) {
+            if(pcb->netif_idx!=netif_get_index(&i->netif)
+                    || !matches_tcp(pcb,local,remote,port,remote_port)) continue;
+            struct md_stack_admission *a=tcp_ext_arg_get(pcb,s->syn_slot);
+            if(!a) break;
+            struct md_network_flow_path *path=&a->path;
+            unsigned reverse=output^active_open(path);
+            int error=md_network_flow_wire(s->space->fabric,path,reverse,wire,NULL);
+            *rejection=path->rejection[reverse];
+            return error;
+        }
+    }
+    *found=0;
+    return 0;
+}
+int md_stack_channel_output(struct md_stack_interface *i,struct md_filter_packet *tuple,const struct md_filter_wire *wire) {
+    ip_addr_t local=md_stack_ip(tuple->source),remote=md_stack_ip(tuple->destination);
+    int found;
+    int error=channel_policy(i,&local,&remote,ntohs(tuple->source_port),ntohs(tuple->destination_port),
+        tuple->protocol,1,wire,0,&tuple->rejection,&found);
+    if(found) return error;
+    struct md_network_namespace *n=i->owner->space;
+    struct md_network_interface *link=md_network_interface_find(n,i->index,NULL);
+    return link ? md_network_flow_packet_policy(n,link,tuple,0,wire->length-wire->header) : -ENODEV;
+}
+int md_stack_channel_input(struct md_stack_interface *i,struct pbuf *buffer,const struct md_stack_transport *t,
+        const struct md_filter_wire *wire) {
     struct md_network_stack *s=i->owner;
     unsigned protocol=t->protocol;
     ip_addr_t local=*ip_current_dest_addr(),remote=*ip_current_src_addr();
     u16_t port=ntohs(t->destination_port),remote_port=ntohs(t->source_port);
-    for(struct md_stack_channel *c=i->channels;c;c=c->next) {
-        int matches=protocol==IPPROTO_UDP
-            ? c->udp && c->udp->local_port==port && c->udp->remote_port==remote_port
-                && ip_addr_cmp(&c->udp->local_ip,&local) && ip_addr_cmp(&c->udp->remote_ip,&remote)
-            : c->tcp && c->tcp->local_port==port && c->tcp->remote_port==remote_port
-                && ip_addr_cmp(&c->tcp->local_ip,&local) && ip_addr_cmp(&c->tcp->remote_ip,&remote);
-        if(!matches) continue;
-        struct md_network_rejection rejection={0};
-        if(c->check_policy && c->check_policy(c->policy_context,c->policy_direction,t->payload,&rejection)) {
-            md_stack_packet_reject(i,buffer,protocol,rejection);
-            pbuf_free(buffer); return 1;
-        }
-        return 0;
+    struct md_network_rejection rejection={0};
+    int found;
+    int error=channel_policy(i,&local,&remote,port,remote_port,protocol,0,wire,t->payload,&rejection,&found);
+    if(error) {
+        md_stack_packet_reject(i,buffer,protocol,rejection);
+        pbuf_free(buffer); return 1;
     }
-    if(protocol==IPPROTO_TCP && (t->tcp_flags&0x12)!=0x02) return 0;
-    struct md_filter_packet p={.source=md_stack_address(&remote),.destination=md_stack_address(&local),
-        .source_port=t->source_port,.destination_port=t->destination_port,.protocol=protocol,.state=8};
+    if(found) return 0;
+    int open=protocol!=IPPROTO_TCP || (t->tcp_flags&0x12)==0x02;
+    if(!open && !wire) return 0;
+    struct md_filter_packet translated={.source=md_stack_address(&remote),.destination=md_stack_address(&local),
+        .source_port=t->source_port,.destination_port=t->destination_port,.protocol=protocol,.state=open ? 8 : 2,.wire=wire};
     struct md_network_flow_path path;
-    struct md_filter_packet translated=p;
     int type=protocol==IPPROTO_TCP ? SOCK_STREAM : SOCK_DGRAM;
-    int error=md_network_flow_route(s->space,&translated,1,i->index,&path);
+    if(i->edge) {
+        /* The guest sender already owns this path's hooks and conntrack.
+         * Terminate only its admitted transport at the native boundary. */
+        translated.wire=NULL;
+        path=(struct md_network_flow_path){.original=translated,.translated=translated,
+            .packet_policy=1,.wire_seen=1,.generation=s->space->fabric->policy_generation};
+    } else error=md_network_forward_ingress(s->space,i->index,&translated,&path);
+    if(error>0) { pbuf_free(buffer); return 1; }
     struct md_inet_address target;
-    if(!error) error=md_network_endpoint_resolve(s->space->fabric,&path,type,&target,NULL);
+    const void *receiver=NULL;
+    if(!error && open && type==SOCK_STREAM) error=md_network_endpoint_resolve(s->space->fabric,&path,type,&target,&receiver);
     if(error) {
         if(translated.rejection.type) {
             md_stack_packet_reject(i,buffer,protocol,translated.rejection);
             pbuf_free(buffer); return 1;
         }
-        if(error==-EACCES) { pbuf_free(buffer); return 1; }
+        if(error==-EACCES || (wire && error!=-ECONNREFUSED)) { pbuf_free(buffer); return 1; }
         return 0;
     }
+    if(!open) return 0;
     if(type==SOCK_DGRAM) {
         int peer;
         struct md_stack_channel *c=new_channel(i,type,&peer); if(!c) return 0;
         error=attach_udp(c,&local,port,&remote,remote_port);
-        if(!error) error=md_network_forward_packet(s->space,i->index,type,&p,peer,c);
+        if(!error) error=md_network_forward_packet(s->space,type,&path,peer,c,NULL);
         if(error) { close(peer); md_network_stack_close(c); }
         else interests(c);
     } else {
+        if(wire) {
+            s->opening=md_lwip_malloc(sizeof(*s->opening));
+            if(!s->opening) { pbuf_free(buffer); return 1; }
+            *s->opening=(struct md_stack_admission){.path=path,.interface=i,.upstream=-1,
+                .native=!receiver && !path.packet_space};
+        }
         unsigned count=0;
         struct md_stack_listener **oldest=&s->listeners;
         for(struct md_stack_listener **at=&s->listeners;*at;at=&(*at)->next) {
@@ -353,6 +525,7 @@ int md_stack_channel_input(struct md_stack_interface *i,struct pbuf *buffer,cons
         struct tcp_pcb *listener=result ? NULL : tcp_listen_with_backlog_and_err(pcb,32,&result);
         if(!listener) { tcp_abort(pcb); free(l); return 0; }
         tcp_arg(listener,s); tcp_accept(listener,accept_packet);
+        if(wire) tcp_ext_arg_set_callbacks(listener,s->syn_slot,&admission);
         *l=(struct md_stack_listener){.next=s->listeners,.pcb=listener,.interface=i};
         s->listeners=l;
     }
@@ -368,12 +541,24 @@ void md_network_stack_close(struct md_stack_channel *c) {
     }
     free(c);
 }
+static void cancel_openings(struct md_network_stack *s,struct md_stack_interface *i) {
+    if(!s->context || !s->context->defer_synack) return;
+    struct md_lwip_context *previous=md_lwip_enter(s->context);
+    for(struct tcp_pcb *pcb=tcp_active_pcbs,*next;pcb;pcb=next) {
+        next=pcb->next;
+        if(pcb->state==SYN_RCVD && (!i || pcb->netif_idx==netif_get_index(&i->netif)))
+            tcp_abandon(pcb,0);
+    }
+    md_lwip_leave(previous);
+}
 void md_stack_channels_retire(struct md_network_stack *s) {
+    cancel_openings(s,NULL);
     for(struct md_stack_interface *i=s->interfaces;i;i=i->next)
         while(i->channels) md_network_stack_close(i->channels);
     while(s->listeners) { struct md_stack_listener *l=s->listeners; s->listeners=l->next; free(l); }
 }
 void md_stack_channels_unlink(struct md_stack_interface *i) {
+    cancel_openings(i->owner,i);
     while(i->channels) detach(i->channels,-ENETUNREACH);
     struct md_stack_listener **at=&i->owner->listeners;
     while(*at) {

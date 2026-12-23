@@ -34,7 +34,7 @@ struct md_network_nexthop { uint32_t id, interface, flags, protocol; struct md_i
 struct md_network_rule {
     struct md_ip_address source, destination;
     uint32_t priority, table, mark, mask, flags;
-    unsigned source_prefix, destination_prefix, action, protocol;
+    unsigned source_prefix, destination_prefix, min_prefix, action, protocol;
 };
 enum { MD_NETWORK_MAX_ADDRESSES=16, MD_NETWORK_MAX_ROUTES=256, MD_NETWORK_MAX_RULES=128 };
 struct md_network_interface {
@@ -65,6 +65,8 @@ struct md_network_fabric {
     struct md_network_namespace *spaces;
     struct md_network_endpoint *endpoints;
     int endpoints_enabled;
+    int packet_mode;
+    unsigned pending_streams;
     const char *loopback_parent;
     int loopback_directory; /* Owned directory fd + 1, allocated on first private bind. */
     uint64_t link_generation, policy_generation, endpoint_generation;
@@ -109,7 +111,8 @@ struct md_network_namespace {
 };
 struct md_network_log_subscription {
     uint16_t group;
-    uint8_t metadata;
+    uint8_t mode;
+    uint32_t range;
 };
 /* Weak listeners are removed under the fabric lock before final FD release.
  * Only committed topology changes are broadcast. Delivery never blocks. */
@@ -183,7 +186,8 @@ int md_network_interface_move(struct md_network_namespace *,unsigned,struct md_n
 int md_network_bridge_forward(const struct md_network_interface *ingress,const struct md_network_interface *egress);
 struct md_network_namespace *md_network_interface_owner(struct md_network_fabric *,unsigned);
 struct md_network_interface *md_network_route_lookup(struct md_network_namespace *,struct md_ip_address,unsigned,struct md_network_route_entry *);
-struct md_network_interface *md_network_route_table(struct md_network_namespace *,struct md_ip_address,unsigned,uint32_t,struct md_network_route_entry *);
+struct md_network_interface *md_network_route_table(struct md_network_namespace *,struct md_ip_address,unsigned,uint32_t,
+        unsigned min_prefix,struct md_network_route_entry *);
 static inline struct md_network_interface *md_network_route_find(struct md_network_namespace *n,
         struct md_ip_address ip,struct md_network_route_entry *route) {
     return md_network_route_lookup(n,ip,0,route);

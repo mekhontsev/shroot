@@ -284,6 +284,7 @@ struct supervisor_control_state {
     int done;
     long result;
     int mapping_fd;
+    struct md_fd_object *map_object;
 };
 
 struct supervisor_close_state {

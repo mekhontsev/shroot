@@ -23,6 +23,10 @@ int md_network_rule_reply(struct md_network_message *out,const struct nlmsghdr *
     if (!error) error=md_network_message_attribute(out,FRA_PROTOCOL,&protocol,1);
     if (!error && r->priority) error=md_network_message_attribute(out,FRA_PRIORITY,&r->priority,4);
     if (!error) error=md_network_message_attribute(out,FRA_TABLE,&r->table,4);
+    /* Linux's disabled threshold is UINT32_MAX; a zero-initialized rule
+     * admits all prefixes, including the default route. */
+    uint32_t suppress=r->min_prefix-1U;
+    if (!error) error=md_network_message_attribute(out,FRA_SUPPRESS_PREFIXLEN,&suppress,4);
     if (!error && r->mask) error=md_network_message_attribute(out,FRA_FWMARK,&r->mark,4);
     if (!error && r->mask) error=md_network_message_attribute(out,FRA_FWMASK,&r->mask,4);
     if (!error && r->source_prefix) error=md_network_message_attribute(out,FRA_SRC,r->source.bytes,md_ip_size(r->source));
@@ -70,7 +74,7 @@ int md_network_rules(struct md_network_namespace *n,const struct nlmsghdr *h,uin
         case FRA_FWMARK: value.mark=number; break;
         case FRA_FWMASK: value.mask=number; break;
         case FRA_FLOW: if (number) return -EOPNOTSUPP; break;
-        case FRA_SUPPRESS_PREFIXLEN: if (number!=UINT32_MAX) return -EOPNOTSUPP; break;
+        case FRA_SUPPRESS_PREFIXLEN: value.min_prefix=number+1U; break;
         default: return -EOPNOTSUPP;
         }
     }
@@ -93,11 +97,13 @@ int md_network_rules(struct md_network_namespace *n,const struct nlmsghdr *h,uin
         if (h->nlmsg_type==RTM_DELRULE) {
             if (((seen&(UINT64_C(1)<<FRA_PRIORITY)) && value.priority!=r->priority)
                     || (value.table && value.table!=r->table) || (value.action && value.action!=r->action)
-                    || (value.flags!=r->flags)
+                    || (value.min_prefix && value.min_prefix!=r->min_prefix)
                     || ((seen&(UINT64_C(1)<<FRA_PROTOCOL)) && value.protocol!=r->protocol)
                     || ((seen&(UINT64_C(1)<<FRA_FWMARK)) && (value.mark!=r->mark || value.mask!=r->mask))
-                    || value.source_prefix!=r->source_prefix || value.destination_prefix!=r->destination_prefix
-                    || !md_ip_equal(value.source,r->source) || !md_ip_equal(value.destination,r->destination)) continue;
+                    || (value.source_prefix && value.source_prefix!=r->source_prefix)
+                    || (value.destination_prefix && value.destination_prefix!=r->destination_prefix)
+                    || ((seen&(UINT64_C(1)<<FRA_SRC)) && !md_ip_equal(value.source,r->source))
+                    || ((seen&(UINT64_C(1)<<FRA_DST)) && !md_ip_equal(value.destination,r->destination))) continue;
             memmove(n->rules+i,n->rules+i+1,(--n->rule_count-i)*sizeof(*r)); return 0;
         }
         if (!memcmp(r,&value,sizeof(value)) && (h->nlmsg_flags&NLM_F_EXCL)) return -EEXIST;
@@ -123,7 +129,7 @@ struct md_network_interface *md_network_policy_route(struct md_network_namespace
             if (error) *error=r->action==FR_ACT_PROHIBIT ? -EACCES : r->action==FR_ACT_BLACKHOLE ? -EINVAL : -ENETUNREACH;
             return NULL;
         }
-        struct md_network_interface *link=md_network_route_table(n,destination,output,r->table,result);
+        struct md_network_interface *link=md_network_route_table(n,destination,output,r->table,r->min_prefix,result);
         if (link) { if (error) *error=0; return link; }
     }
     return NULL;

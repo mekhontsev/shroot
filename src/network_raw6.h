@@ -15,7 +15,7 @@ struct md_network_raw6 {
     struct icmp6_filter filter;
     struct in6_addr local, remote;
     int peer, bound, connected, overflow, protocol, checksum, broadcast;
-    int unicast_hops, receive_hops, receive_info, timestamp, traffic_class;
+    int unicast_hops, receive_hops, receive_info, traffic_class;
     struct md_network_device device, local_scope, remote_scope;
 };
 void md_network_raw6_attach(struct md_network_raw6 *,struct md_network_namespace *,int,int protocol);

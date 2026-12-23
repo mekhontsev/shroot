@@ -134,7 +134,8 @@ static void options(struct shroot_arguments *args, const char *name, const char 
 static int launch_command(shroot_context *context, const char *library, const char *selector,
         const struct shroot_launch_options *launch, const struct shroot_io *io, shroot_job **out) {
     struct shroot_arguments args = {0};
-    if (!launch || launch->kind < SHROOT_RUN || launch->kind > SHROOT_LOGIN || launch->flags & ~7u
+    const unsigned flags=SHROOT_STATISTICS|SHROOT_DIAGNOSTICS|SHROOT_SIGNAL_DIAGNOSTICS|SHROOT_PACKET_NETWORK;
+    if (!launch || launch->kind < SHROOT_RUN || launch->kind > SHROOT_LOGIN || launch->flags & ~flags
             || (launch->bind_count && !launch->binds) || (launch->route_count && !launch->routes)
             || (launch->owner_fd_count && !launch->owner_fds)) {
         if (out) *out = NULL;
@@ -151,6 +152,7 @@ static int launch_command(shroot_context *context, const char *library, const ch
     shroot_option(&args, "--path-prefix", launch->path_prefix);
     shroot_option(&args, "--gamepad-endpoint", launch->gamepad_endpoint);
     shroot_option(&args, "--network", launch->network);
+    if (launch->flags & SHROOT_PACKET_NETWORK) shroot_option(&args,"--network-stack","packet");
     shroot_option(&args, "--ip", launch->ip);
     shroot_option(&args, "--ip6", launch->ip6);
     options(&args, "--subnet", launch->subnets);

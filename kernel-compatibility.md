@@ -97,6 +97,12 @@ Legacy bridge, interface-list and ARP ioctls also predate 5.15. Unsupported
 offloads and device options fail explicitly. Coverage: `test_lwip_context`,
 `test_network_tun`, `test_network_ethernet.py`, rootless Docker/Podman with stock
 slirp4netns, OpenVPN and a libvirt-managed VM network.
+
+Guest AF_PACKET receive rings use a size-sealed memfd and shared mmap, not
+a host packet socket. V3 block retirement uses a monotonic timerfd on the
+network reactor. These primitives predate 5.4. Unavailable backing storage,
+seals, mappings or timers fail ring setup rather than changing capture mode.
+`test_packet_ring.c` covers V2/V3 ownership and mapping lifetime.
 The common socket IO owner treats `MSG_ERRQUEUE` as an immediate query, including
 on blocking sockets; an empty error queue returns `EAGAIN` without an IO waiter.
 `supervisor_state` covers IPv4/IPv6 error-queue admission.

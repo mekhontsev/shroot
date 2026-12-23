@@ -1,91 +1,24 @@
 #include "seccomp_program.h"
-#include "classic_filter.h"
+#include "classic_program.h"
 #include <errno.h>
 #include <linux/audit.h>
 #include <string.h>
 
 enum known_inputs { ALL_INPUTS, NUMBER_AND_ARCH, NO_INPUTS };
+static inline int load_input(const void *data,uint32_t length,unsigned code,
+        uint32_t offset,uint32_t x,unsigned known,uint32_t *value) {
+    (void)x;
+    if (BPF_MODE(code)!=BPF_ABS) return -EOPNOTSUPP;
+    if (code!=(BPF_LD|BPF_W|BPF_ABS) || offset%4 || offset>length-4) return -EINVAL;
+    if (known==NO_INPUTS || (known==NUMBER_AND_ARCH && offset!=offsetof(struct seccomp_data,nr)
+            && offset!=offsetof(struct seccomp_data,arch))) return -EAGAIN;
+    __builtin_memcpy(value,(const char *)data+offset,sizeof(*value));
+    return 0;
+}
 static __attribute__((always_inline)) inline int evaluate(const struct sock_fprog *p,
         const struct seccomp_data *call,uint32_t *result,enum known_inputs known) {
-    if (!md_classic_filter_has_code(p) || (!call && known!=NO_INPUTS) || !result) return -EINVAL;
-    uint32_t a = 0, x = 0, memory[BPF_MEMWORDS];
-    /* The per-slot initialization mask rejects reads before writes; clearing
-     * all scratch words on every admission would do no useful work. */
-    unsigned initialized = 0;
-    for (unsigned pc = 0; pc < p->len; ++pc) {
-        struct sock_filter i = p->filter[pc];
-        uint32_t operand = BPF_SRC(i.code) == BPF_X ? x : i.k;
-        unsigned jump = 0;
-        switch (BPF_CLASS(i.code)) {
-        case BPF_LD:
-        case BPF_LDX: {
-            uint32_t value;
-            switch (BPF_MODE(i.code)) {
-            case BPF_IMM: value = i.k; break;
-            case BPF_MEM:
-                if (i.k >= BPF_MEMWORDS || !(initialized & (1U << i.k))) return -EINVAL;
-                value = memory[i.k]; break;
-            case BPF_LEN: value = sizeof(*call); break;
-            case BPF_ABS:
-                if (i.code != (BPF_LD | BPF_W | BPF_ABS) || i.k % 4 || i.k > sizeof(*call) - 4)
-                    return -EINVAL;
-                if (known==NO_INPUTS || (known==NUMBER_AND_ARCH && i.k!=offsetof(struct seccomp_data,nr)
-                        && i.k!=offsetof(struct seccomp_data,arch))) return -EAGAIN;
-                __builtin_memcpy(&value, (const char *)call + i.k, sizeof(value)); break;
-            default: return -EOPNOTSUPP;
-            }
-            if (BPF_CLASS(i.code) == BPF_LD) a = value; else x = value;
-            break;
-        }
-        case BPF_ST:
-        case BPF_STX:
-            if (i.k >= BPF_MEMWORDS) return -EINVAL;
-            memory[i.k] = BPF_CLASS(i.code) == BPF_ST ? a : x;
-            initialized |= 1U << i.k; break;
-        case BPF_ALU:
-            switch (BPF_OP(i.code)) {
-            case BPF_ADD: a += operand; break;
-            case BPF_SUB: a -= operand; break;
-            case BPF_MUL: a *= operand; break;
-            case BPF_DIV:
-                if (!operand) { *result = 0; return 0; }
-                a /= operand; break;
-            case BPF_OR: a |= operand; break;
-            case BPF_AND: a &= operand; break;
-            case BPF_XOR: a ^= operand; break;
-            case BPF_LSH: a <<= operand & 31; break;
-            case BPF_RSH: a >>= operand & 31; break;
-            case BPF_NEG: a = 0U - a; break;
-            default: return -EOPNOTSUPP;
-            }
-            break;
-        case BPF_JMP: {
-            int yes;
-            switch (BPF_OP(i.code)) {
-            case BPF_JA: jump = i.k; goto branch;
-            case BPF_JEQ: yes = a == operand; break;
-            case BPF_JGT: yes = a > operand; break;
-            case BPF_JGE: yes = a >= operand; break;
-            case BPF_JSET: yes = !!(a & operand); break;
-            default: return -EOPNOTSUPP;
-            }
-            jump = yes ? i.jt : i.jf;
-        branch:
-            if (jump >= (unsigned)p->len - pc - 1) return -EINVAL;
-            pc += jump; break;
-        }
-        case BPF_RET:
-            if (i.code != (BPF_RET | BPF_K) && i.code != (BPF_RET | BPF_A)) return -EINVAL;
-            *result = BPF_RVAL(i.code) == BPF_A ? a : i.k; return 0;
-        case BPF_MISC:
-            if (i.code == (BPF_MISC | BPF_TAX)) x = a;
-            else if (i.code == (BPF_MISC | BPF_TXA)) a = x;
-            else return -EOPNOTSUPP;
-            break;
-        default: return -EOPNOTSUPP;
-        }
-    }
-    return -EINVAL;
+    if (!call && known!=NO_INPUTS) return -EINVAL;
+    return md_classic_evaluate(p,call,sizeof(*call),result,0,known,load_input);
 }
 int md_seccomp_program_eval(const struct sock_fprog *p,const struct seccomp_data *call,uint32_t *result) {
     return evaluate(p,call,result,ALL_INPUTS);

@@ -14,6 +14,7 @@ enum { MD_LWIP_MODULES(MD_LWIP_MODULE_ENUM) MD_LWIP_MODULE_COUNT };
 struct md_lwip_allocation;
 struct netif;
 struct pbuf;
+struct tcp_pcb;
 struct ip4_addr;
 struct ip6_addr;
 struct eth_addr;
@@ -30,6 +31,8 @@ struct md_lwip_context {
     const struct ip4_addr *(*gateway4)(struct netif *,const struct ip4_addr *);
     const struct ip6_addr *(*gateway6)(struct netif *,const struct ip6_addr *);
     int (*input)(struct pbuf *,struct netif *,unsigned);
+    int (*output)(struct pbuf *,struct netif *);
+    int (*defer_synack)(struct tcp_pcb *);
 };
 enum { MD_LWIP_MEMORY_LIMIT=64*1024*1024 };
 /* Dispatch only, never protocol state. Every entry restores the previous

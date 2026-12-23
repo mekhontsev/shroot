@@ -5,6 +5,7 @@
 #include "network_route.h"
 #include "network_internal.h"
 #include "network_ethernet.h"
+#include "packet_carrier.h"
 #include "network_packet.h"
 #include "guest_identity.h"
 #include <assert.h>
@@ -119,12 +120,14 @@ static void packets(struct md_network_namespace *n,const struct md_identity *roo
 static void branch_delivery(struct md_network_namespace *n,const struct md_identity *root,unsigned bridge) {
     unsigned ports[2];
     struct md_network_ethernet receivers[2]; int sockets[2][2];
+    struct md_packet_carrier carriers[2]={0};
     for (unsigned i=0;i<2;++i) {
         assert(!md_network_interface_add(n,MD_LINK_TAP,i ? "other" : "repaired",&ports[i]));
         struct md_network_interface *link=md_network_interface_find(n,ports[i],NULL);
         link->master=bridge; link->info.flags|=IFF_UP;
         assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_NONBLOCK,0,sockets[i]));
-        md_network_ethernet_attach(&receivers[i],n,sockets[i][1],SOCK_RAW,htons(ETH_P_ALL));
+        carriers[i].peer=sockets[i][1];
+        md_network_ethernet_attach(&receivers[i],n,&carriers[i],SOCK_RAW,htons(ETH_P_ALL));
         receivers[i].device=md_network_device_by_index(n,ports[i]);
     }
     union packet p; struct md_network_message m=request(&p,RTM_NEWQDISC,NLM_F_CREATE,ports[0],0x10000,TC_H_ROOT,0);

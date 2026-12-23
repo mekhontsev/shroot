@@ -114,7 +114,8 @@ int md_filter_compile(struct md_network_filter *f) {
         }
         /* Relay policy is cached between generations. Rate predicates may
          * govern admission diagnostics, never a cached forwarding verdict. */
-        if (limited) {
+        const unsigned nat_hooks=(1U<<NF_INET_NUMHOOKS)-1;
+        if (limited && (!f->packet_mode || (context&nat_hooks))) {
             if (!logged) return -EOPNOTSUPP;
             for (unsigned j=0;j<r->count;++j) {
                 const struct md_filter_expression *e=&r->expressions[j];
@@ -128,7 +129,13 @@ int md_filter_compile(struct md_network_filter *f) {
             unsigned allowed;
             /* NAT selects once per flow. Packet-varying filter verdicts cannot
              * be cached by the native/relay data path. */
-            if (e->code==MD_FILTER_STATISTIC) allowed=(1U<<NF_INET_NUMHOOKS)-1;
+            if ((e->code==MD_FILTER_META && e->key==NFT_META_LEN)
+                    || (e->code==MD_FILTER_PAYLOAD && (e->key==NFT_PAYLOAD_TRANSPORT_HEADER
+                        ? e->aux>=4 : (e->aux==2 || e->aux==4)))) {
+                if (!f->packet_mode) return -EOPNOTSUPP;
+                allowed=nat_hooks<<NF_INET_NUMHOOKS;
+            }
+            else if (e->code==MD_FILTER_STATISTIC) allowed=nat_hooks;
             else if (e->code==MD_FILTER_MASQUERADE) allowed=1U<<NF_INET_POST_ROUTING;
             else if (e->code==MD_FILTER_NAT) {
                 if (e->operation==NFT_NAT_DNAT) {
@@ -174,7 +181,12 @@ int md_filter_compile(struct md_network_filter *f) {
 static int account_counter(struct md_filter_packet *p,struct md_filter_counter *counter) {
     /* Existing native streams cannot move into a relay. Counters observe
      * mediated traffic; unlike marks and verdicts they do not change admission. */
-    if (p->unmediated) return 0;
+    if (p->unmediated || p->planning) return 0;
+    if (p->wire) {
+        ++counter->packets;
+        counter->bytes+=p->wire->length;
+        return 0;
+    }
     struct md_filter_accounting *a=p->accounting;
     if (!a) return 0;
     int error=md_filter_reserve((void **)&a->cells,&a->capacity,a->count+1,sizeof(*a->cells),1024);
@@ -194,7 +206,8 @@ static int reverse_path(const struct md_filter_packet *p,unsigned flags) {
     if (route.type!=RTN_UNICAST && !(route.type==RTN_LOCAL && (flags&XT_RPFILTER_ACCEPT_LOCAL))) return 0;
     return !!route.interface;
 }
-static int source_nat(const struct md_filter_expression *e,const unsigned char *registers,struct md_filter_packet *p) {
+static int source_nat(const struct md_filter_expression *e,const unsigned char *registers,struct md_filter_packet *p,
+        const struct md_filter_walk *walk) {
     if (p->protocol!=IPPROTO_TCP && p->protocol!=IPPROTO_UDP) return e->aux || e->nat_flags ? -EOPNOTSUPP : 0;
     unsigned port=ntohs(p->source_port);
     uint16_t low=port<512 ? 1 : port<1024 ? 600 : 1024,high=port<512 ? 511 : port<1024 ? 1023 : 65535;
@@ -208,7 +221,7 @@ static int source_nat(const struct md_filter_expression *e,const unsigned char *
         low=ntohs(low); high=ntohs(high);
         if (low>high) return -EINVAL;
     }
-    if (e->nat_flags) {
+    if (e->nat_flags && !(walk && walk->replay)) {
         uint32_t offset;
         int error=md_random_bounded((unsigned)high-low+1,&offset);
         if (error) return error;
@@ -220,7 +233,7 @@ static int source_nat(const struct md_filter_expression *e,const unsigned char *
     return 0;
 }
 static int evaluate_chain(struct md_network_filter *f,const struct md_filter_chain *c,
-        struct md_filter_packet *p,unsigned depth) {
+        struct md_filter_packet *p,unsigned depth,struct md_filter_walk *walk) {
     if (depth>MD_FILTER_DEPTH_MAX) return -ELOOP;
     for (size_t i=0;i<f->rule_count;++i) {
         struct md_filter_rule *r=&f->rules[i];
@@ -234,6 +247,13 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
             switch (e->code) {
             case MD_FILTER_STATISTIC: {
                 if (p->unmediated) return -EBUSY;
+                if (walk && walk->replay) {
+                    if (walk->offset>=walk->choices->count) return -EINVAL;
+                    unsigned bit=walk->offset++;
+                    match=(walk->choices->selected.bits[bit/64]>>(bit%64))&1U;
+                    break;
+                }
+                if (walk && walk->choices->count==MD_FILTER_RULE_MAX) return -E2BIG;
                 struct md_filter_statistic *s=&e->statistic;
                 if (s->mode==XT_STATISTIC_MODE_RANDOM) {
                     uint32_t random;
@@ -246,6 +266,10 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
                     match=s->count==0;
                 }
                 match=match!=!!s->invert;
+                if (walk) {
+                    unsigned bit=walk->choices->count++;
+                    if (match) md_filter_select(&walk->choices->selected,bit);
+                }
                 break;
             }
             case MD_FILTER_PHYSDEV: {
@@ -263,6 +287,7 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
             }
             case MD_FILTER_LIMIT: {
                 if (p->unmediated) return -EBUSY;
+                if (p->planning) { match=0; break; }
                 struct md_filter_limit *l=&e->limit;
                 struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
                 uint64_t now=(uint64_t)t.tv_sec*1000000000U+t.tv_nsec;
@@ -270,11 +295,12 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
                 l->credit=elapsed>=l->capacity-l->credit ? l->capacity : l->credit+elapsed;
                 l->previous=now; match=l->credit>=l->cost;
                 if (match) l->credit-=l->cost;
+                match^=!!(e->operation&NFT_LIMIT_F_INV);
                 break;
             }
             case MD_FILTER_LOG:
                 if (p->unmediated) return -EBUSY;
-                if (p->log) p->log(p->route_context,p,&e->log);
+                if (p->log && !p->planning) p->log(p->route_context,p,&e->log);
                 break;
             case MD_FILTER_IPSET: {
                 const struct md_filter_set *s=md_filter_set_find(f,0,NULL,e->target,0);
@@ -283,6 +309,7 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
                 break;
             }
             case MD_FILTER_REJECT:
+                if (p->planning) return NF_ACCEPT;
                 if (e->key==MD_REJECT_TCP && p->protocol!=IPPROTO_TCP) return -EOPNOTSUPP;
                 p->rejection=md_network_reject_resolve(e->key,e->aux,p->destination.family);
                 return md_network_reject_error(p->rejection);
@@ -321,6 +348,12 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
                 int inside=memcmp(src,e->value,e->size)>=0 && memcmp(src,e->mask,e->size)<=0;
                 match=e->operation==NFT_RANGE_EQ ? inside : !inside; break;
             }
+            case MD_FILTER_BYTEORDER: {
+                unsigned char result[8]={0};
+                if (e->size>sizeof(result)) return -EINVAL;
+                for (unsigned k=0;k<e->size;++k) result[k]=src[e->size-1-k];
+                memcpy(dst,result,(e->size+3)&~3U); break;
+            }
             case MD_FILTER_BITWISE: {
                 unsigned char result[16];
                 for (unsigned k=0;k<e->size;++k) result[k]=(src[k]&e->mask[k])^e->value[k];
@@ -332,14 +365,20 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
                 unsigned char header[40]={0};
                 if (e->key==NFT_PAYLOAD_NETWORK_HEADER) {
                     if (!md_filter_ip_header_fits(e,p->destination.family)) { match=0; break; }
+                    if (p->wire) memcpy(header,p->wire->data,p->destination.family==AF_INET6 ? 40 : 20);
                     if (p->destination.family==AF_INET6) {
-                        header[0]=0x60; header[6]=(unsigned char)p->protocol;
+                        if (!p->wire) { header[0]=0x60; header[6]=(unsigned char)p->protocol; }
                         memcpy(header+8,p->source.bytes,16); memcpy(header+24,p->destination.bytes,16);
                     } else {
-                        header[0]=0x45; header[9]=(unsigned char)p->protocol;
+                        if (!p->wire) { header[0]=0x45; header[9]=(unsigned char)p->protocol; }
                         memcpy(header+12,p->source.bytes,4); memcpy(header+16,p->destination.bytes,4);
                     }
-                } else if (e->aux>=4 || e->size>4-e->aux) { match=0; break; }
+                } else if (e->aux>=4) {
+                    if (!p->wire || e->aux+e->size>p->wire->length-p->wire->header) { match=0; break; }
+                    memset(dst,0,(e->size+3)&~3U);
+                    memcpy(dst,p->wire->data+p->wire->header+e->aux,e->size);
+                    break;
+                } else if (e->size>4-e->aux) { match=0; break; }
                 else if (p->protocol==IPPROTO_TCP || p->protocol==IPPROTO_UDP) {
                     memcpy(header,&p->source_port,2); memcpy(header+2,&p->destination_port,2);
                 } else {
@@ -350,6 +389,10 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
             }
             case MD_FILTER_META:
                 switch (e->key) {
+                case NFT_META_LEN:
+                    if (!p->wire) match=0;
+                    else value=p->wire->length;
+                    break;
                 case NFT_META_NFPROTO: value=p->destination.family==AF_INET6 ? NFPROTO_IPV6 : NFPROTO_IPV4; break;
                 case NFT_META_L4PROTO: value=p->protocol; break;
                 case NFT_META_PKTTYPE: value=p->packet_type; break;
@@ -417,13 +460,13 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
                     p->dnat=1; p->status|=1U<<5;
                 } else {
                     if (e->key) memcpy(p->source.bytes,e->constant ? e->value : registers+e->dst,md_ip_size(p->source));
-                    int error=source_nat(e,registers,p); if (error) return error;
+                    int error=source_nat(e,registers,p,walk); if (error) return error;
                     p->snat=1; p->status|=1U<<4;
                 }
                 return NF_ACCEPT;
             case MD_FILTER_MASQUERADE:
                 p->source=p->masquerade_address;
-                { int error=source_nat(e,registers,p); if (error) return error; }
+                { int error=source_nat(e,registers,p,walk); if (error) return error; }
                 p->snat=p->masquerade=1; p->status|=1U<<4;
                 return NF_ACCEPT;
             case MD_FILTER_VERDICT_MAP:
@@ -439,7 +482,7 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
                 if ((int)v.operation==NFT_JUMP || (int)v.operation==NFT_GOTO) {
                     struct md_filter_chain *target=md_filter_chain_find(f,c->table,NULL,v.target,0);
                     if (!target) return -ENOENT;
-                    int verdict=evaluate_chain(f,target,p,depth+1);
+                    int verdict=evaluate_chain(f,target,p,depth+1,walk);
                     if (verdict!=NFT_RETURN || (int)v.operation==NFT_GOTO) return verdict;
                 } else if ((int)v.operation==NFT_BREAK) match=0;
                 else if ((int)v.operation!=NFT_CONTINUE) return (int)v.operation;
@@ -451,7 +494,7 @@ static int evaluate_chain(struct md_network_filter *f,const struct md_filter_cha
     return NFT_RETURN;
 }
 int md_filter_evaluate(struct md_network_filter *f,unsigned hook,struct md_filter_packet *p) {
-    return md_filter_evaluate_transition(f,hook,p,NULL,NULL);
+    return md_filter_evaluate_transition(f,hook,p,NULL,NULL,NULL);
 }
 int md_filter_chain_applies(const struct md_network_filter *f,const struct md_filter_chain *c,unsigned family) {
     unsigned protocol=family==AF_INET6 ? NFPROTO_IPV6 : NFPROTO_IPV4;
@@ -460,7 +503,7 @@ int md_filter_chain_applies(const struct md_network_filter *f,const struct md_fi
     return 0;
 }
 int md_filter_evaluate_transition(struct md_network_filter *f,unsigned hook,struct md_filter_packet *p,
-        const struct md_filter_rewrite *rewrite,int *nat_priority) {
+        const struct md_filter_rewrite *rewrite,int *nat_priority,struct md_filter_walk *walk) {
     p->hook=hook;
     p->rejection=(struct md_network_rejection){0};
     /* Order is stable for equal priorities. NF_ACCEPT ends a chain, not the
@@ -490,7 +533,7 @@ int md_filter_evaluate_transition(struct md_network_filter *f,unsigned hook,stru
         unsigned initial_mark=p->mark;
         struct md_ip_address initial_source=p->source,initial_destination=p->destination;
         int mapped=(hook==NF_INET_PRE_ROUTING || hook==NF_INET_LOCAL_OUT) ? p->dnat : p->snat;
-        int verdict=c->nat && (retained || p->state!=8 || mapped) ? NF_ACCEPT : evaluate_chain(f,c,p,0);
+        int verdict=c->nat && (retained || p->state!=8 || mapped) ? NF_ACCEPT : evaluate_chain(f,c,p,0,walk);
         if (nat_priority && c->nat && !mapped && (p->dnat || p->snat)) *nat_priority=c->priority;
         if (verdict==NFT_RETURN) {
             if (c->counters) {
@@ -499,6 +542,7 @@ int md_filter_evaluate_transition(struct md_network_filter *f,unsigned hook,stru
             }
             verdict=(int)c->policy;
         }
+        if (p->planning && verdict==NF_DROP) verdict=NF_ACCEPT;
         if (verdict!=NF_ACCEPT) return verdict==NF_DROP ? -EACCES : verdict<0 ? verdict : -EOPNOTSUPP;
         if (c->reroute && (p->mark!=initial_mark || !md_ip_equal(p->source,initial_source)
                 || !md_ip_equal(p->destination,initial_destination))) {

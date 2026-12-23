@@ -177,7 +177,7 @@ int md_network_address_duplicate(struct md_network_namespace *n,const struct md_
     return md_network_neighbor(n,link,ip)!=NULL;
 }
 struct md_network_interface *md_network_route_table(struct md_network_namespace *n,struct md_ip_address ip,
-        unsigned output,unsigned table,struct md_network_route_entry *result) {
+        unsigned output,unsigned table,unsigned min_prefix,struct md_network_route_entry *result) {
     struct md_network_interface *best=NULL;
     struct md_network_route_entry selected={.destination=md_ip_any(ip.family),.gateway=md_ip_any(ip.family)};
     unsigned prefix=0,metric=UINT32_MAX;
@@ -226,6 +226,7 @@ struct md_network_interface *md_network_route_table(struct md_network_namespace 
                 .scope=RT_SCOPE_LINK,.protocol=RTPROT_KERNEL,.metric=256};
             break;
         }
+    if (!best || selected.prefix<min_prefix) return NULL;
     if (result) {
         *result=selected;
         if (!md_ip_unspecified(selected.source)) result->source=md_network_route_source(n,best,&selected,ip);
@@ -412,6 +413,7 @@ static struct md_network_namespace *create(struct md_user_namespace *owner,enum 
         }
     }
     n->next=fabric->spaces; fabric->spaces=n;
+    if (!error && fabric->packet_mode) error=md_network_stack_start(n);
     pthread_mutex_unlock(&fabric->lock);
     if (error) { md_network_namespace_release(n); errno=-error; return NULL; }
     return n;

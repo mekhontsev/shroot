@@ -146,7 +146,13 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
     if (!error && nr==SYS_recvmsg) {
         original.msg_flags=native.msg_flags;
         size_t used=0;
-        if (options&MD_NETWORK_PACKET_AUXDATA) {
+        if (options&MD_NETWORK_PACKET_TIMESTAMPNS)
+            error=control_item(&original,&used,SOL_SOCKET,SO_TIMESTAMPNS,&packet.arrival,sizeof(packet.arrival));
+        else if (options&MD_NETWORK_PACKET_TIMESTAMP) {
+            struct timeval timestamp={.tv_sec=packet.arrival.tv_sec,.tv_usec=packet.arrival.tv_nsec/1000};
+            error=control_item(&original,&used,SOL_SOCKET,SO_TIMESTAMP,&timestamp,sizeof(timestamp));
+        }
+        if (!error && (options&MD_NETWORK_PACKET_AUXDATA)) {
             packet.auxiliary.tp_snaplen=(uint32_t)result;
             error=control_item(&original,&used,SOL_PACKET,PACKET_AUXDATA,&packet.auxiliary,sizeof(packet.auxiliary));
         }
@@ -165,10 +171,6 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
         }
         if (!error && (options&MD_NETWORK_PACKET_IPV6_HOPS))
             error=control_item(&original,&used,IPPROTO_IPV6,IPV6_HOPLIMIT,&packet.ip.hops,sizeof(packet.ip.hops));
-        if (!error && (options&MD_NETWORK_PACKET_TIMESTAMP)) {
-            struct timeval timestamp={.tv_sec=packet.ip.seconds,.tv_usec=packet.ip.microseconds};
-            error=control_item(&original,&used,SOL_SOCKET,SO_TIMESTAMP,&timestamp,sizeof(timestamp));
-        }
         if (!error && (options&MD_NETWORK_PACKET_INFO)) {
             struct nl_pktinfo info={.group=packet.group};
             error=control_item(&original,&used,SOL_NETLINK,NETLINK_PKTINFO,&info,sizeof(info));

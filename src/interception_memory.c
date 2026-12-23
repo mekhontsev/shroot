@@ -20,7 +20,18 @@
 
 struct md_stack_slot { uintptr_t top; int used; struct md_stack_slot *next; };
 struct md_wait_storage { uintptr_t address; size_t size; unsigned leases; struct md_wait_storage *next; };
-struct policy_range { uintptr_t first, end; unsigned restrictions; };
+struct policy_range {
+    uintptr_t first, end;
+    unsigned restrictions;
+    struct md_mapping_lease *lease;
+};
+static struct md_mapping_lease *lease_retain(struct md_mapping_lease *lease) {
+    if (lease) ++lease->references;
+    return lease;
+}
+static void lease_release(struct md_mapping_lease *lease) {
+    if (lease && !--lease->references) lease->destroy(lease);
+}
 struct entry_snapshot {
     uint64_t identity;
     uintptr_t base;
@@ -208,7 +219,10 @@ struct md_interception_memory *md_memory_birth_publish(struct md_memory_birth bi
     if (s->ranges) {
         copy->restrictions=malloc(s->ranges*sizeof(*copy->restrictions));
         if (!copy->restrictions) { md_memory_release(copy); return NULL; }
-        memcpy(copy->restrictions,s->restrictions,s->ranges*sizeof(*copy->restrictions));
+        for (size_t i=0;i<s->ranges;++i) {
+            copy->restrictions[i]=s->restrictions[i];
+            lease_retain(copy->restrictions[i].lease);
+        }
         copy->ranges=copy->capacity=s->ranges;
     }
     copy->policy_unknown=s->policy_unknown;
@@ -227,6 +241,7 @@ void md_memory_release(struct md_interception_memory *s) {
     assert(!s->admission);
     while (s->slots) { struct md_stack_slot *next = s->slots->next; free(s->slots); s->slots = next; }
     while (s->wait_storage) { struct md_wait_storage *next=s->wait_storage->next; free(s->wait_storage); s->wait_storage=next; }
+    for (size_t i=0;i<s->ranges;++i) lease_release(s->restrictions[i].lease);
     md_buffers_release(s->buffers); md_resource_queue_destroy(&s->mappings); free(s->restrictions);
     md_buffers_release(s->readonly_buffers);
     while (s->channels) {
@@ -586,28 +601,35 @@ static void remove_range(struct md_interception_memory *s, uintptr_t first, size
         if (r->first<first && r->end>end) {
             assert(s->ranges<s->capacity);
             memmove(r+2,r+1,(s->ranges-i-1)*sizeof(*r));
-            r[1]=(struct policy_range){end,r->end,r->restrictions}; r->end=first; ++s->ranges; break;
+            r[1]=(struct policy_range){end,r->end,r->restrictions,lease_retain(r->lease)};
+            r->end=first; ++s->ranges; break;
         }
         if (r->first<first) { r->end=first; ++i; }
         else if (r->end>end) { r->first=end; break; }
-        else { memmove(r,r+1,(s->ranges-i-1)*sizeof(*r)); --s->ranges; }
+        else {
+            lease_release(r->lease);
+            memmove(r,r+1,(s->ranges-i-1)*sizeof(*r)); --s->ranges;
+        }
     }
 }
-static void insert_range(struct md_interception_memory *s, uintptr_t first, size_t size,unsigned restrictions) {
+static void insert_range(struct md_interception_memory *s, uintptr_t first, size_t size,
+        unsigned restrictions,struct md_mapping_lease *lease) {
     if (!size) return;
     uintptr_t end=first+size;
     size_t begin=0;
     while (begin<s->ranges && (s->restrictions[begin].end<first
-            || (s->restrictions[begin].end==first && s->restrictions[begin].restrictions!=restrictions))) ++begin;
+            || (s->restrictions[begin].end==first && (lease || s->restrictions[begin].lease
+                || s->restrictions[begin].restrictions!=restrictions)))) ++begin;
     size_t after=begin;
-    while (after<s->ranges && s->restrictions[after].first<=end && s->restrictions[after].restrictions==restrictions) {
+    while (!lease && after<s->ranges && s->restrictions[after].first<=end
+            && !s->restrictions[after].lease && s->restrictions[after].restrictions==restrictions) {
         if (s->restrictions[after].first<first) first=s->restrictions[after].first;
         if (s->restrictions[after].end>end) end=s->restrictions[after].end;
         ++after;
     }
     assert(s->ranges-(after-begin)<s->capacity);
     memmove(s->restrictions+begin+1,s->restrictions+after,(s->ranges-after)*sizeof(*s->restrictions));
-    s->restrictions[begin]=(struct policy_range){first,end,restrictions};
+    s->restrictions[begin]=(struct policy_range){first,end,restrictions,lease_retain(lease)};
     s->ranges=s->ranges-(after-begin)+1;
 }
 static int file_ranges_reserve(struct md_memory_file_range **ranges,size_t *capacity,
@@ -796,6 +818,7 @@ int md_memory_image_backings(struct md_interception_memory *s,pid_t pid,const in
     return error;
 }
 static void change_release(struct md_mapping_change *c) {
+    lease_release(c->lease);
     backing_release(c->backing); file_ranges_release(c->moving,c->moving_count);
     *c=(struct md_mapping_change){0};
 }
@@ -835,9 +858,21 @@ int md_memory_mapping_prepare(struct md_interception_memory *s, struct md_mappin
     if (!error) error=rounded(new_length,&next);
     if (error) return error;
     if (operation!=MD_MAPPING_MAP && address>UINTPTR_MAX-size) return -ENOMEM;
+    struct md_mapping_lease *lease=NULL;
     if (operation==MD_MAPPING_REMAP) {
         if (address==UINTPTR_MAX) return -EINVAL;
-        restrictions=intersects(s,address,size ? size : 1);
+        restrictions=0;
+        for (size_t i=0;i<s->ranges && s->restrictions[i].first<address+(size ? size : 1);++i) {
+            struct policy_range *r=s->restrictions+i;
+            if (r->end<=address) continue;
+            restrictions|=r->restrictions;
+            if (!r->lease) continue;
+            /* Device mappings may move but cannot grow beyond the provider's
+             * storage. A zero old length aliases the existing mapping. */
+            if (r->first>address || size>r->end-address) return -EFAULT;
+            if (next>(size ? size : r->end-address)) return -EFAULT;
+            lease=r->lease;
+        }
     }
     if (s->ranges || restrictions) {
         if (s->ranges>SIZE_MAX/sizeof(*s->restrictions)-4) return -ENOMEM;
@@ -850,7 +885,7 @@ int md_memory_mapping_prepare(struct md_interception_memory *s, struct md_mappin
         }
     }
     struct md_mapping_change candidate={.operation=operation,.address=address,.length=size,
-        .new_length=next,.flags=flags,.restrictions=restrictions,.prepared=1};
+        .new_length=next,.flags=flags,.restrictions=restrictions,.prepared=1,.lease=lease_retain(lease)};
     if (files_prepare(s,&candidate)) {
         /* File repair is optional. Memory pressure discards its authority,
          * without failing native mapping or dropping mandatory protections. */
@@ -879,7 +914,7 @@ void md_memory_mapping_finish(struct md_interception_memory *s, struct md_mappin
             remove_range(s,address,size);
             md_memory_readonly_invalidate(s,address,size);
             files_remove(s,address,size);
-            if (c->restrictions) insert_range(s,address,size,c->restrictions);
+            if (c->restrictions) insert_range(s,address,size,c->restrictions,c->lease);
             if (c->backing) files_insert(s,(struct md_memory_file_range){address,address+size,c->offset,c->backing});
             for (size_t i=0;i<c->moving_count;++i) {
                 struct md_memory_file_range r=c->moving[i];

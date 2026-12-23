@@ -561,13 +561,13 @@ static void raw_datagrams(int family) {
     assert(!memcmp(data+header+8,"ping",4));
     struct md_network_packet first;
     memcpy(&first,data,sizeof(first));
-    assert(first.ip.interface && first.ip.hops>0 && first.ip.seconds>0);
+    assert(first.ip.interface && first.ip.hops>0 && first.arrival.tv_sec>0);
     assert(!memcmp(first.ip.source,from.ip.bytes,md_ip_size(from.ip)));
     assert(!memcmp(first.ip.destination,to.ip.bytes,md_ip_size(to.ip)));
     if (family==AF_INET) assert(first.ip.local4==to.ip.v4);
     struct { struct md_network_packet envelope; unsigned char bytes[32]; } second;
     assert(recv(copy,&second,sizeof(second),MSG_DONTWAIT)==(ssize_t)(header+12));
-    assert(second.envelope.ip.seconds==first.ip.seconds && second.envelope.ip.microseconds==first.ip.microseconds);
+    assert(second.envelope.arrival.tv_sec==first.arrival.tv_sec && second.envelope.arrival.tv_nsec==first.arrival.tv_nsec);
     assert(!memcmp(second.bytes,data+sizeof(first),header+12-sizeof(first)));
     assert(recv(unmatched,&second,sizeof(second),MSG_DONTWAIT)==-1 && errno==EAGAIN);
     close(copy); close(unmatched);

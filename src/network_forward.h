@@ -34,9 +34,14 @@ int md_network_forward_route(struct md_network_namespace *,const void *,int,cons
     const struct md_inet_address *,const void *receiver,struct md_network_flow_path *,struct md_inet_address *);
 int md_network_forward_datagram(struct md_network_namespace *,unsigned,const struct md_filter_packet *,unsigned hops,const void *,size_t);
 struct md_stack_channel;
-/* On success the relay owns both the packet-side FD and channel. */
-int md_network_forward_packet(struct md_network_namespace *,unsigned,int,
-    const struct md_filter_packet *,int,struct md_stack_channel *);
+/* Returns 1 for an IP hop already forwarded, 0 for a transport endpoint. */
+int md_network_forward_ingress(struct md_network_namespace *,unsigned,struct md_filter_packet *,
+    struct md_network_flow_path *);
+int md_network_forward_upstream(const struct md_network_flow_path *,int *connecting);
+/* On success the relay owns both the packet-side FD and channel. An
+ * optional connected upstream FD is consumed by setting it to -1. */
+int md_network_forward_packet(struct md_network_namespace *,int,
+    struct md_network_flow_path *,int,struct md_stack_channel *,int *upstream);
 int md_network_forward_group(struct md_network_namespace *,const void *,const struct md_inet_address *,
     struct md_filter_packet *,unsigned,int,struct md_inet_address *);
 struct md_network_packet_info;
@@ -46,6 +51,7 @@ int md_network_forward_destination(struct md_network_namespace *,const void *,in
 void md_network_forward_endpoint_closed(struct md_network_namespace *,const void *);
 void md_network_forward_endpoint_disconnected(struct md_network_namespace *,const void *,int);
 int md_network_forward_endpoint_active(struct md_network_namespace *,const void *);
+void md_network_forward_datagram_mark(struct md_network_namespace *,const void *,uint32_t);
 int md_network_forward_bind(struct md_network_namespace *,const void *,int,struct md_inet_address *,int,
     struct md_network_port_reservation **);
 void md_network_forward_bound(struct md_network_port_reservation *,int);

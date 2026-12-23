@@ -205,6 +205,12 @@ void test_network_loopback(void) {
         }
     }
     md_network_launch_close(&launch);
+    p.packet_mode=1; launch.temporary_parent=path;
+    assert(!md_network_launch_open(&p,NULL,&launch));
+    assert(md_network_endpoint_open(launch.space,0,AF_INET,SOCK_STREAM,0,&o,&fd)==-EACCES);
+    assert(md_network_endpoint_open(launch.space,0,AF_INET6,SOCK_DGRAM,0,&o,&fd)==-EACCES);
+    md_network_launch_close(&launch);
+    p.packet_mode=0;
     p.policy=MD_NETWORK_BRIDGE; launch.temporary_parent=path;
     assert(!md_network_launch_open(&p,NULL,&launch));
     assert(md_network_endpoint_open(launch.space,0,AF_INET,SOCK_STREAM,0,&o,&fd)==-EACCES);

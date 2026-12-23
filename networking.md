@@ -2,15 +2,17 @@
 
 [Native architecture](architecture.md) | [Resource model](process-resources.md)
 
-Namespace-local network configuration, supported nftables flow filtering and NAT.
+Namespace-local network configuration, nftables flow and packet filtering, and NAT.
 This configures guest networking, not the host firewall or native-kernel isolation.
 
 - [Command Line](#command-line)
 - [Launch Profiles](#launch-profiles)
+- [Tunnels and packet observation](#tunnels-and-packet-observation)
 - [Network Namespaces](#network-namespaces)
 - [Traffic Control](#traffic-control)
 - [TUN/TAP Packet Transport](#tuntap-packet-transport)
 - [VXLAN And Static Neighbors](#vxlan-and-static-neighbors)
+- [Nftables and Flow Forwarding](#nftables-and-flow-forwarding)
 - [Namespace-Owned Sysctls](#namespace-owned-sysctls)
 - [Namespace-Owned Sysfs](#namespace-owned-sysfs)
 
@@ -25,6 +27,18 @@ same store with different policies; they do not implicitly share a network.
 | `--network none` | Private loopback without an uplink |
 | `--network bridge` | Prepared private IPv4/IPv6 topology, outbound access and optional port publication |
 | `--network routed` | Guest-managed topology with an uplink and guest-local ports |
+
+`--network-stack auto|packet` selects transport independently of topology.
+The default, `auto`, keeps eligible sockets direct and prepares lwIP only
+when a packet device needs it. With `packet`, select `none`, `bridge` or
+`routed`. Native `host` networking has no managed interfaces and cannot use
+`packet`. The setting applies from launch, including to new network namespaces.
+It neither grants capabilities nor changes which ports are published.
+
+Use `packet` for live captures, packet-dependent firewall rules and tunnel
+diagnostics. It spends CPU and memory on protocol state, packet processing,
+buffering and timers even for local connections. Use `auto` for ordinary
+workloads that do not need every managed connection to cross a packet link.
 
 Run an Alpine BusyBox HTTP server with a loopback-only published port:
 
@@ -106,7 +120,8 @@ these logical addresses without sharing ports or owners. The supervisor owns
 both namespaces; the fabric's peer list remains weak, avoiding a reference cycle.
 Routed remains a supported low-level mode, not an obsolete bridge alias.
 
-Private loopback normally uses host IP sockets. Only with `--network none`,
+Private loopback normally uses host IP sockets. Only with `--network none`
+and automatic transport,
 when the host denies creation of a TCP or UDP socket with `EPERM` or `EACCES`,
 Shroot carries same-namespace IPv4/IPv6 loopback traffic over private Unix
 sockets. If the executor also lacks permission to bind a filesystem Unix socket
@@ -115,6 +130,7 @@ allocation, bind conflicts, logical names and firewall admission
 still belong to the network namespace. The carrier has no uplink or published
 port; unsupported IP options, ancillary data and routes requiring a relay
 are not silently passed through. Ordinary connected reads and writes stay native.
+Packet transport needs IP carriers and preserves a host denial at socket creation.
 
 The profile resolves `--subnet`, `--ip`, `--ip6` and `--gateway` once before
 preparation. Both topology and publication rules consume the same typed family
@@ -125,9 +141,51 @@ The default topology above remains unchanged. A named/shared network manager is
 not implied by a per-launch profile: independent supervisors still own independent
 fabrics.
 
+**Packet ownership.** Topology defines the links and publication boundary.
+Transport determines whether an actual packet is available. Observation
+belongs to a particular link and direction, not to the application or the
+socket relay. Attaching an observer must not change forwarding or permissions.
+For packet transport, planning a route and copying a stream are not packet
+events. Each traversal of a rule owns its effects once, including logging and
+accounting. A drop can be observed before that hook, but must not reach a
+downstream link or socket. Replies follow the retained translation; subsequent
+packets are subject to the current filter. An accepted SYN can retain its
+translation across retries while the sender still sees `ct state new`.
+
+### Tunnels and packet observation
+
+Inside a managed guest, use the ordinary userspace WireGuard implementation
+(`wireguard-go` plus `wg-quick`), not a host kernel module. A split tunnel uses
+routes for selected prefixes. A default route uses a separate table, a socket
+mark and a main-table lookup with `suppress_prefixlength 0`. That lookup skips
+the default but retains more specific routes, including a reachable peer.
+In packet mode a capture on the tunnel shows the inner IP traffic; one on
+the guest uplink shows the outer UDP datagrams. Neither sees the host NIC.
+
+To exercise isolated links, NAT, transport retries and both tunnel policies
+in a disposable Alpine guest with the packages listed in
+[`tests/packet-network.sh`](tests/packet-network.sh), run each case separately:
+
+```sh
+for check in transit split full dumpcap tshark wireshark; do
+  shroot exec alpine --network none --network-stack packet \
+    --bind-ro-create "$PWD/tests/packet-network.sh" /tmp/packet-network.sh \
+    -- /bin/bash /tmp/packet-network.sh "$check" || break
+done
+```
+
+The analyzer cases read back the captured traffic with tshark. The GUI case
+uses a private Xvfb display. The test network needs no internet route.
+
+### Publications
+
 Published TCP/UDP ports become shared typed DNAT rules reached from PREROUTING
 and OUTPUT on the gateway;
 private guest binds do not automatically publish.
+In packet mode, an accepted external client starts at the socket side of the
+virtual uplink. Only its live transport tuple can supply the accepted local
+address. This is a new guest transport leg, not access to physical frames or
+the host's original TCP sequence numbers. Local clients still use OUTPUT.
 Local loopback clients are source-translated to the gateway address for both
 families before entering the private link; external client addresses remain
 unchanged. Conntrack retains the original tuple for replies. This keeps guest
@@ -184,6 +242,8 @@ publishes the nlctrl family catalogue without claiming absent kernel families.
 source/destination prefixes, masked marks and inversion select an explicit table
 or return unreachable/prohibit/blackhole. Empty tables fall through; local and
 main rules are installed for a new namespace, with an IPv4 default-table rule.
+`suppress_prefixlength N` discards a table result with prefix length at most
+N and continues to the next rule. It does not remove routes from the table.
 Tables share the existing bounded route catalogue, transaction journal and
 netlink publication. Rule deletion, rollback and notifications follow the same
 owner as routes. Direct and named-nexthop routes retain `onlink` through lookup,
@@ -219,15 +279,16 @@ and connected routes.
 Control descriptor selection joins the close/dup table turn, including capture
 of a namespace FD, and ends before guest output copying.
 
-Classic `SO_ATTACH_FILTER` programs are validated by the kernel and translated
-once by `socket_filter` to account for the private message envelope. Payload
-loads, lengths, branches and truncation retain guest-visible offsets; the kernel
-filters subsequent deliveries without a supervisor callback. Original-program
-queries, replacement, detach and locking belong to the socket description and
-survive dup/fork. Unsupported ancillary pseudo-loads and programs requiring an
-unavailable scratch register fail explicitly; translation beyond the kernel's
-instruction bound is rejected. `test_socket_filter.c` compares native filtering
-and `test_netlink_filter.c` checks the guest ABI in the namespace suite.
+The kernel validates classic `SO_ATTACH_FILTER` programs at attachment.
+For netlink, `socket_filter` translates offsets and lengths once to account
+for the private message envelope. The kernel then filters deliveries without
+a supervisor callback. Translation fails if it needs an unavailable scratch
+register or exceeds the kernel instruction bound. For `AF_PACKET`, the same
+capture filter runs on guest-visible bytes before accounting and delivery
+to either a queue or a mapped ring. Unsupported ancillary pseudo-loads fail
+explicitly. Original-program queries, replacement, detach and locking belong
+to the socket description and survive dup/fork. `test_socket_filter.c` compares
+native filtering and `test_netlink_filter.c` checks the guest ABI.
 
 `network_ethernet` supplies CAP_NET_RAW-checked `AF_PACKET` raw/datagram sockets
 on the logical fabric. It reuses control queues, BPF and native guest-thread
@@ -240,9 +301,19 @@ retain interface lifetimes across renames, but not namespace removal/recreation.
 Virtual Ethernet links have no hardware multicast filter; memberships are
 reference-counted with the socket, as on a software veth device. TUN/TAP routes
 use the packet stack below for TCP/UDP framing. Ordinary native endpoint routes
-do not synthesize Ethernet traffic. No FDB learning, packet mmap/rings or
-host-interface capture is claimed. Unimplemented packet options return an error.
+do not synthesize Ethernet traffic. TUN delivers IP records without invented
+Ethernet headers. There is no FDB learning or host-interface capture.
+Unimplemented packet options return an error.
 These queues are independent of the ordinary TCP/UDP endpoint fast path.
+
+`network_ring` implements shared `PACKET_RX_RING` mappings for TPACKET_V2
+frames and TPACKET_V3 blocks (up to 64 MiB per ring). Classic BPF can reject
+or truncate a record. Records retain original length, capture length, software
+time and interface/direction metadata. An idle V3 block retires on its timer.
+`PACKET_STATISTICS` reads and resets interval statistics. A reader may keep a
+mapping after closing its descriptor; a mapped ring cannot be reconfigured.
+V1 rings, transmit rings and optional V3 feature flags are not implemented.
+`test_packet_ring.c` exercises the guest socket and mapping ABI.
 `test_network_ethernet.py` covers raw/cooked delivery, filtering, source identity,
 permissions and retained namespace authority with Base and lazy entry;
 `test_network_ethernet.c` covers bridge cycles and binding retirement.
@@ -490,9 +561,10 @@ without a separate asynchronous send queue. UDP offloads, steering programs and
 device moves fail explicitly; `TUNGETFEATURES` advertises only implemented features.
 This is not Android's VPN service and never opens the host TUN device.
 
-`network_stack` owns a lazy lwIP context for each packet-enabled namespace.
-Creating the first TUN, TAP or VXLAN prepares the context and its interfaces
-before publication. Subsequent additions and incoming moves reserve only
+`network_stack` owns an lwIP context for each packet-enabled namespace.
+In `auto`, creating the first TUN, TAP or VXLAN prepares the context and its
+interfaces before publication. In `packet`, namespace creation prepares it
+including loopback. Subsequent additions and incoming moves reserve only
 the new interfaces. A failed operation does not enable packet routing.
 TCP, UDP, ICMP, ARP, IPv6 neighbor discovery, retransmissions and fragment
 reassembly use that context. The pinned upstream source has a focused state
@@ -515,6 +587,11 @@ without copying the payload again.
 `network_stack_channel` connects packet TCP/UDP to the existing endpoint,
 filter/NAT and native-socket forwarding owners. TCP acceptance retains the
 remote handshake result; write acknowledgement follows admitted buffering.
+At a native destination the socket connection starts during SYN admission.
+The virtual peer defers its SYN-ACK until that connection succeeds and
+transfers the connected descriptor to the relay on acceptance. The passive
+PCB owns the descriptor and event watch until then, including on cancellation.
+Up to 1024 passive opens may be pending per fabric.
 Each channel belongs to the interface instance that admitted it. Removing
 that interface releases its live transports and listeners without waiting for
 relay cleanup. The relay retains the first terminal error; a replacement
@@ -549,7 +626,13 @@ Shroot remains the address/route authority; lwIP does not run DHCP, DNS or SLAAC
 configuration or independent IPv6 MTU updates. Both families use the link MTU
 published by Shroot, including changes after link-up. Current stack interfaces mirror one primary IPv4 address and up
 to 16 IPv6 addresses. TAP bridge forwarding uses the shared Ethernet topology.
-This is packet termination and socket forwarding, not a general IP router.
+In packet mode, TCP/UDP transit between managed interfaces preserves sequence
+space. The forwarding owner retains both directions of the flow, applies the
+current hooks and rewrites the IP and transport checksums, decrementing TTL
+or hop limit. It does not open a second stream or copy payload into relay
+queues at a managed intermediate hop. ICMP transit is limited to managed links
+without address translation. A native uplink terminates transport at an
+ordinary socket; it is not a raw IP route to the host.
 Ordinary native socket/file payload reads and writes do not enter this stack.
 
 `test_lwip_context` covers concurrent independent contexts, repeated tuples,
@@ -624,7 +707,7 @@ accepted payload recreates it with a fresh ID. Namespace-local marks do not cros
 veth boundaries. The established/close-wait timeout sysctls apply to relay
 activity and half-close, not a full emulation of kernel TCP states. Established
 NAT bindings remain unchanged. Cached expiry minima and policy generations keep
-namespace/ruleset walks out of steady payload forwarding. The relay tracks
+namespace/ruleset walks out of steady automatic relay forwarding. The relay tracks
 the earliest possible expiry across listeners and flows. A shorter timeout
 advances the check immediately; extending a lease can trigger one early scan.
 Native unmediated flows, multicast, Android conntrack,
@@ -675,11 +758,13 @@ set scans during admission. The common 1024-element resource bound applies even
 when an ipset requests a larger `maxelem`. Positive timeouts, per-element
 counters/comments and other set types fail explicitly.
 
-`network_nflog` provides socket-owned, namespace-local metadata subscriptions.
-Standalone logging rules can use a diagnostic token-bucket limit; unsupported
-rate-dependent forwarding verdicts fail at installation. Events describe flow
-admission/revalidation, not every physical packet. Payload copying and logging
-flags outside this contract are rejected. Delivery is bounded and nonblocking;
+`network_nflog` provides socket-owned, namespace-local subscriptions.
+In `auto`, events describe flow admission/revalidation and carry metadata;
+standalone logging rules can use a diagnostic token-bucket limit. In `packet`,
+NFLOG can copy the IP packet at the logging hook, with the addresses and ports
+visible there and bounded by the configured capture length. TCP flag matches,
+IP and meta lengths and packet-rate limits with verdicts require this mode.
+Packet-dependent NAT selection is not supported. Delivery is bounded and nonblocking;
 it does not add a read/write observer. Multiport ranges and physical bridge-port
 predicates reuse the common flow model.
 
@@ -717,9 +802,11 @@ Rule counters and
 optional base-chain policy counters retain their values in transactional
 snapshots. Cached flow decisions retain counter references for one generation,
 without walking rules for each transfer. A base-chain counter applies only when
-evaluation reaches its policy, not an explicit ACCEPT/DROP rule. Counters measure
-logical UDP datagrams/TCP chunks and payload bytes, not kernel packets, headers,
-retransmissions or connection attempts rejected before relay admission.
+evaluation reaches its policy, not an explicit ACCEPT/DROP rule. In `auto`,
+relay counters measure logical UDP datagrams/TCP chunks and payload bytes.
+In `packet`, counters at IP hooks count actual IP packets including headers
+and retransmissions. One datagram can reach OUTPUT once, then appear as
+multiple fragments at a link. Subscribers do not multiply the rule effects.
 TCP REJECT is supported through nft `reject with tcp reset` and revision-zero
 xtables REJECT/TCP_RESET for IPv4/IPv6. Admission requires an explicit TCP
 predicate in the same rule and a filter INPUT/FORWARD/OUTPUT context. Rejection
@@ -733,8 +820,9 @@ targets share that owner. Address/connection admission returns the corresponding
 Linux-family errno. Raw codes retain their wire value; `icmpx` uses its explicit
 IPv4/IPv6 code translation. On TUN/TAP, the packet owner sends an actual ICMP reply with checksum and
 a bounded quote of the original header, including IPv4 options. A retained
-packet channel uses the relay's generation-cached decision after rule changes;
-it does not re-evaluate the rules for every packet. Incoming, validated ICMP
+packet channel in `auto` uses the relay's generation-cached decision. In
+`packet`, each traversal evaluates current filters while retaining the NAT
+binding. Incoming, validated ICMP
 quotes can complete a pending packet-side TCP connection, including its existing
 readiness and `SO_ERROR` path. Tuple and SYN-sequence checks reject unrelated
 errors. Responses exclude multicast/broadcast, unspecified sources, corrupt
@@ -747,7 +835,7 @@ queue or asynchronous refusal delivery; a later policy denial can discard their
 traffic. Use the packet transport when wire-level error delivery is required.
 Ordinary socket read/write remains native; these limitations must not be
 described as complete Linux error-queue or host-firewall support.
-Logging outside the metadata-only NFLOG contract, packet queues, dynamic sets,
+Logging outside the NFLOG contract, packet queues, dynamic sets,
 flowtables, unsupported table flags,
 monitoring groups and other netfilter subsystems also return errors, not fake
 success. Whole stock firewalld configurations remain uncertified.
@@ -767,11 +855,14 @@ revision-one `connmark`/`CONNMARK` share the flow's conntrack mark and masked
 set/save/restore operations with native nft expressions. Packet and conntrack
 marks remain distinct. `SO_MARK` belongs to the logical endpoint, requires guest
 CAP_NET_ADMIN and participates in routing; it never sets Android's socket mark.
-Changing a mark after the socket has retained a data path returns `EBUSY`.
+Changing a TCP mark after retaining a data path returns `EBUSY`. A UDP mark
+change validates all retained direct paths before publishing the new mark
+and invalidates cached relay decisions. Failure leaves the old mark intact.
 `pkttype` and `rpfilter` use the common packet and route model. FIB queries share
 that model for address type, output interface/name and interface presence.
-TCP flags/options, NAT address pools, DNAT port ranges,
-randomization and other xtables extensions are rejected. Rule/chain deletion accepts their dumped metadata but
+The xtables adapter rejects TCP flags/options, NAT address pools, DNAT port
+ranges and randomization. Use native nft expressions for TCP flag matching
+in packet mode. Rule/chain deletion accepts their dumped metadata but
 uses the live handle/reference graph, never the caller's stale use count.
 
 `network_flow` records logical OUTPUT/PREROUTING/FORWARD/POSTROUTING/INPUT steps,
@@ -798,6 +889,10 @@ addresses. Reverse translation uses the corresponding destination/source NAT
 hook priority. A retained flow does not reselect NAT after an allocating rule
 changes; filtering still uses the current ruleset. A TCP stream accepted by a
 guest server owns both relay legs and survives closing its listening socket.
+On last close of an established outgoing socket, the relay drains bytes
+already accepted by the carrier before forwarding EOF. An orphaned relay
+expires after 60 seconds without progress. Explicit disconnect and pending
+connect cancellation do not enter this drain phase.
 UDP clients borrow the published socket, and DNAT flows depend on the
 publication. Removing that frontend closes its dependent flows; namespace
 teardown also retires independent streams in that namespace. The admission generation
@@ -825,7 +920,7 @@ acceptor and restores bind-only state without releasing the port. A real guest
 and NAT-before-bind use this common frontend lifetime; no per-application path
 or extra per-payload syscall is involved.
 
-Direct unfiltered TCP and outgoing native UDP keep native connected IO only when
+In `auto`, direct unfiltered TCP and outgoing native UDP keep native connected IO only when
 neither direction has potentially denying hooks. Policy updates evaluate each
 retained tuple in both directions, including first-payload and established
 states. Unrelated rules do not revoke these streams. Mark/conntrack updates are
@@ -840,7 +935,7 @@ packet accounting. New flows reaching counters use mediation. Each endpoint
 retains at most 1024 direct paths until close or disconnect. Relayed flows
 retain their original NAT binding, as do direct flows. Adding NAT chains and
 counters therefore cannot revoke an existing unmediated flow; non-NAT filter
-changes still undergo both-direction admission checks. Relayed flows
+changes still undergo both-direction admission checks. In `auto`, relayed flows
 cache decisions by fabric policy generation and revalidate in both directions
 after rules/topology changes. Private UDP uses the same relay even without
 filter rules: its queued source identity must survive sending-socket closure.

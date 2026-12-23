@@ -35,7 +35,7 @@ void md_network_raw4_detach(struct md_network_raw4 *s) {
 }
 int md_network_raw4_options(const struct md_network_raw4 *s) {
     return MD_NETWORK_PACKET_IPV4 | (s->info ? MD_NETWORK_PACKET_IPV4_INFO : 0)
-        | (s->receive_ttl ? MD_NETWORK_PACKET_IPV4_TTL : 0) | (s->timestamp ? MD_NETWORK_PACKET_TIMESTAMP : 0);
+        | (s->receive_ttl ? MD_NETWORK_PACKET_IPV4_TTL : 0);
 }
 static int accepts(const struct md_network_interface *link,struct md_ip_address destination) {
     return md_network_interface_has(link,destination) || md_network_interface_broadcast(link,destination);
@@ -70,6 +70,8 @@ void md_network_raw4_receive(struct md_network_namespace *n,const struct md_netw
     if (!accepts(link,md_ip_v4(h.daddr))) return;
     const unsigned char *payload=(const unsigned char *)frame+ETH_HLEN+header;
     struct md_filter_packet packet=packet_tuple(&h,payload,size-header);
+    struct md_filter_wire wire={.data=payload-header,.length=size,.header=header};
+    if (n->fabric->packet_mode) packet.wire=&wire;
     if (h.protocol==IPPROTO_UDP) {
         unsigned bytes=md_udp_length(payload,size-header,0);
         if (!bytes || !md_udp_checksum_valid(packet.source,packet.destination,payload,bytes)) return;
@@ -152,8 +154,9 @@ static long send_packet(struct md_network_raw4 *s,const void *data,size_t size,c
         memcpy(frame+ETH_HLEN+offsetof(struct iphdr,check),&check,sizeof(check));
         size_t ip_header=h.ihl*4U;
         struct md_filter_packet packet=packet_tuple(&h,frame+ETH_HLEN+ip_header,length-ETH_HLEN-ip_header);
-        error=stack && h.protocol==IPPROTO_ICMP ? 0
-            : md_network_flow_packet_policy(s->space,link,&packet,0,length-ETH_HLEN-ip_header);
+        struct md_filter_wire wire={.data=frame+ETH_HLEN,.length=length-ETH_HLEN,.header=ip_header};
+        if (s->space->fabric->packet_mode) packet.wire=&wire;
+        error=md_network_flow_packet_policy(s->space,link,&packet,0,length-ETH_HLEN-ip_header);
         if (!error && link->kind!=MD_LINK_LOOPBACK && md_network_interface_has(link,destination))
             md_network_raw4_receive(s->space,link,frame,length);
         else if (!error) error=stack ? md_network_stack_send_ip(s->space,link->info.index,frame+ETH_HLEN,length-ETH_HLEN)
@@ -188,7 +191,6 @@ long md_network_raw4_call(struct md_network_raw4 *s,long nr,const unsigned long 
     int *option=NULL,boolean=1;
     if (a[1]==SOL_SOCKET) {
         if (a[2]==SO_BROADCAST) option=&s->broadcast;
-        else if (a[2]==SO_TIMESTAMP) option=&s->timestamp;
     } else if (a[1]==IPPROTO_IP) {
         if (a[2]==IP_HDRINCL) option=&s->header;
         else if (a[2]==IP_PKTINFO) option=&s->info;

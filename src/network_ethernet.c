@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "network_ethernet.h"
+#include "network_ring.h"
 #include "packet_carrier.h"
 #include "network_tun.h"
 #include "network_stack.h"
@@ -25,14 +26,17 @@ struct md_ethernet_membership {
     uint64_t policy;
     unsigned count;
 };
-void md_network_ethernet_attach(struct md_network_ethernet *s,struct md_network_namespace *n,int peer,int type,int protocol) {
-    *s=(struct md_network_ethernet){.space=n,.peer=peer,.type=type,.protocol=(uint16_t)protocol,.next=n->ethernet};
+void md_network_ethernet_attach(struct md_network_ethernet *s,struct md_network_namespace *n,
+        struct md_packet_carrier *carrier,int type,int protocol) {
+    carrier->filter.at_capture=1;
+    *s=(struct md_network_ethernet){.space=n,.carrier=carrier,.event=-1,.type=type,.protocol=(uint16_t)protocol,.next=n->ethernet};
     n->ethernet=s;
 }
 void md_network_ethernet_detach(struct md_network_ethernet *s) {
     struct md_network_ethernet **at=&s->space->ethernet;
     while (*at && *at!=s) at=&(*at)->next;
     if (*at) *at=s->next;
+    md_network_ring_close(s);
     while (s->memberships) {
         struct md_ethernet_membership *m=s->memberships;
         s->memberships=m->next; free(m);
@@ -70,29 +74,42 @@ static unsigned packet_type(const struct md_network_interface *link,const struct
     if (frame->h_dest[0]&1) return PACKET_MULTICAST;
     return memcmp(frame->h_dest,link->info.address,ETH_ALEN) ? PACKET_OTHERHOST : PACKET_HOST;
 }
-static void deliver(struct md_network_namespace *n,const struct md_network_interface *link,
-        const struct md_network_ethernet *sender,const struct ethhdr *frame,size_t size,int outgoing) {
+static void observe(struct md_network_namespace *n,const struct md_network_interface *link,
+        const struct md_network_ethernet *sender,const void *data,size_t size,int outgoing,
+        const struct ethhdr *frame,uint16_t protocol) {
     struct md_network_packet header;
     int prepared=0;
     for (struct md_network_ethernet *s=n->ethernet;s;s=s->next) {
         if ((outgoing && s==sender) || !s->protocol || !md_network_device_matches(s->device,link)) continue;
         if (outgoing ? s->ignore_outgoing || s->protocol!=htons(ETH_P_ALL)
-                : s->protocol!=htons(ETH_P_ALL) && s->protocol!=frame->h_proto) continue;
+                : s->protocol!=htons(ETH_P_ALL) && s->protocol!=protocol) continue;
         if (!prepared) {
             header=(struct md_network_packet){.ethernet={.sll_family=AF_PACKET,.sll_ifindex=(int)link->info.index,
-                .sll_protocol=frame->h_proto,.sll_hatype=link->info.type,.sll_halen=ETH_ALEN,
-                .sll_pkttype=outgoing ? PACKET_OUTGOING : packet_type(link,frame)}};
-            memcpy(header.ethernet.sll_addr,frame->h_source,ETH_ALEN);
+                .sll_protocol=protocol,.sll_hatype=link->info.type,.sll_halen=frame ? ETH_ALEN : 0,
+                .sll_pkttype=outgoing ? PACKET_OUTGOING : frame ? packet_type(link,frame) : PACKET_HOST}};
+            if (frame) memcpy(header.ethernet.sll_addr,frame->h_source,ETH_ALEN);
+            clock_gettime(CLOCK_REALTIME,&header.arrival);
             prepared=1;
         }
-        size_t skip=s->type==SOCK_DGRAM ? sizeof(*frame) : 0;
+        size_t skip=frame && s->type==SOCK_DGRAM ? sizeof(*frame) : 0;
         header.auxiliary=(struct tpacket_auxdata){.tp_status=TP_STATUS_USER,
-            .tp_len=(uint32_t)(size-skip),.tp_snaplen=(uint32_t)(size-skip),.tp_net=skip ? 0 : ETH_HLEN};
-        const struct md_packet_body body={.data=(const char *)frame+skip,.size=size-skip};
-        md_packet_notify(s->peer,&header,&body,&s->overflow);
+            .tp_len=(uint32_t)(size-skip),.tp_snaplen=(uint32_t)(size-skip),.tp_net=frame && !skip ? ETH_HLEN : 0};
+        md_network_capture(s,&header,(const char *)data+skip,size-skip);
     }
 }
-struct frame_delivery { const struct md_network_ethernet *sender; size_t size; struct md_network_tc_frame *copies; };
+void md_network_observe_ip(struct md_network_namespace *n,const struct md_network_interface *link,
+        const void *data,size_t size,int outgoing) {
+    if (!n->ethernet || !size) return;
+    unsigned version=*(const unsigned char *)data>>4;
+    if (version==4 || version==6)
+        observe(n,link,NULL,data,size,outgoing,NULL,htons(version==4 ? ETH_P_IP : ETH_P_IPV6));
+}
+struct frame_delivery {
+    const struct md_network_ethernet *sender;
+    size_t size;
+    struct md_network_tc_frame *copies;
+    int uplink;
+};
 static int frame_visit(void *context,struct md_network_namespace *n,struct md_network_interface *link,int outgoing,const void **payload) {
     struct frame_delivery *d=context;
     if (outgoing && link->tc) {
@@ -104,7 +121,8 @@ static int frame_visit(void *context,struct md_network_namespace *n,struct md_ne
         }
     }
     const struct ethhdr *frame=*payload;
-    deliver(n,link,d->sender,frame,d->size,outgoing);
+    observe(n,link,d->sender,frame,d->size,outgoing,frame,frame->h_proto);
+    if (d->uplink) return md_network_stack_uplink(n,link,frame,d->size);
     if (outgoing && link->kind==MD_LINK_TAP) md_network_tun_output(n,link->info.index,frame,d->size);
     if (outgoing && link->kind==MD_LINK_VXLAN) return md_network_vxlan_output(n,link,frame,d->size);
     if (!outgoing && md_network_stack_has_link(n,link->info.index)) {
@@ -116,12 +134,12 @@ static int frame_visit(void *context,struct md_network_namespace *n,struct md_ne
     return 0;
 }
 static int frame_walk(struct md_network_namespace *space,struct md_network_interface *source,
-        const struct md_network_ethernet *sender,const void *data,size_t size,int ingress) {
+        struct frame_delivery delivery,const void *data,int ingress) {
+    size_t size=delivery.size;
     if (size<ETH_HLEN) return -EINVAL;
     const struct ethhdr *frame=data;
     static const unsigned char reserved[5]={1,0x80,0xc2,0,0};
     int link_local=!memcmp(frame->h_dest,reserved,sizeof(reserved)) && frame->h_dest[5]<=15;
-    struct frame_delivery delivery={.sender=sender,.size=size};
     int result=ingress ? md_network_link_ingress(space,source,link_local,frame_visit,&delivery,frame)
         : md_network_link_walk(space,source,link_local,frame_visit,&delivery,frame);
     while (delivery.copies) {
@@ -132,11 +150,17 @@ static int frame_walk(struct md_network_namespace *space,struct md_network_inter
 }
 int md_network_ethernet_transmit(struct md_network_namespace *space,struct md_network_interface *source,
         const struct md_network_ethernet *s,const void *data,size_t size) {
-    return frame_walk(space,source,s,data,size,0);
+    return frame_walk(space,source,(struct frame_delivery){.sender=s,.size=size},data,0);
+}
+/* Only stack output reaches the socket boundary. Neither injection via a
+ * packet socket nor forwarding an arbitrary Ethernet frame grants access. */
+int md_network_ethernet_uplink(struct md_network_namespace *space,struct md_network_interface *source,
+        const void *data,size_t size) {
+    return frame_walk(space,source,(struct frame_delivery){.size=size,.uplink=1},data,0);
 }
 int md_network_ethernet_receive(struct md_network_namespace *space,struct md_network_interface *source,
         const void *data,size_t size) {
-    return frame_walk(space,source,NULL,data,size,1);
+    return frame_walk(space,source,(struct frame_delivery){.size=size},data,1);
 }
 static long send_frame(struct md_network_ethernet *s,const void *data,size_t size,const struct md_network_send *destination) {
     if (destination && destination->control_size) return -EOPNOTSUPP;
@@ -187,8 +211,11 @@ long md_network_ethernet_call(struct md_network_ethernet *s,long nr,const unsign
         struct sockaddr_ll address={.sll_family=AF_PACKET,.sll_protocol=s->protocol,.sll_ifindex=(int)s->device.index};
         struct md_network_interface *link=md_network_interface_find(s->space,s->device.index,NULL);
         if (link && md_network_device_matches(s->device,link)) {
-            address.sll_hatype=link->info.type; address.sll_halen=ETH_ALEN;
-            memcpy(address.sll_addr,link->info.address,ETH_ALEN);
+            address.sll_hatype=link->info.type;
+            if (link->info.type!=ARPHRD_NONE) {
+                address.sll_halen=ETH_ALEN;
+                memcpy(address.sll_addr,link->info.address,ETH_ALEN);
+            }
         }
         memcpy(data,&address,sizeof(address)); return sizeof(address);
     }
@@ -214,5 +241,7 @@ long md_network_ethernet_call(struct md_network_ethernet *s,long nr,const unsign
         if (capacity<sizeof(int)) return -EINVAL;
         memcpy(data,&s->auxiliary,sizeof(int)); return sizeof(int);
     }
+    if ((nr==SYS_getsockopt || nr==SYS_setsockopt) && a[1]==SOL_PACKET)
+        return md_network_ring_option(s,nr==SYS_setsockopt,a[2],data,capacity,size);
     return -EOPNOTSUPP;
 }

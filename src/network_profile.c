@@ -75,7 +75,8 @@ int md_network_profile_ip(const char *text,struct md_ip_address *out) {
     return 0;
 }
 int md_network_profile_option(const char *option) {
-    return equal(option,"--network") || equal(option,"--publish") || equal(option,"-p") || equal(option,"--dns")
+    return equal(option,"--network") || equal(option,"--network-stack")
+        || equal(option,"--publish") || equal(option,"-p") || equal(option,"--dns")
         || equal(option,"--subnet") || equal(option,"--ip") || equal(option,"--ip6") || equal(option,"--gateway");
 }
 static int subnet(const char *text,struct md_ip_address *ip,unsigned *prefix) {
@@ -197,6 +198,13 @@ int md_network_profile_add(struct md_network_profile *p,const char *option,const
         else return -EINVAL;
         p->policy=policy; p->selected=1; return 0;
     }
+    if (equal(option,"--network-stack")) {
+        if (p->stack_selected) return -EEXIST;
+        if (equal(value,"packet")) p->packet_mode=1;
+        else if (!equal(value,"auto")) return -EINVAL;
+        p->stack_selected=1;
+        return 0;
+    }
     if (equal(option,"--dns")) {
         struct md_ip_address ip;
         int error=md_network_profile_nameserver(value,&ip);
@@ -233,25 +241,37 @@ int md_network_profile_add(struct md_network_profile *p,const char *option,const
     }
     p->ports[p->count++]=port; return 0;
 }
-int md_network_profile_validate(const struct md_network_profile *p) {
-    if (!p || (unsigned)p->policy>MD_NETWORK_BACKEND_ROUTED || p->count>MD_NETWORK_PUBLICATIONS_MAX
-            || p->dns_count>MD_NETWORK_DNS_MAX) return -EINVAL;
-    if (p->count && p->policy!=MD_NETWORK_BRIDGE) return -EINVAL;
-    if (p->auto_publish && p->policy!=MD_NETWORK_BACKEND_ROUTED) return -EINVAL;
-    if (p->dns_count && p->policy==MD_NETWORK_NONE) return -EINVAL;
-    for (unsigned i=0;i<2;++i) {
+static const char *conflict(const struct md_network_profile *p) {
+    if (p->packet_mode && p->policy==MD_NETWORK_HOST)
+        return "--network-stack packet requires --network none, bridge or routed";
+    if (p->count && p->policy!=MD_NETWORK_BRIDGE) return "port mappings require --network bridge";
+    if (p->auto_publish && p->policy!=MD_NETWORK_BACKEND_ROUTED) return "--publish auto requires --network routed";
+    if (p->dns_count && p->policy==MD_NETWORK_NONE) return "--dns is incompatible with --network none";
+    if (p->policy!=MD_NETWORK_BRIDGE) for (unsigned i=0;i<2;++i) {
         const struct md_network_family_options *o=&p->families[i];
-        if ((o->subnet || o->address || o->gateway) && p->policy!=MD_NETWORK_BRIDGE) return -EINVAL;
-        if (p->policy==MD_NETWORK_BRIDGE) {
-            struct md_network_family_config c;
-            int error=md_network_profile_family(p,i ? AF_INET6 : AF_INET,&c);
-            if (error) return error;
-        }
+        if (o->subnet || o->address || o->gateway) return "custom network addressing requires --network bridge";
     }
     return 0;
 }
+int md_network_profile_check(const struct md_network_profile *p,const char **reason) {
+    if (reason) *reason="invalid network profile";
+    if (!p || (unsigned)p->policy>MD_NETWORK_BACKEND_ROUTED || p->count>MD_NETWORK_PUBLICATIONS_MAX
+            || p->dns_count>MD_NETWORK_DNS_MAX) return -EINVAL;
+    const char *incompatible=conflict(p);
+    if (incompatible) {
+        if (reason) *reason=incompatible;
+        return -EINVAL;
+    }
+    if (p->policy==MD_NETWORK_BRIDGE) for (unsigned i=0;i<2;++i) {
+        struct md_network_family_config c;
+        int error=md_network_profile_family(p,i ? AF_INET6 : AF_INET,&c);
+        if (error) return error;
+    }
+    if (reason) *reason=0;
+    return 0;
+}
 unsigned md_network_profile_arguments(const struct md_network_profile *p,char **out) {
-    unsigned count=2*(p->selected+p->auto_publish+p->count+p->dns_count);
+    unsigned count=2*(p->selected+p->packet_mode+p->auto_publish+p->count+p->dns_count);
     for (unsigned i=0;i<2;++i) count+=2*(!!p->families[i].subnet+!!p->families[i].address+!!p->families[i].gateway);
     if (!out) return count;
     unsigned n=0;
@@ -259,6 +279,7 @@ unsigned md_network_profile_arguments(const struct md_network_profile *p,char **
         const char *names[]={"host","none","bridge","routed"};
         out[n++]="--network"; out[n++]=(char *)names[p->policy];
     }
+    if (p->packet_mode) { out[n++]="--network-stack"; out[n++]="packet"; }
     if (p->auto_publish) { out[n++]="--publish"; out[n++]="auto"; }
     for (unsigned i=0;i<p->count;++i) { out[n++]="-p"; out[n++]=(char *)p->ports[i].argument; }
     for (unsigned i=0;i<p->dns_count;++i) { out[n++]="--dns"; out[n++]=(char *)p->dns[i]; }

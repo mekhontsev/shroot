@@ -2,6 +2,7 @@
 #define MD_NETWORK_PACKET_H
 #include <stdint.h>
 #include <stddef.h>
+#include <time.h>
 #include <linux/if_packet.h>
 #include "pid_namespace.h"
 
@@ -26,9 +27,9 @@ struct md_network_packet {
             };
             unsigned interface;
             int hops;
-            int64_t seconds, microseconds;
         } ip;
     };
+    struct timespec arrival;
 };
 /* A device event has a fixed kernel sender. Only its group travels on the queue. */
 enum md_packet_prefix {
@@ -55,6 +56,6 @@ enum { MD_NETWORK_PACKET_INFO=1, MD_NETWORK_PACKET_CREDENTIALS=2, MD_NETWORK_PAC
     MD_NETWORK_PACKET_IPV6=8, MD_NETWORK_PACKET_IPV6_INFO=16, MD_NETWORK_PACKET_IPV6_HOPS=32,
     MD_NETWORK_PACKET_TIMESTAMP=64, MD_NETWORK_PACKET_IPV4=128,
     MD_NETWORK_PACKET_IPV4_INFO=256, MD_NETWORK_PACKET_IPV4_TTL=512,
-    MD_NETWORK_PACKET_AUXDATA=1024 };
+    MD_NETWORK_PACKET_AUXDATA=1024, MD_NETWORK_PACKET_TIMESTAMPNS=2048 };
 long md_network_packet_receive(long,const unsigned long *,enum md_packet_prefix);
 #endif

@@ -42,6 +42,7 @@ struct listener {
     int group_hops;
 };
 struct stream_buffer { size_t begin, end; unsigned char data[65536]; };
+enum { STREAM_DRAIN_IDLE_MS=60000 };
 struct datagram_target { const void *receiver; struct md_inet_address address; int reflect; };
 struct datagram { struct datagram *next; size_t size; struct datagram_target target; unsigned char data[]; };
 struct datagram_queue { struct datagram *head, *tail; size_t bytes, count; };
@@ -65,7 +66,7 @@ struct flow {
     unsigned started, forgotten;
     unsigned packet_input;
     uint64_t packet_policy, packet_destination;
-    int group, group_hops;
+    int group, group_hops, transit;
     int64_t deadline;
 };
 struct md_network_forward {
@@ -74,7 +75,7 @@ struct md_network_forward {
     int epoll, wake, stopped;
     uint64_t next_id;
     int64_t now, next_expiry;
-    size_t flows, streams, listeners;
+    size_t flows, streams, listeners, transit;
     uint64_t dropped_datagrams;
     struct listener *ports;
     struct flow *connections;
@@ -201,6 +202,7 @@ static void drop_flow(struct md_network_forward *f,struct flow *c) {
         if (c->sibling) c->sibling->previous_sibling=c->previous_sibling;
     }
     --f->flows;
+    if (c->transit) --f->transit;
     if (c->type==SOCK_STREAM) --f->streams;
     for (unsigned leg=0;leg<2;++leg) if (c->fd[leg]>=0 && (leg || !borrowed_front(c))) {
         if (!c->draining) epoll_ctl(f->epoll,EPOLL_CTL_DEL,c->fd[leg],NULL);
@@ -278,6 +280,7 @@ static int datagram_receiver(struct md_network_forward *f,struct flow *c) {
     const void *receiver=NULL;
     if (md_network_endpoint_resolve(f->fabric,&c->path,SOCK_DGRAM,&target,&receiver) || !receiver)
         return 0;
+    if (c->receiver!=receiver) c->checked[1]=0;
     c->receiver=receiver; c->target=target; c->receiver_closed=0;
     c->receiver_generation=f->fabric->endpoint_generation;
     return 1;
@@ -321,6 +324,7 @@ void md_network_forward_forget(struct md_network_namespace *n,uint64_t *ids,size
         if (c->type==SOCK_STREAM) {
             struct md_network_tracking_entry *e=md_network_tracking_find(&c->tracking,n->inode);
             if (e && e->id && bsearch(&e->id,ids,count,sizeof(*ids),connection_id_order)) {
+                if (c->transit) { drop_flow(f,c); continue; }
                 md_network_tracking_forget(&c->tracking,f->fabric,e);
                 c->checked[0]=c->checked[1]=0;
             }
@@ -367,7 +371,10 @@ static int connect_target(const void *endpoint,int type,struct md_network_transp
     return fd;
 }
 static int check(struct md_network_forward *f,struct flow *c,unsigned direction) {
+    if (c->path.packet_policy) return 0;
     if (c->checked[direction]!=f->fabric->policy_generation) {
+        if (direction && c->type==SOCK_DGRAM)
+            c->path.reply_mark=md_network_endpoint_mark(c->receiver);
         uint64_t revision=c->tracking.revision;
         c->denied[direction]=md_network_flow_tracked(f->fabric,&c->path,direction,!c->started,
             &c->accounting[direction],&c->tracking);
@@ -376,15 +383,19 @@ static int check(struct md_network_forward *f,struct flow *c,unsigned direction)
     }
     return c->denied[direction];
 }
-static int packet_policy(void *context,unsigned direction,size_t bytes,struct md_network_rejection *rejection) {
+static int packet_policy(void *context,unsigned direction,const struct md_filter_wire *wire,size_t bytes,
+        struct md_network_rejection *rejection) {
     struct flow *c=context;
-    int error=check(c->owner,c,direction);
+    if (wire && direction && c->type==SOCK_DGRAM)
+        c->path.reply_mark=md_network_endpoint_mark(c->receiver);
+    int error=wire ? md_network_flow_wire(c->owner->fabric,&c->path,direction,wire,&c->tracking)
+        : check(c->owner,c,direction);
     *rejection=c->path.rejection[direction];
-    if(error) md_filter_account(&c->accounting[direction],bytes);
+    if(error && !wire) md_filter_account(&c->accounting[direction],bytes);
     return error;
 }
 static void account(struct flow *c,unsigned direction,size_t bytes) {
-    md_filter_account(&c->accounting[direction],bytes);
+    if (!c->path.packet_policy) md_filter_account(&c->accounting[direction],bytes);
     if (c->type==SOCK_STREAM) {
         uint64_t revision=c->tracking.revision;
         md_network_tracking_touch(&c->tracking,c->owner->fabric,&c->owner->next_id,c->owner->now);
@@ -400,6 +411,7 @@ static void reset_stream(int fd) {
     setsockopt(fd,SOL_SOCKET,SO_LINGER,&reset,sizeof(reset));
 }
 static int interests(struct md_network_forward *f,struct flow *c) {
+    if (c->transit) return 0;
     if(c->front_channel && md_network_stack_result(c->front_channel)) return md_network_stack_result(c->front_channel);
     if (c->packet_channel) {
         int result=md_network_stack_result(c->packet_channel);
@@ -449,7 +461,8 @@ struct flow_front {
     struct listener *listener;
     const void *endpoint;
     uint64_t space;
-    int type, fd;
+    int type, fd, transit;
+    int *upstream;
     struct md_inet_address gateway, client;
 };
 static struct flow_front listener_front(struct listener *l,int fd,const struct md_inet_address *client) {
@@ -480,16 +493,25 @@ static struct flow *new_flow(struct md_network_forward *f,struct flow_front fron
     c->space=front.space; c->endpoint=front.endpoint;
     c->client=front.client; c->path=*path; c->gateway=front.gateway;
     c->target=*target;
-    c->receiver=receiver;
+    /* A UDP binding supplies the receiver for later datagrams. A TCP
+     * listener only selected the target; it never owns an accepted stream. */
+    c->receiver=c->type==SOCK_DGRAM ? receiver : NULL;
     c->receiver_generation=f->fabric->endpoint_generation;
     c->id=++f->next_id;
-    if (c->type==SOCK_STREAM && l && !l->external && l->upstream_fd>=0) {
+    if (front.transit) {
+        /* Forward IP in place. Only tuple, tracking and expiry belong here;
+         * no local TCP handshake, stream buffers, carriers or epoll watches. */
+        c->transit=1;
+    } else if (front.upstream && *front.upstream>=0) {
+        c->fd[1]=*front.upstream; *front.upstream=-1;
+        if (md_inet_name(c->fd[1],0,&c->remote)) goto failed;
+    } else if (c->type==SOCK_STREAM && l && !l->external && l->upstream_fd>=0) {
         c->fd[1]=l->upstream_fd; l->upstream_fd=-1;
         c->connecting=l->upstream_connecting;
         c->packet_channel=l->packet_channel; l->packet_channel=NULL;
         if (!c->packet_channel && md_inet_name(c->fd[1],0,&c->remote)) goto failed;
     } else if (path->packet_space) {
-        c->fd[1]=md_network_stack_connect(f->fabric,path,c->type,&c->packet_channel);
+        c->fd[1]=md_network_stack_connect(f->fabric,&c->path,c->type,&c->packet_channel);
         if (c->fd[1]<0) { errno=-c->fd[1]; goto failed; }
         c->connecting=c->type==SOCK_STREAM;
     } else {
@@ -498,7 +520,9 @@ static struct flow *new_flow(struct md_network_forward *f,struct flow_front fron
         if (c->fd[1]<0) { errno=-c->fd[1]; goto failed; }
     }
     if (c->type==SOCK_STREAM) {
-        c->buffer=calloc(2,sizeof(*c->buffer)); if (!c->buffer) goto failed;
+        if (!c->transit) {
+            c->buffer=calloc(2,sizeof(*c->buffer)); if (!c->buffer) goto failed;
+        }
         md_network_tracking_init(&c->tracking,f->fabric,path,&f->next_id,md_network_lifetime_now());
     }
     c->deadline=c->type==SOCK_DGRAM || c->connecting ? md_network_lifetime_now()+30000 : INT64_MAX;
@@ -513,13 +537,14 @@ static struct flow *new_flow(struct md_network_forward *f,struct flow_front fron
         l->clients=c;
     }
     if (c->type==SOCK_STREAM) ++f->streams;
-    md_network_stack_set_policy(c->packet_channel,c,1,packet_policy);
+    if (c->transit) ++f->transit;
+    md_network_stack_set_policy(c->packet_channel,c,1,packet_policy,&c->path);
     error=interests(f,c);
     if (error) {
         if (!borrowed_front(c) && front.fd>=0) epoll_ctl(f->epoll,EPOLL_CTL_DEL,front.fd,NULL);
         c->fd[0]=-1; drop_flow(f,c); errno=-error; return NULL;
     }
-    if (c->type==SOCK_STREAM && !c->connecting) md_network_endpoint_connect_complete(c->endpoint,0);
+    if (c->type==SOCK_STREAM && !c->connecting && !c->transit) md_network_endpoint_connect_complete(c->endpoint,0);
     schedule_flow(c);
     return c;
 failed:
@@ -558,7 +583,8 @@ static int incoming_path(struct md_network_forward *f,struct listener *l,const s
      * listener through DNAT and leak a loopback source into a private link. */
     int host_local=md_ip_is_loopback(client->ip) && md_ip_is_loopback(local->ip);
     int error=md_network_flow_route(n,&p,!host_local,0,path);
-    if (!error && !p.dnat && !l->endpoint) error=-ECONNREFUSED;
+    if (path->native_ingress) path->require_dnat=!l->endpoint;
+    else if (!error && !p.dnat && !l->endpoint) error=-ECONNREFUSED;
     const void *receiver=NULL;
     if (!error) error=md_network_endpoint_resolve(f->fabric,path,l->type,target,&receiver);
     /* A shared wildcard publication can outlive its wildcard endpoint. Do not
@@ -676,7 +702,7 @@ static int reconnect_datagram(struct md_network_forward *f,struct flow *c) {
     c->fd[1]=fd; c->packet_channel=channel; c->path=path; c->target=target; c->remote=remote;
     c->receiver=receiver; c->receiver_generation=f->fabric->endpoint_generation; c->forgotten=0;
     touch_datagram(c);
-    md_network_stack_set_policy(channel,c,1,packet_policy);
+    md_network_stack_set_policy(channel,c,1,packet_policy,&c->path);
     return 0;
 }
 static int datagram_submit(struct md_network_forward *f,struct flow *c,unsigned direction,const void *data,size_t size) {
@@ -823,13 +849,19 @@ static void group_send(struct md_network_forward *f,struct listener *l,const voi
         .hops=l->group_hops<0 ? m->hops : l->group_hops,.loop=m->loop};
     struct md_filter_packet p=l->path.original;
     p.state=l->group_started ? 2 : 8;
-    int routed=md_network_flow_group_output(n,link,&p,&d.path);
-    struct md_filter_accounting accounting={0};
-    int error=md_network_flow_accounting(f->fabric,&d.path,0,!l->group_started,&accounting);
-    md_filter_account(&accounting,size); free(accounting.cells);
-    if (error || routed) return;
-    if (link->kind!=MD_LINK_LOOPBACK) group_visit(&d,n,link,0,NULL);
-    if (md_network_link_walk(n,link,0,group_visit,&d,NULL)) ++f->dropped_datagrams;
+    if (n->fabric->packet_mode) {
+        if (md_network_stack_group(n,link->info.index,&p,d.hops,d.loop,data,size)) {
+            ++f->dropped_datagrams; return;
+        }
+    } else {
+        int routed=md_network_flow_group_output(n,link,&p,&d.path);
+        struct md_filter_accounting accounting={0};
+        int error=md_network_flow_accounting(f->fabric,&d.path,0,!l->group_started,&accounting);
+        md_filter_account(&accounting,size); free(accounting.cells);
+        if (error || routed) return;
+        if (link->kind!=MD_LINK_LOOPBACK) group_visit(&d,n,link,0,NULL);
+        if (md_network_link_walk(n,link,0,group_visit,&d,NULL)) ++f->dropped_datagrams;
+    }
     l->group_started=1;
     l->deadline=md_network_lifetime_now()+30000;
     schedule(f,l->deadline);
@@ -897,7 +929,10 @@ static int stream_event(struct md_network_forward *f,struct flow *c,unsigned leg
         struct stream_buffer *b=&c->buffer[direction];
         if (b->end && !check(f,c,direction)) {
             ssize_t bytes=send(c->fd[1-direction],b->data+b->begin,b->end-b->begin,MSG_DONTWAIT|MSG_NOSIGNAL);
-            if (bytes>0) { b->begin+=(size_t)bytes; if (b->begin==b->end) b->begin=b->end=0; }
+            if (bytes>0) {
+                b->begin+=(size_t)bytes; if (b->begin==b->end) b->begin=b->end=0;
+                if (c->deadline!=INT64_MAX) c->deadline=f->now+STREAM_DRAIN_IDLE_MS;
+            }
             else if (bytes<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR) return -errno;
         }
     }
@@ -922,6 +957,7 @@ static void *run(void *context) {
             if (c->type!=SOCK_STREAM) continue;
             uint64_t revision=c->tracking.revision;
             md_network_tracking_expire(&c->tracking,f->fabric,f->now);
+            if (c->transit && c->tracking.missing) { drop_flow(f,c); continue; }
             if (revision!=c->tracking.revision) {
                 c->checked[0]=c->checked[1]=0;
                 int error=interests(f,c);
@@ -1238,8 +1274,9 @@ int md_network_forward_route(struct md_network_namespace *n,const void *endpoint
     /* Retain the real connect and publish its eventual result through the
      * endpoint. The local handshake alone is not connection completion. */
     struct md_inet_address local;
+    l->path=*path;
     if (path->packet_space) {
-        l->upstream_fd=md_network_stack_connect(n->fabric,path,type,&l->packet_channel);
+        l->upstream_fd=md_network_stack_connect(n->fabric,&l->path,type,&l->packet_channel);
         l->upstream_connecting=1;
     } else l->upstream_fd=connect_target(endpoint,type,path->transport,target,&local,&l->upstream_connecting,0);
     if (l->upstream_fd<0) {
@@ -1247,25 +1284,69 @@ int md_network_forward_route(struct md_network_namespace *n,const void *endpoint
         drop_listener(f,l); return error;
     }
     l->endpoint=endpoint; l->client=*client; l->client.ip=address.ip;
-    l->target=*target; l->path=*path; l->active=1;
+    l->target=*target; l->active=1;
     *destination=l->address;
     wake(f); return 0;
 }
-int md_network_forward_packet(struct md_network_namespace *n,unsigned input,int type,
-        const struct md_filter_packet *packet,int fd,struct md_stack_channel *channel) {
-    struct md_network_flow_path path;
-    struct md_filter_packet p=*packet;
-    int error=md_network_flow_route(n,&p,1,input,&path);
+int md_network_forward_ingress(struct md_network_namespace *n,unsigned input,struct md_filter_packet *p,
+        struct md_network_flow_path *path) {
+    struct md_network_forward *f=n->fabric->forward;
+    unsigned reverse=0;
+    struct flow *c=NULL;
+    if (p->wire && f->transit) for (c=f->connections;c;c=c->next) {
+        if (!c->transit || c->space!=n->inode) continue;
+        if (input==c->path.steps[0].packet.input && md_network_tuple_matches(p,&c->path.original,0)) break;
+        if (input==c->path.packet_output && md_network_tuple_matches(p,&c->path.translated,1)) { reverse=1; break; }
+    }
+    if (c) {
+        path=&c->path;
+        int error=md_network_flow_wire(n->fabric,path,reverse,p->wire,&c->tracking);
+        if (error) { p->rejection=path->rejection[reverse]; return error; }
+    } else {
+        int error=md_network_flow_route(n,p,1,input,path);
+        if (error || !p->wire || !path->packet_space) return error;
+        int type=p->protocol==IPPROTO_TCP ? SOCK_STREAM : SOCK_DGRAM;
+        struct flow_front front=private_front(n,type,p->source.family);
+        front.transit=1;
+        c=new_flow(f,front,path,&(struct md_inet_address){0},NULL);
+        if (!c) return -errno;
+    }
+    struct md_filter_packet hop=path->translated;
+    unsigned output=path->packet_output;
+    if (reverse) {
+        hop.source=path->original.destination; hop.destination=path->original.source;
+        hop.source_port=path->original.destination_port; hop.destination_port=path->original.source_port;
+        output=path->steps[0].packet.input;
+    }
+    hop.wire=p->wire;
+    int error=md_network_stack_route_ip(n,output,&hop);
+    if (error) return error;
+    if (c->type==SOCK_STREAM) {
+        unsigned flags=p->wire->data[p->wire->header+13];
+        if (flags&0x04) { drop_flow(f,c); return 1; }
+        if (flags&0x01) c->tracking.half_closed=1;
+        md_network_tracking_touch(&c->tracking,n->fabric,&f->next_id,md_network_lifetime_now());
+        schedule_flow(c);
+    } else touch_datagram(c);
+    return 1;
+}
+int md_network_forward_upstream(const struct md_network_flow_path *path,int *connecting) {
+    struct md_inet_address local,target={.ip=path->translated.destination,.port=path->translated.destination_port};
+    return connect_target(NULL,SOCK_STREAM,path->transport,&target,&local,connecting,0);
+}
+int md_network_forward_packet(struct md_network_namespace *n,int type,
+        struct md_network_flow_path *path,int fd,struct md_stack_channel *channel,int *upstream) {
     struct md_inet_address target;
     const void *endpoint=NULL;
-    if(!error) error=md_network_endpoint_resolve(n->fabric,&path,type,&target,&endpoint);
+    int error=md_network_endpoint_resolve(n->fabric,path,type,&target,&endpoint);
     if(error) return error;
-    struct flow_front front=private_front(n,type,packet->source.family);
-    front.fd=fd;
-    struct flow *c=new_flow(n->fabric->forward,front,&path,&target,endpoint);
+    struct flow_front front=private_front(n,type,path->original.source.family);
+    if (upstream && *upstream>=0 && endpoint) return -ECONNREFUSED;
+    front.fd=fd; front.upstream=upstream;
+    struct flow *c=new_flow(n->fabric->forward,front,path,&target,endpoint);
     if(!c) return -errno;
     c->front_channel=channel;
-    md_network_stack_set_policy(channel,c,0,packet_policy);
+    md_network_stack_set_policy(channel,c,0,packet_policy,&c->path);
     wake(n->fabric->forward); return 0;
 }
 int md_network_forward_datagram(struct md_network_namespace *n,unsigned input,
@@ -1282,10 +1363,16 @@ int md_network_forward_datagram(struct md_network_namespace *n,unsigned input,
         path.original.fib_type=path.translated.fib_type=md_ip_multicast(packet->destination)
             ? RTN_MULTICAST : RTN_BROADCAST;
         error=md_network_flow_group_input(n,link,&path);
-        struct md_filter_accounting accounting={0};
-        int denied=md_network_flow_accounting(n->fabric,&path,0,1,&accounting);
-        md_filter_account(&accounting,size); free(accounting.cells);
-        if (error || denied) return error ? error : denied;
+        if (packet->wire) {
+            path.original.wire=path.translated.wire=NULL;
+            path.packet_policy=1;
+        } else {
+            struct md_filter_accounting accounting={0};
+            int denied=md_network_flow_accounting(n->fabric,&path,0,1,&accounting);
+            md_filter_account(&accounting,size); free(accounting.cells);
+            if (!error) error=denied;
+        }
+        if (error) return error;
         group_deliver(f,private_front(n,SOCK_DGRAM,packet->source.family),n,link,&path,(int)hops,data,size);
         wake(f); return 0;
     }
@@ -1398,6 +1485,18 @@ int md_network_forward_destination(struct md_network_namespace *n,const void *en
     }
     return 0;
 }
+void md_network_forward_datagram_mark(struct md_network_namespace *n,const void *endpoint,uint32_t mark) {
+    struct md_network_forward *f=n->fabric->forward;
+    if (!f) return;
+    for (struct flow *c=f->connections;c;c=c->next) {
+        if (c->type!=SOCK_DGRAM) continue;
+        if (c->endpoint==endpoint) {
+            c->path.original.mark=mark;
+            c->checked[0]=0;
+        }
+        if (c->receiver==endpoint) c->checked[1]=0;
+    }
+}
 int md_network_forward_endpoint_active(struct md_network_namespace *n,const void *endpoint) {
     struct md_network_forward *f=n->fabric->forward;
     if (!f) return 0;
@@ -1407,7 +1506,7 @@ int md_network_forward_endpoint_active(struct md_network_namespace *n,const void
         if (c->endpoint==endpoint || c->receiver==endpoint) return 1;
     return 0;
 }
-void md_network_forward_endpoint_disconnected(struct md_network_namespace *n,const void *endpoint,int unbound) {
+static void retire_endpoint(struct md_network_namespace *n,const void *endpoint,int unbound,int closed) {
     struct md_network_forward *f=n->fabric->forward; if (!f) return;
     struct listener *l=f->ports;
     while (l) {
@@ -1427,17 +1526,32 @@ void md_network_forward_endpoint_disconnected(struct md_network_namespace *n,con
     while (c) {
         struct flow *next=c->next;
         int sender=c->endpoint==endpoint, receiver=c->receiver==endpoint;
+        if (c->type==SOCK_STREAM) {
+            if (sender) {
+                c->endpoint=NULL;
+                /* Last close relinquishes the endpoint, not bytes already
+                 * accepted by the carrier. Drain through EOF and FIN, bounding
+                 * idle orphans independently of conntrack record expiry. */
+                if (!closed || c->connecting) drop_flow(f,c);
+                else {
+                    c->deadline=md_network_lifetime_now()+STREAM_DRAIN_IDLE_MS;
+                    schedule_flow(c);
+                }
+            }
+            c=next;
+            continue;
+        }
         /* A reusable worker can reply before it has ever been selected for
          * ingress. Drain one normal relay batch while its binding still proves
          * the source, without granting a future owner of the port that right. */
-        if (c->type==SOCK_DGRAM && !sender && !c->group && !c->forgotten && local_datagram(c)
+        if (!sender && !c->group && !c->forgotten && local_datagram(c)
                 && (!receiver || borrowed_front(c)) && md_network_endpoint_can_reply(endpoint,&c->path))
             udp_receive(f,c,1);
         if (sender) c->endpoint=NULL;
         if (receiver) { c->receiver=NULL; c->receiver_closed=1; }
         for (struct datagram *d=c->datagrams[0].head;d;d=d->next)
             if (d->target.receiver==endpoint) d->target.receiver=NULL;
-        if ((sender || receiver) && (c->type!=SOCK_DGRAM || (!c->endpoint && !c->receiver && !borrowed_front(c))
+        if ((sender || receiver) && ((!c->endpoint && !c->receiver && !borrowed_front(c))
                 || (c->forgotten && !datagram_owned_carrier(c))))
             drop_flow(f,c);
         /* A surviving private peer may still receive already queued data.
@@ -1447,8 +1561,11 @@ void md_network_forward_endpoint_disconnected(struct md_network_namespace *n,con
     }
     wake(f);
 }
+void md_network_forward_endpoint_disconnected(struct md_network_namespace *n,const void *endpoint,int unbound) {
+    retire_endpoint(n,endpoint,unbound,0);
+}
 void md_network_forward_endpoint_closed(struct md_network_namespace *n,const void *endpoint) {
-    md_network_forward_endpoint_disconnected(n,endpoint,1);
+    retire_endpoint(n,endpoint,1,1);
 }
 static int path_uses_space(const struct md_network_flow_path *path,uint64_t space) {
     if(path->packet_space==space || path->destination==space || path->native_space==space) return 1;

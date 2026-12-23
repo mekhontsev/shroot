@@ -9,6 +9,7 @@ static inline void shroot_launch_usage(FILE *out) {
         "  --cwd PATH   --env KEY=VALUE   --path-prefix PATH\n"
         "  --entrypoint PROGRAM (run only)\n"
         "  --network host|none|bridge|routed   --dns IP\n"
+        "  --network-stack auto|packet  (packet requires a managed network)\n"
         "  --subnet CIDR   --gateway IP   --ip IPv4   --ip6 IPv6\n"
         "  -p, --publish [IP:]HOST_PORT:GUEST_PORT[/tcp|/udp] (bridge only)\n"
         "  -p, --publish auto  Publish eligible root sockets and DNAT ports on the host (routed only)\n"

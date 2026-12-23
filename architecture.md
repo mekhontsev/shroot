@@ -317,9 +317,13 @@ the low-level routed mode remains available for guest-managed topology.
 Namespace-owned nftables rules, logical flow routing
 and event-driven forwarding are separate owners: atomic rule/port publication
 does not put an interpreter on ordinary stream reads/writes. Supported filtered
-and NAT flows use cached decisions and bounded relay queues. Private UDP retains
-queued source identity through the same relay; unfiltered TCP and ordinary host
-network IO keep their native data path. Native backing
+and NAT flows use cached decisions and bounded relay queues in automatic mode.
+Private UDP retains queued source identity through the same relay; eligible
+TCP and ordinary host network IO keep their native data path. Independently of
+managed topology, [packet transport](networking.md#tunnels-and-packet-observation)
+starts lwIP at launch and evaluates current filters on actual packets. Route
+planning, relay copies and link observation do not repeat filtering effects.
+Native backing
 ports are not host-firewall isolated; unsupported rule operations fail explicitly.
 Cgroups enforce hierarchical pids limits and freezer state, and provide sampled
 CPU/RSS accounting. CPU quotas, cpuset affinity, memory and device policies remain

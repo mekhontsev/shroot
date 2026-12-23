@@ -96,8 +96,9 @@ void md_boot(uintptr_t *stack) {
     if (++program >= argc || !store || store[0] != '/' || cwd[0] != '/' || home[0] != '/')
         md_die("invalid guest launch plan", -EINVAL);
     if (groups && !user) md_die("guest groups require an explicit guest user", -EINVAL);
-    int network_error=md_network_profile_validate(&network);
-    if (network_error) md_die("incompatible network options",network_error);
+    const char *reason;
+    int network_error=md_network_profile_check(&network,&reason);
+    if (network_error) md_die(reason,network_error);
     const char *runtime_tmp=store;
     for (unsigned i=0;env[i];++i)
         if (md_prefix(env[i],"TMPDIR=/")) { runtime_tmp=env[i]+7; break; }

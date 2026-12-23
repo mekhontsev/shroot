@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "network_stack_internal.h"
+#include "lwip/ip4_frag.h"
 #include "event_signal.h"
 #include "network_tun.h"
 #include "network_ethernet.h"
@@ -27,6 +28,7 @@ struct md_stack_packet {
     struct pbuf *buffer;
     unsigned index;
     uint64_t policy;
+    int edge;
 };
 int md_stack_error(err_t e) {
     switch(e) {
@@ -49,28 +51,46 @@ ip_addr_t md_stack_ip(struct md_ip_address a) {
     else ip4_addr_set_u32(ip_2_ip4(&out),a.v4);
     return out;
 }
-struct md_stack_interface *md_stack_interface(struct md_network_stack *s,unsigned index) {
-    for(struct md_stack_interface *i=s->interfaces;i;i=i->next) if(i->index==index) return i;
+static struct md_stack_interface *interface_side(struct md_network_stack *s,unsigned index,int edge) {
+    for(struct md_stack_interface *i=s->interfaces;i;i=i->next) if(i->index==index && i->edge==edge) return i;
     return NULL;
+}
+struct md_stack_interface *md_stack_interface(struct md_network_stack *s,unsigned index) {
+    return interface_side(s,index,0);
+}
+struct md_stack_interface *md_stack_edge(struct md_network_stack *s,unsigned index) {
+    return interface_side(s,index,1);
 }
 int md_network_stack_has_link(struct md_network_namespace *n,unsigned index) {
     return n->stack && md_stack_interface(n->stack,index);
 }
-int md_network_stack_send_ip(struct md_network_namespace *n,unsigned index,const void *data,size_t size) {
+static int send_ip(struct md_network_namespace *n,unsigned index,const void *data,size_t size,
+        const struct md_filter_packet *hop) {
     struct md_stack_interface *i=n->stack ? md_stack_interface(n->stack,index) : NULL;
     if(!i) return -ENETDOWN;
+    /* Only the transport owner, never a raw IP writer, may originate a
+     * native socket. The virtual uplink is not a host packet device. */
+    struct md_network_interface *link=md_network_interface_find(n,index,NULL);
+    if(!link || (link->kind==MD_LINK_UPLINK &&
+            (!hop || !md_network_stack_publication(n,index,hop,1)))) return -ENETUNREACH;
     if(size>65535 || size<20) return -EMSGSIZE;
     const unsigned char *bytes=data;
     unsigned version=bytes[0]>>4;
     if((version!=4 && version!=6) || (version==6 && size<40)) return -EINVAL;
+    if(size>i->netif.mtu && (version==6 || (bytes[6]&0x40))) return -EMSGSIZE;
     struct md_lwip_context *previous=md_lwip_enter(n->stack->context);
     struct pbuf *p=pbuf_alloc(PBUF_LINK,(u16_t)size,PBUF_RAM);
     err_t error=ERR_MEM;
     if(p) {
         pbuf_take(p,data,(u16_t)size);
+        if(hop) {
+            md_network_wire_coordinates(hop,p->payload,size);
+            bytes=p->payload;
+        }
         if(version==4) {
             ip4_addr_t destination; memcpy(&destination.addr,bytes+16,4);
-            error=i->netif.output(&i->netif,p,&destination);
+            error=size>i->netif.mtu ? ip4_frag(p,&i->netif,&destination)
+                : i->netif.output(&i->netif,p,&destination);
         } else {
             ip6_addr_t destination={0}; memcpy(destination.addr,bytes+24,16);
             ip6_addr_assign_zone(&destination,IP6_UNICAST,&i->netif);
@@ -79,6 +99,37 @@ int md_network_stack_send_ip(struct md_network_namespace *n,unsigned index,const
         pbuf_free(p);
     }
     md_stack_arm(n->stack); md_lwip_leave(previous); return md_stack_error(error);
+}
+int md_network_stack_send_ip(struct md_network_namespace *n,unsigned index,const void *data,size_t size) {
+    return send_ip(n,index,data,size,NULL);
+}
+int md_network_stack_route_ip(struct md_network_namespace *n,unsigned index,const struct md_filter_packet *p) {
+    return send_ip(n,index,p->wire->data,p->wire->length,p);
+}
+int md_network_stack_group(struct md_network_namespace *n,unsigned index,const struct md_filter_packet *packet,
+        unsigned hops,int loop,const void *data,size_t size) {
+    struct md_stack_interface *i=n->stack ? md_stack_interface(n->stack,index) : NULL;
+    if(!i || !packet->source_port) return -ENETDOWN;
+    if(size>(packet->source.family==AF_INET ? 65507 : 65487)) return -EMSGSIZE;
+    struct md_lwip_context *previous=md_lwip_enter(n->stack->context);
+    struct pbuf *p=pbuf_alloc(PBUF_TRANSPORT,(u16_t)size,PBUF_RAM);
+    err_t status=ERR_MEM;
+    if(p) {
+        /* Endpoint admission owns the port. A send-only PCB with an assigned
+         * port never joins the stack's receive or bind lists. */
+        ip_addr_t src=md_stack_ip(packet->source),dst=md_stack_ip(packet->destination);
+        struct udp_pcb pcb={.local_ip=src,.remote_ip=dst,.local_port=ntohs(packet->source_port),.ttl=hops};
+#if LWIP_MULTICAST_TX_OPTIONS
+        udp_set_multicast_ttl(&pcb,hops);
+#endif
+        pbuf_take(p,data,(u16_t)size);
+        i->group=packet; i->group_loop=loop; i->group_local=!hops;
+        status=udp_sendto_if_src(&pcb,p,&dst,ntohs(packet->destination_port),&i->netif,&src);
+        i->group=NULL;
+        pbuf_free(p);
+    }
+    md_stack_arm(n->stack); md_lwip_leave(previous);
+    return md_stack_error(status);
 }
 void md_stack_arm(struct md_network_stack *s) {
     /* A pending expiration also owns its deadline until timer_ready
@@ -104,11 +155,22 @@ static err_t output(struct netif *netif,struct pbuf *p) {
     if(!link || link->policy_id!=i->policy) return ERR_IF;
     if(i->ethernet && i->noarp && p->tot_len>=14 && pbuf_get_at(p,12)==0x08 && pbuf_get_at(p,13)==0x06)
         return ERR_OK;
-    if(md_stack_packet_output(i,p)) return ERR_RTE;
     struct md_stack_view view;
     err_t status=md_stack_packet_view(p,0,p->tot_len,&view);
     if(status) return status;
-    int error=i->ethernet ? md_network_ethernet_transmit(n,link,NULL,view.data,p->tot_len)
+    if(i->group) {
+        /* The sender's local copy is independent of physical fanout. A
+         * loopback device already returns its own outgoing frames. */
+        if(i->group_loop && (i->group_local || link->kind!=MD_LINK_LOOPBACK))
+            md_network_stack_input(n,link,view.data,p->tot_len);
+        if(i->group_local || (!i->group_loop && link->kind==MD_LINK_LOOPBACK)) {
+            free(view.copy); return ERR_OK;
+        }
+    }
+    if(!i->ethernet && n->ethernet) md_network_observe_ip(n,link,view.data,p->tot_len,1);
+    int error=i->edge ? md_network_ethernet_receive(n,link,view.data,p->tot_len)
+        : link->kind==MD_LINK_UPLINK && !i->group ? md_network_ethernet_uplink(n,link,view.data,p->tot_len)
+        : i->ethernet ? md_network_ethernet_transmit(n,link,NULL,view.data,p->tot_len)
         : md_network_tun_output(n,i->index,view.data,p->tot_len);
     free(view.copy); return error ? ERR_IF : ERR_OK;
 }
@@ -159,7 +221,7 @@ static const ip6_addr_t *gateway6(struct netif *netif,const ip6_addr_t *a) {
 }
 static void synchronize(struct md_stack_interface *i,struct md_network_interface *link) {
     struct netif *n=&i->netif;
-    int noarp=!!(link->info.flags&IFF_NOARP);
+    int noarp=link->kind==MD_LINK_LOOPBACK || link->kind==MD_LINK_UPLINK || !!(link->info.flags&IFF_NOARP);
     if(i->noarp!=noarp) {
         etharp_cleanup_netif(n); nd6_cleanup_netif(n);
         i->noarp=noarp;
@@ -168,7 +230,7 @@ static void synchronize(struct md_stack_interface *i,struct md_network_interface
     memcpy(n->hwaddr,link->info.address,6);
     ip4_addr_t address={0},mask={0},gateway={0};
     unsigned v6=0;
-    for(unsigned at=0;at<link->address_count;++at) {
+    for(unsigned at=0;!i->edge && at<link->address_count;++at) {
         const struct md_network_ip_assignment *a=&link->addresses[at];
         if(a->address.family==AF_INET && !address.addr) {
             address.addr=a->address.v4;
@@ -223,8 +285,9 @@ static void packets_ready(void *context,uint32_t events) {
         struct pbuf *p=packet->buffer;
         s->head=packet->next; s->bytes-=p->tot_len; --s->packets;
         if(!s->head) s->tail=&s->head;
-        struct md_stack_interface *i=md_stack_interface(s,packet->index);
+        struct md_stack_interface *i=interface_side(s,packet->index,packet->edge);
         if(!i || i->policy!=packet->policy || i->netif.input(p,&i->netif)!=ERR_OK) pbuf_free(p);
+        if(s->opening) { md_lwip_free(s->opening); s->opening=NULL; }
         free(packet);
     }
     if(s->head) md_event_signal(s->event);
@@ -254,8 +317,15 @@ static int new_stack(struct md_network_namespace *n,struct md_network_stack **ou
     s->context=md_lwip_context_new();
     int error=s->context ? 0 : -errno;
     if(!error) {
+        if(n->fabric->packet_mode) {
+            struct md_lwip_context *previous=md_lwip_enter(s->context);
+            s->syn_slot=tcp_ext_arg_alloc_id();
+            s->context->defer_synack=md_stack_defer_synack;
+            md_lwip_leave(previous);
+        }
         s->context->gateway4=gateway4; s->context->gateway6=gateway6;
         s->context->input=md_stack_packet_input;
+        s->context->output=md_stack_packet_output;
         s->event=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
         if(s->event<0) error=-errno;
     }
@@ -285,11 +355,23 @@ void md_network_stack_finish(struct md_network_stack_update *update,int commit) 
         md_lwip_leave(previous);
     }
 }
+static int add_interface(struct md_network_stack *s,const struct md_network_interface *link,int edge) {
+    struct md_stack_interface *i=calloc(1,sizeof(*i));
+    if(!i) return -ENOMEM;
+    i->owner=s; i->index=link->info.index; i->policy=link->policy_id;
+    i->ethernet=link->kind!=MD_LINK_TUN; i->edge=edge;
+    if(!netif_add(&i->netif,NULL,NULL,NULL,i,init_interface,i->ethernet ? ethernet_input : ip_input)) {
+        free(i); return -ENOBUFS;
+    }
+    i->next=s->interfaces; s->interfaces=i;
+    /* netif_add ignores igmp_start failure. The all-systems group is mandatory. */
+    return netif_igmp_data(&i->netif) ? 0 : -ENOMEM;
+}
 int md_network_stack_prepare(struct md_network_namespace *n,unsigned first,struct md_network_stack_update *update) {
     *update=(struct md_network_stack_update){0};
     struct md_network_stack *s=n->stack;
     if(!s) {
-        while(first<n->count && n->links[first].kind!=MD_LINK_TUN && n->links[first].kind!=MD_LINK_TAP
+        while(!n->fabric->packet_mode && first<n->count && n->links[first].kind!=MD_LINK_TUN && n->links[first].kind!=MD_LINK_TAP
                 && n->links[first].kind!=MD_LINK_VXLAN) ++first;
         if(first==n->count) return 0;
         int error=new_stack(n,&s);
@@ -303,24 +385,28 @@ int md_network_stack_prepare(struct md_network_namespace *n,unsigned first,struc
     int error=0;
     for(unsigned k=first;k<n->count;++k) {
         const struct md_network_interface *link=&n->links[k];
-        if(link->kind==MD_LINK_LOOPBACK || link->kind==MD_LINK_UPLINK) continue;
-        struct md_stack_interface *i=calloc(1,sizeof(*i));
-        if(!i) { error=-ENOMEM; break; }
-        i->owner=s; i->index=link->info.index; i->policy=link->policy_id; i->ethernet=link->kind!=MD_LINK_TUN;
-        if(!netif_add(&i->netif,NULL,NULL,NULL,i,init_interface,i->ethernet ? ethernet_input : ip_input)) {
-            free(i); error=-ENOBUFS; break;
-        }
-        i->next=s->interfaces; s->interfaces=i;
-        /* netif_add ignores igmp_start failure. The all-systems group is mandatory. */
-        if(!netif_igmp_data(&i->netif)) { error=-ENOMEM; break; }
+        if(!n->fabric->packet_mode && (link->kind==MD_LINK_LOOPBACK || link->kind==MD_LINK_UPLINK)) continue;
+        /* The far side of the virtual cable owns transport only. It has
+         * neither a guest device number nor a second set of guest hooks. */
+        if(link->kind==MD_LINK_UPLINK) error=add_interface(s,link,1);
+        if(!error) error=add_interface(s,link,0);
+        if(error) break;
     }
     md_lwip_leave(previous);
     if(error) md_network_stack_finish(update,0);
     return error;
 }
-int md_network_stack_input(struct md_network_namespace *n,struct md_network_interface *link,const void *data,size_t size) {
+int md_network_stack_start(struct md_network_namespace *n) {
+    struct md_network_stack_update update;
+    int error=md_network_stack_prepare(n,0,&update);
+    if(error) return error;
+    md_network_stack_finish(&update,1);
+    md_network_stack_changed(n);
+    return 0;
+}
+static int queue_input(struct md_network_namespace *n,struct md_network_interface *link,const void *data,size_t size,int edge) {
     struct md_network_stack *s=n->stack;
-    if(!s || !md_stack_interface(s,link->info.index)) return -ENETDOWN;
+    if(!s || !interface_side(s,link->info.index,edge)) return -ENETDOWN;
     const unsigned char *bytes=data;
     if((link->info.flags&IFF_NOARP) && link->info.type==ARPHRD_ETHER
             && size>=14 && bytes[12]==0x08 && bytes[13]==0x06) return 0;
@@ -332,11 +418,18 @@ int md_network_stack_input(struct md_network_namespace *n,struct md_network_inte
     md_lwip_leave(previous);
     if(!buffer) { free(p); return -ENOMEM; }
     memcpy(buffer->payload,data,size);
-    *p=(struct md_stack_packet){.buffer=buffer,.index=link->info.index,.policy=link->policy_id};
+    *p=(struct md_stack_packet){.buffer=buffer,.index=link->info.index,.policy=link->policy_id,.edge=edge};
     int empty=!s->head;
     *s->tail=p; s->tail=&p->next; ++s->packets; s->bytes+=size;
     if(empty) md_event_signal(s->event);
     return 0;
+}
+int md_network_stack_input(struct md_network_namespace *n,struct md_network_interface *link,const void *data,size_t size) {
+    return queue_input(n,link,data,size,0);
+}
+int md_network_stack_uplink(struct md_network_namespace *n,struct md_network_interface *link,const void *data,size_t size) {
+    if(link->kind!=MD_LINK_UPLINK || n->mode!=MD_NETWORK_ROUTED) return -ENETUNREACH;
+    return queue_input(n,link,data,size,1);
 }
 int md_network_stack_arp(struct md_network_namespace *n,unsigned command,struct arpreq *request) {
     if(request->arp_pa.sa_family!=AF_INET) return -EAFNOSUPPORT;

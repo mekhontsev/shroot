@@ -77,7 +77,7 @@ static void arguments(shroot_context *context, const char *directory) {
     struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv, .environment=overrides,
         .binds=binds, .bind_count=sizeof(binds)/sizeof(*binds),
         .routes=routes, .route_count=sizeof(routes)/sizeof(*routes),
-        .network="bridge", .ports=mappings, .subnets=subnets, .gateways=gateways};
+        .network="bridge", .flags=SHROOT_PACKET_NETWORK, .ports=mappings, .subnets=subnets, .gateways=gateways};
     shroot_job *job = NULL;
     assert(!shroot_launch(store, &options, &io, &job));
     assert(!wait_job(job).error);
@@ -97,7 +97,7 @@ static void arguments(shroot_context *context, const char *directory) {
                           "--socket-host-path\n/guest/service\n/host/service\n"));
     assert(strstr(output, "--subnet\n192.0.2.0/24\n--subnet\n2001:db8::/64\n"));
     assert(strstr(output, "--gateway\n192.0.2.1\n--gateway\n2001:db8::1\n"));
-    assert(strstr(output, "--network\nbridge\n") && strstr(output, "-p\n127.0.0.1:8080:80\n"));
+    assert(strstr(output, "--network\nbridge\n--network-stack\npacket\n") && strstr(output, "-p\n127.0.0.1:8080:80\n"));
     assert(strstr(output, "--\n/bin/program\nspaces ' ; $(false)\n\n"));
     fclose(file);
     options.network="routed"; options.ports=ports; options.subnets=NULL; options.gateways=NULL;

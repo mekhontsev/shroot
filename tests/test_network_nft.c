@@ -7,6 +7,7 @@
 #include "network_nft_expression.h"
 #include "network_nft_objects.h"
 #include "network_flow.h"
+#include "network_checksum.h"
 #include "network_internal.h"
 #include "network_control_queue.h"
 #include "network_tracking.h"
@@ -1364,7 +1365,78 @@ static int parse_statistic(struct md_network_filter *f,struct md_filter_rule *ru
         const struct xt_statistic_info *info,size_t size) {
     return parse_xt(f,rule,XT_PREDICATE,"statistic",0,info,size);
 }
+static void forwarded_snapshot(void) {
+    unsigned char ip[28]={0x45,0,0,28,0,0,0,0,64,IPPROTO_UDP,0,0,192,0,2,1,192,0,2,2,
+        0x13,0x88,0x1f,0x90,0,8,0,0};
+    uint16_t sum=htons(md_checksum_finish(md_checksum_add(0,ip,20)));
+    memcpy(ip+10,&sum,2);
+    struct md_filter_wire wire={.data=ip,.length=sizeof(ip),.header=20};
+    struct md_filter_packet p={.source=md_ip_v4(htonl(0xc0000205)),.destination=md_ip_v4(htonl(0xc0000206)),
+        .source_port=htons(5000),.destination_port=htons(8081),.protocol=IPPROTO_UDP,.wire=&wire,.forwarded=1};
+    unsigned char expected[sizeof(ip)],copy[sizeof(ip)];
+    memcpy(expected,ip,sizeof(ip));
+    expected[8]=63; expected[15]=5; expected[19]=6; expected[23]=0x91;
+    expected[10]=expected[11]=0;
+    sum=htons(md_checksum_finish(md_checksum_add(0,expected,20)));
+    memcpy(expected+10,&sum,2);
+    for (unsigned snap=0;snap<=sizeof(ip);++snap) {
+        memcpy(copy,ip,sizeof(ip));
+        md_network_wire_coordinates(&p,copy,snap);
+        assert(!memcmp(copy,expected,snap) && !memcmp(copy+snap,ip+snap,sizeof(ip)-snap));
+    }
+    assert(ip[8]==64 && ip[15]==1 && ip[19]==2);
+    unsigned char ipv6[48]={0x60,0,0,0,0,8,IPPROTO_ICMPV6,64},out[48];
+    wire=(struct md_filter_wire){.data=ipv6,.length=sizeof(ipv6),.header=40};
+    p.source=p.destination=md_ip_any(AF_INET6); p.protocol=IPPROTO_ICMPV6;
+    memcpy(out,ipv6,sizeof(out));
+    md_network_wire_coordinates(&p,out,sizeof(out));
+    assert(out[7]==63 && ipv6[7]==64);
+}
+static void flow_statistic(int packet_mode) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    assert(n);
+    struct md_network_filter_table table={.handle=1,.family=NFPROTO_IPV4};
+    struct md_filter_chain chain={.table=1,.handle=2,.hook=NF_INET_LOCAL_OUT,.nat=1,.policy=NF_ACCEPT};
+    struct md_filter_rule rule={.chain=2,.count=3};
+    rule.expressions[0]=(struct md_filter_expression){.code=MD_FILTER_STATISTIC,
+        .statistic={.mode=XT_STATISTIC_MODE_NTH,.value=1,.count=1}};
+    rule.expressions[1].code=MD_FILTER_COUNTER;
+    rule.expressions[2]=(struct md_filter_expression){.code=MD_FILTER_NAT,.operation=NFT_NAT_DNAT,
+        .constant=1,.family=AF_INET,.aux=1,.nat_port=htons(5000)};
+    struct md_network_filter f={.tables=&table,.count=1,.chains=&chain,.chain_count=1,
+        .rules=&rule,.rule_count=1,.packet_mode=packet_mode};
+    assert(!md_filter_compile(&f));
+    n->filter=&f;
+    n->fabric->packet_mode=packet_mode;
+    struct md_network_flow_path paths[2];
+    for (unsigned i=0;i<2;++i) {
+        struct md_filter_packet p={.source_port=htons(1234+i),.destination=md_ip_v4(htonl(0xc0000201)),
+            .destination_port=htons(80),.state=8,.protocol=IPPROTO_UDP};
+        assert(!md_network_flow_route(n,&p,0,0,&paths[i]));
+        assert(p.destination_port==htons(i ? 80 : 5000));
+    }
+    assert(!rule.expressions[1].counter.packets);
+    /* Delivery can interleave independently of the order of socket admission. */
+    for (int i=1;i>=0;--i) {
+        if (packet_mode) {
+            struct md_filter_wire wire={.data=(unsigned char[29]){0x45},.length=29,.header=20};
+            assert(!md_network_flow_wire(n->fabric,&paths[i],0,&wire,NULL));
+            assert(!md_network_flow_wire(n->fabric,&paths[i],0,&wire,NULL));
+        } else {
+            struct md_filter_accounting accounting={0};
+            assert(!md_network_flow_accounting(n->fabric,&paths[i],0,1,&accounting));
+            md_filter_account(&accounting,1);
+            free(accounting.cells);
+        }
+        assert(rule.expressions[0].statistic.count==1);
+        assert(rule.expressions[1].counter.packets==(unsigned)!i);
+    }
+    n->filter=NULL;
+    md_network_namespace_release(n);
+}
 static void compat_statistic(void) {
+    flow_statistic(1);
+    flow_statistic(0);
     for (unsigned v6=0;v6<2;++v6) for (unsigned mode=0;mode<2;++mode) for (unsigned invert=0;invert<2;++invert) {
         unsigned family=v6 ? AF_INET6 : AF_INET;
         struct md_network_filter_table table={.handle=1,.family=v6 ? NFPROTO_IPV6 : NFPROTO_IPV4};
@@ -1393,7 +1465,7 @@ static void compat_statistic(void) {
         struct md_filter_packet packet={.destination=md_ip_any(family),.state=8,.unmediated=1};
         assert(md_filter_evaluate(&f,NF_INET_PRE_ROUTING,&packet)==-EBUSY);
         struct md_filter_rewrite retained={.destination=md_ip_any(family),.destination_port=htons(5000)};
-        assert(!md_filter_evaluate_transition(&f,NF_INET_PRE_ROUTING,&packet,&retained,NULL));
+        assert(!md_filter_evaluate_transition(&f,NF_INET_PRE_ROUTING,&packet,&retained,NULL,NULL));
         assert(packet.destination_port==htons(5000) && rule.expressions[0].statistic.count==count);
         if (!mode) for (unsigned all=0;all<2;++all) {
             rule.expressions[0].statistic.value=all ? 0x80000000U : 0;
@@ -2519,6 +2591,7 @@ static void control_queue(void) {
     free(data); close(pair[0]); close(pair[1]); md_network_namespace_release(n);
 }
 void test_network_nft(void) {
+    forwarded_snapshot();
     log_subscriptions();
     rule_removal();
     object_echoes();

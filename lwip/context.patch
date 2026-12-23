@@ -837,6 +837,15 @@
  
      if (src == NULL) {
        ip4_addr_copy(iphdr->src, *IP4_ADDR_ANY4);
+@@ -1033,4 +1053,8 @@
++  if (md_lwip_current->output) {
++    int result = md_lwip_current->output(p, netif);
++    if (result) return result > 0 ? ERR_OK : ERR_RTE;
++  }
+ #if IP_FRAG
+   /* don't fragment if interface has mtu set to 0 [loopif] */
+   if (netif->mtu && (p->tot_len > netif->mtu)) {
+     return ip4_frag(p, netif, dest);
 --- a/src/core/ipv4/ip4_addr.c
 +++ b/src/core/ipv4/ip4_addr.c
 @@ -265,11 +265,24 @@
@@ -1072,6 +1081,15 @@
    if (raw_status != RAW_INPUT_EATEN)
    {
      /* Point to payload. */
+@@ -1262,4 +1269,8 @@
++  if (md_lwip_current->output) {
++    int result = md_lwip_current->output(p, netif);
++    if (result) return result > 0 ? ERR_OK : ERR_RTE;
++  }
+ #if LWIP_IPV6_FRAG
+   /* don't fragment if interface has mtu set to 0 [loopif] */
+   if (netif_mtu6(netif) && (p->tot_len > nd6_get_destination_mtu(dest, netif))) {
+     return ip6_frag(p, netif, dest);
 --- a/src/core/ipv6/ip6_addr.c
 +++ b/src/core/ipv6/ip6_addr.c
 @@ -214,11 +214,24 @@
@@ -1875,7 +1893,7 @@
          /* The PCB is bound to the old ipaddr and
 --- a/src/core/tcp.c
 +++ b/src/core/tcp.c
-@@ -156,10 +156,49 @@
+@@ -156,10 +156,50 @@
  };
  
  /* last local TCP port */
@@ -1893,6 +1911,7 @@
 +  u8_t state_tcp_active_pcbs_changed;
 +  u8_t state_tcp_timer;
 +  u8_t state_tcp_timer_ctr;
++  u8_t state_tcp_ext_arg_id;
 +  u32_t state_iss;
 +};
 +static inline struct md_lwip_tcp_state *md_lwip_state_local(void) {
@@ -2078,6 +2097,15 @@
  #endif /* LWIP_HOOK_TCP_ISN */
  }
  
+@@ -2558,5 +2596,5 @@
+  */
+-
+-static u8_t tcp_ext_arg_id;
+-
++
++#define tcp_ext_arg_id (md_lwip_state_local()->state_tcp_ext_arg_id)
++
+ /**
 --- a/src/core/tcp_in.c
 +++ b/src/core/tcp_in.c
 @@ -71,21 +71,60 @@
@@ -3541,6 +3569,18 @@
  }
  
  #if LWIP_TCP_SACK_OUT
+--- a/src/core/tcp_out.c
++++ b/src/core/tcp_out.c
+@@ -1255,4 +1255,8 @@
+   LWIP_ASSERT("don't call tcp_output for listen-pcbs",
+               pcb->state != LISTEN);
+-
++  if (pcb->state == SYN_RCVD && md_lwip_current->defer_synack &&
++      md_lwip_current->defer_synack(pcb)) {
++    return ERR_OK;
++  }
++
+   /* First, check if we are invoked by the TCP input processing
 --- a/src/core/timeouts.c
 +++ b/src/core/timeouts.c
 @@ -119,21 +119,51 @@

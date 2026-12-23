@@ -8,6 +8,7 @@
 
 /* Endpoint metadata never retains a native socket. The caller captures its
  * actual description under the file-table turn for each operation. */
+uint32_t md_network_endpoint_mark(const void *);
 int md_network_endpoint_is(const struct md_fd_object *);
 int md_network_endpoint_datagram(const struct md_fd_object *);
 int md_network_endpoint_local_carrier(const struct md_fd_object *);

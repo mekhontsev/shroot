@@ -20,6 +20,7 @@
 #include <linux/if_tun.h>
 #include <linux/virtio_net.h>
 #include <linux/netfilter.h>
+#include <linux/netfilter/nf_tables.h>
 #include <linux/if.h>
 #include <poll.h>
 #include <stdio.h>
@@ -31,7 +32,7 @@
 
 struct cable {
     struct md_control_file tun[2];
-    int stop, frame_limit;
+    int stop, frame_limit, packet_mode;
     pthread_t thread;
 };
 static void *cable_run(void *context) {
@@ -813,6 +814,7 @@ static void cable_setup(struct cable *cable,struct md_identity *root,struct md_n
     cable->stop=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(cable->stop>=0);
     for(unsigned k=0;k<2;++k) {
         spaces[k]=md_network_namespace_new(NULL,MD_NETWORK_PRIVATE); assert(spaces[k]);
+        spaces[k]->fabric->packet_mode=cable->packet_mode;
         cable->tun[k]=open_tun(spaces[k],root);
         struct ifreq req={.ifr_flags=(short)((tap ? IFF_TAP : IFF_TUN)|IFF_NO_PI)};
         assert(!control(cable->tun[k],root,TUNSETIFF,0,&req));
@@ -977,13 +979,93 @@ static int tcp_observed(int raw,int ipv6) {
         fin|=packet[header+13]&1;
     }
 }
-static void transfer(int tap,int ipv6,int type,int native_server) {
+/* The existing cable is an independent observer: packets crossing it must
+ * fit the link MTU even when IP hooks observe a much larger datagram. */
+struct wire_meter {
+    struct md_network_filter_table table;
+    struct md_filter_chain chain;
+    struct md_filter_rule rules[2];
+    struct md_network_filter filter;
+};
+static void meter_attach(struct wire_meter *m,struct md_network_namespace *n,int type,int input) {
+    m->table=(struct md_network_filter_table){.handle=1,.family=NFPROTO_INET};
+    m->chain=(struct md_filter_chain){.table=1,.handle=2,.hook=input ? NF_INET_LOCAL_IN : NF_INET_LOCAL_OUT,.policy=NF_ACCEPT};
+    struct md_filter_rule *r=m->rules;
+    r->chain=2;
+    r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_META,.key=NFT_META_L4PROTO,.size=1};
+    r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_COMPARE,
+        .operation=NFT_CMP_EQ,.size=1,.value={type==SOCK_DGRAM ? IPPROTO_UDP : IPPROTO_TCP}};
+    if(type==SOCK_STREAM) {
+        r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_PAYLOAD,
+            .key=NFT_PAYLOAD_TRANSPORT_HEADER,.aux=13,.size=1};
+        r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_BITWISE,.size=1,.mask={0x12}};
+        r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_COMPARE,
+            .operation=NFT_CMP_EQ,.size=1,.value={2}};
+        /* The first SYN is lost on the receiver. A sender retaining its
+         * translation has still seen no reply when TCP retransmits. */
+        r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_CT,.key=NFT_CT_STATE,.size=4};
+        r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_COMPARE,
+            .operation=NFT_CMP_EQ,.size=4,.value={8}};
+    } else {
+        r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_META,.key=NFT_META_LEN,.size=4};
+        r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_BYTEORDER,.size=4,.aux=4};
+        r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_COMPARE,
+            .operation=NFT_CMP_GTE,.size=4,.value={0,0,0x20,0}};
+    }
+    r->expressions[r->count++]=(struct md_filter_expression){.code=MD_FILTER_COUNTER};
+    m->filter=(struct md_network_filter){.tables=&m->table,.count=1,.chains=&m->chain,.chain_count=1,
+        .rules=m->rules,.rule_count=1};
+    if(type==SOCK_STREAM && input) {
+        /* Lose exactly the first SYN. Neither flow setup nor the relay may
+         * consume the token or substitute a byte count for a retransmission. */
+        r[1]=r[0];
+        const uint64_t cost=UINT64_C(60000000000);
+        r[1].expressions[r[1].count-1]=(struct md_filter_expression){.code=MD_FILTER_LIMIT,
+            .limit={.cost=cost,.credit=cost,.capacity=cost}};
+        r[1].expressions[r[1].count++]=(struct md_filter_expression){.code=MD_FILTER_COUNTER};
+        r[1].expressions[r[1].count++]=(struct md_filter_expression){.code=MD_FILTER_VERDICT,.operation=NF_DROP};
+        ++m->filter.rule_count;
+    }
+    assert(md_filter_compile(&m->filter)==-EOPNOTSUPP);
+    m->filter.packet_mode=1;
+    assert(!md_filter_compile(&m->filter));
+    pthread_mutex_lock(&n->fabric->lock);
+    assert(!n->filter);
+    n->filter=&m->filter;
+    md_network_forward_changed(n->fabric);
+    pthread_mutex_unlock(&n->fabric->lock);
+}
+static void meter_finish(struct wire_meter *m,struct md_network_namespace *n,int type,int ipv6,int input) {
+    pthread_mutex_lock(&n->fabric->lock);
+    n->filter=NULL;
+    md_network_forward_changed(n->fabric);
+    pthread_mutex_unlock(&n->fabric->lock);
+    const struct md_filter_rule *r=m->rules;
+    struct md_filter_counter observed=r->expressions[r->count-1].counter;
+    unsigned header=ipv6 ? 40 : 20;
+    if(type==SOCK_STREAM) {
+        assert(observed.packets==2 && observed.bytes>=2*(header+20));
+        if(input) {
+            struct md_filter_counter dropped=r[1].expressions[r[1].count-2].counter;
+            assert(dropped.packets==1 && dropped.bytes*2==observed.bytes);
+        }
+    } else {
+        assert(observed.packets==ECHO_ROUNDS+1);
+        assert(observed.bytes==ECHO_ROUNDS*ECHO_SIZE+LARGE_DATAGRAM+observed.packets*(header+8));
+    }
+}
+static void transfer(int tap,int ipv6,int type,int native_server,int packet_mode) {
     struct md_identity root=md_identity_new(0,0);
     struct md_network_namespace *spaces[2];
-    struct cable cable={0};
+    struct cable cable={.packet_mode=packet_mode};
     struct md_ip_address addresses[2];
     cable_setup(&cable,&root,spaces,addresses,tap,ipv6);
     struct md_network_namespace *server=spaces[1],*client=spaces[0];
+    struct wire_meter *meter=NULL;
+    if(packet_mode) {
+        meter=calloc(2,sizeof(*meter)); assert(meter);
+        for(int k=0;k<2;++k) meter_attach(meter+k,spaces[k],type,k);
+    }
     if(native_server==2) {
         struct md_ip_address target=addresses[1];
         target.bytes[ipv6 ? 1 : 2]^=0x40;
@@ -1067,6 +1149,10 @@ static void transfer(int tap,int ipv6,int type,int native_server) {
             assert(!memcmp(packet+header,sent,bytes_sent));
         }
     }
+    if(meter) {
+        for(int k=0;k<2;++k) meter_finish(meter+k,spaces[k],type,ipv6,k);
+        free(meter);
+    }
     if(type==SOCK_DGRAM && native_server) {
         struct md_fd_object *errors; int error_fd;
         assert(!md_network_socket_open(client,&root,addresses[0].family,SOCK_RAW,
@@ -1114,7 +1200,7 @@ static void transfer(int tap,int ipv6,int type,int native_server) {
     if(raw>=0) close(raw);
     md_fd_object_release(observer); cable_close(&cable,spaces);
     md_identity_release(&root);
-    printf("PASS %s IPv%u %s %s server and teardown\n",tap ? "TAP" : "TUN",ipv6 ? 6 : 4,type==SOCK_STREAM ? "TCP" : "UDP",
+    printf("PASS %s%s IPv%u %s %s server and teardown\n",packet_mode ? "wire policy " : "",tap ? "TAP" : "TUN",ipv6 ? 6 : 4,type==SOCK_STREAM ? "TCP" : "UDP",
         native_server==2 ? "off-subnet native" : native_server ? "native" : "packet");
 }
 static void raw_echo(int tap,int ipv6) {
@@ -1263,7 +1349,9 @@ void test_network_tun(void) {
     packet_contract(); virtio_header(); virtio_packets(); group_packets(); arp_control(); noarp_packets(); retiring_destination();
     for(int v6=0;v6<2;++v6) { udp_lengths(v6); tcp_retained_ports(v6); }
     for(int server=0;server<3;++server) for(int tap=0;tap<2;++tap) for(int v6=0;v6<2;++v6) for(int tcp=0;tcp<2;++tcp)
-        transfer(tap,v6,tcp ? SOCK_STREAM : SOCK_DGRAM,server);
+        transfer(tap,v6,tcp ? SOCK_STREAM : SOCK_DGRAM,server,0);
+    for(int v6=0;v6<2;++v6) transfer(0,v6,SOCK_DGRAM,1,1);
+    transfer(0,0,SOCK_STREAM,1,1);
     for(int tap=0;tap<2;++tap) for(int v6=0;v6<2;++v6) raw_echo(tap,v6);
     for(int tap=0;tap<2;++tap) for(int v6=0;v6<2;++v6) packet_reject(tap,v6);
 }

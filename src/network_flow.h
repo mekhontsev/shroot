@@ -6,14 +6,17 @@
 enum { MD_NETWORK_FLOW_STEPS=16 };
 struct md_network_flow_step {
     uint64_t space;
-    unsigned hook, bridge_ingress, bridge_egress, ctmark;
+    unsigned hook, bridge_ingress, bridge_egress, ctmark, choice;
     struct md_filter_packet packet;
     struct md_filter_rewrite after;
 };
 struct md_network_flow_path {
     struct md_filter_packet original, translated;
+    uint32_t reply_mark;
     struct md_network_flow_step steps[MD_NETWORK_FLOW_STEPS];
+    struct md_filter_choices choices;
     unsigned count, mediated;
+    unsigned packet_policy, wire_seen, reply_seen;
     struct md_network_device output_binding;
     /* IPv6 local delivery retains route scope for socket lookup/pktinfo even
      * while netfilter observes the loopback input device. */
@@ -22,6 +25,9 @@ struct md_network_flow_path {
     uint64_t destination, generation;
     uint64_t packet_space;
     unsigned packet_output;
+    /* Active open from the socket side of an uplink. The managed side
+     * performs routing and all rule effects only when a packet arrives. */
+    unsigned native_ingress, require_dnat;
     /* Native publication owns this host-local address only in its ingress
      * namespace. DNAT and child namespaces must not inherit that ownership. */
     uint64_t native_space;
@@ -33,6 +39,7 @@ static inline unsigned md_network_flow_input(const struct md_network_flow_path *
 }
 /* A connection-setup snapshot, never retained or consulted by payload IO. */
 struct md_network_nat_ports { uint64_t used[1024]; };
+int md_network_tuple_matches(const struct md_filter_packet *,const struct md_filter_packet *,unsigned reverse);
 void md_network_flow_nat_ports(const struct md_network_flow_path *,uint64_t,
     const struct md_filter_packet *,struct md_network_nat_ports *);
 /* Routing, policy and retained conntrack coordinates share the fabric lock. */
@@ -46,6 +53,9 @@ int md_network_flow_packet_policy(struct md_network_namespace *,const struct md_
 int md_network_flow_check(struct md_network_fabric *,struct md_network_flow_path *,int);
 int md_network_flow_accounting(struct md_network_fabric *,struct md_network_flow_path *,int,int,struct md_filter_accounting *);
 struct md_network_tracking;
+void md_network_wire_coordinates(const struct md_filter_packet *,unsigned char *copy,unsigned length);
+int md_network_flow_wire(struct md_network_fabric *,struct md_network_flow_path *,unsigned reverse,
+    const struct md_filter_wire *,struct md_network_tracking *);
 int md_network_flow_tracked(struct md_network_fabric *,struct md_network_flow_path *,int,int,
     struct md_filter_accounting *,struct md_network_tracking *);
 int md_network_flow_admits(struct md_network_namespace *,struct md_network_filter *,const struct md_network_flow_path *);

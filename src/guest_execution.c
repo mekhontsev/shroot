@@ -66,10 +66,18 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
     if (nr==SYS_kill && (int)a0<=0) return md_pid_signal_group((int)a0,(int)a1);
     if (nr==SYS_rt_sigqueueinfo || nr==SYS_rt_tgsigqueueinfo) return md_signal_queue_call(nr,args);
     if (nr==SYS_pidfd_send_signal) return md_pidfd_signal(args);
+    if (nr==SYS_mmap) {
+        long memory=md_adapter_buffer_take();
+        if (memory<0) return memory;
+        long result=call->control>=0 ? md_guest_buffer_control(MD_BUFFER_CONTROL_MAP,0,0) : 0;
+        if (!result) result=md_guest_buffer_control(MD_BUFFER_MEMORY_MAP,0,0);
+        long released=md_adapter_buffer_release();
+        return result<0 ? result : released<0 ? released : result;
+    }
     if (call->control>=0 && (nr==SYS_read || nr==SYS_write || nr==SYS_readv || nr==SYS_writev
             || nr==SYS_pread64 || nr==SYS_pwrite64 || nr==SYS_preadv || nr==SYS_pwritev
             || nr==SYS_preadv2 || nr==SYS_pwritev2 || nr==SYS_lseek || nr==SYS_ioctl || nr==SYS_splice
-            || nr==SYS_ftruncate || nr==SYS_fsync || nr==SYS_fdatasync || nr==SYS_mmap || nr==SYS_getdents64))
+            || nr==SYS_ftruncate || nr==SYS_fsync || nr==SYS_fdatasync || nr==SYS_getdents64))
         return md_proc_control_call(nr,args,call->control);
     if (nr==SYS_ioctl && md_pidfd_namespace_command((unsigned)a1)) return md_pidfd_namespace(args);
     if (nr==SYS_ioctl && md_terminal_identity_command((unsigned)a1))

@@ -3,7 +3,6 @@
 #include "network_filter.h"
 #include "network_packet.h"
 #include <stddef.h>
-#include <sys/time.h>
 struct md_network_namespace;
 struct md_network_interface;
 static inline struct md_filter_packet md_network_raw_tuple(struct md_ip_address source,
@@ -22,9 +21,8 @@ static inline struct md_filter_packet md_network_raw_tuple(struct md_ip_address 
  * the arrival timestamp even if they enable SO_TIMESTAMP after enqueue. */
 static inline void md_network_raw_envelope(struct md_network_packet *out,unsigned index,unsigned hops,
         struct md_ip_address source,struct md_ip_address destination) {
-    struct timeval now={0};
-    gettimeofday(&now,NULL);
-    *out=(struct md_network_packet){.ip={.interface=index,.hops=hops,.seconds=now.tv_sec,.microseconds=now.tv_usec}};
+    *out=(struct md_network_packet){.ip={.interface=index,.hops=hops}};
+    clock_gettime(CLOCK_REALTIME,&out->arrival);
     memcpy(out->ip.source,source.bytes,md_ip_size(source));
     memcpy(out->ip.destination,destination.bytes,md_ip_size(destination));
 }

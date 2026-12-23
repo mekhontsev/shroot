@@ -16,7 +16,10 @@ struct md_stack_interface {
     uint64_t policy;
     ip4_addr_t gateway4;
     ip6_addr_t gateway6;
-    int ethernet, noarp;
+    int ethernet, noarp, edge;
+    /* Synchronous UDP multicast output, borrowed only through udp_sendto. */
+    const struct md_filter_packet *group;
+    int group_loop, group_local;
 };
 struct md_stack_packet;
 struct md_stack_listener;
@@ -25,6 +28,8 @@ struct md_network_stack {
     struct md_lwip_context *context;
     struct md_stack_interface *interfaces;
     struct md_stack_listener *listeners;
+    struct md_stack_admission *opening;
+    u8_t syn_slot;
     struct md_stack_packet *head, **tail;
     size_t packets, bytes;
     int event, timer;
@@ -35,6 +40,7 @@ struct md_network_stack {
     struct md_network_event_source *event_source, *timer_source;
 };
 struct md_stack_interface *md_stack_interface(struct md_network_stack *,unsigned);
+struct md_stack_interface *md_stack_edge(struct md_network_stack *,unsigned);
 void md_stack_arm(struct md_network_stack *);
 int md_stack_error(err_t);
 ip_addr_t md_stack_ip(struct md_ip_address);
@@ -49,10 +55,12 @@ struct md_stack_transport {
 struct md_stack_view { const unsigned char *data; void *copy; };
 err_t md_stack_packet_view(const struct pbuf *,unsigned,unsigned,struct md_stack_view *);
 void md_stack_channels_retire(struct md_network_stack *);
+int md_stack_defer_synack(struct tcp_pcb *);
 void md_stack_channels_unlink(struct md_stack_interface *);
-int md_stack_channel_input(struct md_stack_interface *,struct pbuf *,const struct md_stack_transport *);
+int md_stack_channel_input(struct md_stack_interface *,struct pbuf *,const struct md_stack_transport *,const struct md_filter_wire *);
+int md_stack_channel_output(struct md_stack_interface *,struct md_filter_packet *,const struct md_filter_wire *);
 int md_stack_packet_input(struct pbuf *,struct netif *,unsigned);
-int md_stack_packet_output(struct md_stack_interface *,struct pbuf *);
+int md_stack_packet_output(struct pbuf *,struct netif *);
 void md_stack_packet_reject(struct md_stack_interface *,struct pbuf *,unsigned,struct md_network_rejection);
 void md_stack_channel_refused(struct md_stack_interface *,const struct md_filter_packet *,uint32_t,int);
 #endif

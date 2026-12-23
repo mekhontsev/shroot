@@ -137,6 +137,9 @@ def check_profile(build, root, layout, native_reserve, profile, entry, options):
         output = suite.command([*launch, *suite.run(store, '--network', 'routed', '--',
             '/bin/libshroot_guest_guest_policy.so', 'socket-filter-copy')])
         assert 'PASS socket filter copy' in output, output
+        output = suite.command([*launch, *suite.run(store, '--user', '0:0', '--network', 'none', '--',
+            '/bin/resource-guest', 'packet-ring')])
+        assert 'PASS packet rings:' in output, output
         for case in ('modern-mount', 'modern-mount-filtered', 'modern-mount-denied'):
             output = suite.command([*launch, *suite.run(store, '--', '/bin/libshroot_guest_guest_policy.so', case)])
             assert 'PASS modern mount:' in output, output

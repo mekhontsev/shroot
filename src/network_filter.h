@@ -12,6 +12,17 @@ enum { MD_FILTER_OBJECT_MAX=256, MD_FILTER_RULE_MAX=1024, MD_FILTER_ELEMENT_MAX=
 enum { MD_FILTER_DEPTH_MAX=16 };
 /* Indices refer to one snapshot until the selected objects are removed. */
 struct md_filter_selection { uint64_t bits[(MD_FILTER_RULE_MAX+63)/64]; };
+/* Decisions are per traversal, not per rule: several jumps can reach the
+ * same expression, and two admitted flows may deliver in reverse order. */
+struct md_filter_choices {
+    struct md_filter_selection selected;
+    unsigned count;
+};
+struct md_filter_walk {
+    struct md_filter_choices *choices;
+    unsigned offset;
+    int replay;
+};
 _Static_assert(MD_FILTER_RULE_MAX>=MD_FILTER_OBJECT_MAX && MD_FILTER_RULE_MAX>=MD_FILTER_ELEMENT_MAX,
     "filter selection capacity");
 static inline void md_filter_select(struct md_filter_selection *s,size_t i) {
@@ -32,12 +43,12 @@ enum md_filter_opcode {
     MD_FILTER_TRANSPORT, MD_FILTER_STATE_MATCH, MD_FILTER_MARK_MATCH, MD_FILTER_CONNMARK_MATCH, MD_FILTER_ADDRESS_TYPE,
     MD_FILTER_PACKET_TYPE, MD_FILTER_REVERSE_PATH, MD_FILTER_ICMP_MATCH, MD_FILTER_REJECT,
     MD_FILTER_IPSET, MD_FILTER_MULTIPORT, MD_FILTER_LIMIT, MD_FILTER_LOG, MD_FILTER_PHYSDEV,
-    MD_FILTER_STATISTIC
+    MD_FILTER_STATISTIC, MD_FILTER_BYTEORDER
 };
 struct md_filter_counter { uint64_t packets, bytes; };
 struct md_filter_limit { uint64_t cost, capacity, credit, previous; };
 struct md_filter_statistic { unsigned mode, invert; uint32_t value, count; };
-struct md_filter_log { unsigned group; char prefix[64]; };
+struct md_filter_log { unsigned group, snaplen; char prefix[64]; };
 struct md_filter_physdev { char names[2][16], masks[2][16]; unsigned flags, invert; };
 enum { MD_FILTER_INVERT_SOURCE=1, MD_FILTER_INVERT_DESTINATION=2 };
 struct md_filter_transport {
@@ -131,6 +142,11 @@ struct md_filter_set {
     uint64_t prefixes[3];
 };
 struct md_filter_route_result { unsigned type, interface; char name[16]; };
+/* Borrowed for the duration of one IP hook walk, never stored in a flow. */
+struct md_filter_wire {
+    const unsigned char *data;
+    unsigned length, header;
+};
 /* Flow coordinates are network byte order; register metadata is native byte
  * order, as in the nftables expression ABI. Callers own route/conntrack state. */
 struct md_filter_packet {
@@ -147,6 +163,8 @@ struct md_filter_packet {
     unsigned snat, dnat, masquerade;
     struct md_ip_address masquerade_address;
     struct md_filter_accounting *accounting;
+    const struct md_filter_wire *wire;
+    unsigned planning, forwarded;
     unsigned unmediated; /* Admission probe: reject mutations, skip counters. */
     void *route_context;
     void (*log)(void *,const struct md_filter_packet *,const struct md_filter_log *);
@@ -167,6 +185,7 @@ struct md_filter_plan {
 };
 struct md_network_filter {
     uint32_t generation;
+    unsigned packet_mode;
     struct md_filter_plan plan[2]; /* IPv4, IPv6 */
     uint64_t next_handle;
     struct md_network_filter_table *tables;
@@ -201,7 +220,7 @@ int md_filter_set_referenced(const struct md_network_filter *,uint64_t);
 int md_filter_compile(struct md_network_filter *);
 int md_filter_evaluate(struct md_network_filter *,unsigned,struct md_filter_packet *);
 int md_filter_evaluate_transition(struct md_network_filter *,unsigned,struct md_filter_packet *,
-    const struct md_filter_rewrite *,int *);
+    const struct md_filter_rewrite *,int *,struct md_filter_walk *);
 void md_filter_account(struct md_filter_accounting *,size_t);
 int md_filter_chain_applies(const struct md_network_filter *,const struct md_filter_chain *,unsigned);
 int md_filter_ports(struct md_network_filter *,struct md_ip_address,struct md_filter_port *,size_t,size_t *);

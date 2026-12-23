@@ -1,9 +1,12 @@
 #include "network_nflog.h"
 #include "network_internal.h"
 #include "network_nft_attr.h"
+#include "network_flow.h"
 #include "guest_identity.h"
 #include <linux/netfilter/nfnetlink_log.h>
 #include <linux/if_ether.h>
+#include <stdlib.h>
+#include <time.h>
 
 /* Log subscriptions belong to the control socket. No worker, timer, Android
  * netfilter socket or observer on ordinary application IO is needed. */
@@ -27,7 +30,8 @@ long md_network_nflog(struct md_network_namespace *n,const struct md_identity *i
     if (!error) error=attributes(h,BIT(NFULA_CFG_CMD)|BIT(NFULA_CFG_MODE)|BIT(NFULA_CFG_FLAGS)
         |BIT(NFULA_CFG_NLBUFSIZ)|BIT(NFULA_CFG_TIMEOUT)|BIT(NFULA_CFG_QTHRESH),a,NFULA_CFG_MAX+1);
     unsigned command=NFULNL_CFG_CMD_NONE;
-    int metadata=-1;
+    int copy_mode=-1;
+    uint32_t range=0;
     if (!error && a[NFULA_CFG_CMD].data) {
         if (a[NFULA_CFG_CMD].size!=1 || a[NFULA_CFG_CMD].flags) error=-EINVAL;
         else command=*(const unsigned char *)a[NFULA_CFG_CMD].data;
@@ -37,9 +41,9 @@ long md_network_nflog(struct md_network_namespace *n,const struct md_identity *i
         if (a[NFULA_CFG_MODE].size!=sizeof(mode) || a[NFULA_CFG_MODE].flags) error=-EINVAL;
         else {
             memcpy(&mode,a[NFULA_CFG_MODE].data,sizeof(mode));
-            /* Managed relay admission exposes metadata, not invented payload. */
-            if (mode.copy_mode!=NFULNL_COPY_META && mode.copy_mode!=NFULNL_COPY_NONE) error=-EOPNOTSUPP;
-            else metadata=mode.copy_mode==NFULNL_COPY_META;
+            if (mode.copy_mode!=NFULNL_COPY_META && mode.copy_mode!=NFULNL_COPY_NONE
+                    && !(mode.copy_mode==NFULNL_COPY_PACKET && n->fabric->packet_mode)) error=-EOPNOTSUPP;
+            else { copy_mode=mode.copy_mode; range=ntohl(mode.copy_range); }
         }
     }
     if (!error && a[NFULA_CFG_FLAGS].data) {
@@ -72,7 +76,7 @@ long md_network_nflog(struct md_network_namespace *n,const struct md_identity *i
     case NFULNL_CFG_CMD_NONE: if (owner!=self) error=-ENOENT; break;
     case NFULNL_CFG_CMD_PF_BIND: case NFULNL_CFG_CMD_PF_UNBIND:
         if (nf->nfgen_family!=AF_INET && nf->nfgen_family!=AF_INET6) error=-EAFNOSUPPORT;
-        else if (metadata>=0) error=-EINVAL;
+        else if (copy_mode>=0) error=-EINVAL;
         break;
     default: error=-EOPNOTSUPP; break;
     }
@@ -80,25 +84,36 @@ long md_network_nflog(struct md_network_namespace *n,const struct md_identity *i
     long result=encoded ? encoded : publication && out.size ? publication->publish(publication->context,out.data,out.size) : (long)out.size;
     if (!error && result>=0) {
         if (command==NFULNL_CFG_CMD_BIND)
-            self->logs[self->log_count++]=(struct md_network_log_subscription){.group=group,.metadata=metadata>0};
+            self->logs[self->log_count++]=(struct md_network_log_subscription){.group=group,
+                .mode=copy_mode<0 ? NFULNL_COPY_NONE : copy_mode,.range=range};
         else if (command==NFULNL_CFG_CMD_UNBIND)
             *entry=self->logs[--self->log_count];
-        else if (command==NFULNL_CFG_CMD_NONE && metadata>=0)
-            entry->metadata=metadata;
+        else if (command==NFULNL_CFG_CMD_NONE && copy_mode>=0) {
+            entry->mode=copy_mode; entry->range=range;
+        }
     }
     pthread_mutex_unlock(&n->fabric->lock); return result;
 }
 void md_network_nflog_emit(struct md_network_namespace *n,const struct md_filter_packet *p,const struct md_filter_log *log) {
     struct md_network_listener *owner=n->listeners;
+    unsigned length=0;
     for (;owner;owner=owner->next) {
         struct md_network_log_subscription *entry=subscription(owner,log->group);
         if (!entry) continue;
-        if (!entry->metadata) return;
+        if (entry->mode==NFULNL_COPY_NONE) return;
+        if (entry->mode==NFULNL_COPY_PACKET && p->wire) {
+            length=p->wire->length;
+            if (entry->range && length>entry->range) length=entry->range;
+            if (log->snaplen && length>log->snaplen) length=log->snaplen;
+            if (length>UINT16_MAX-NLA_HDRLEN) length=UINT16_MAX-NLA_HDRLEN;
+        }
         break;
     }
     if (!owner) return;
     unsigned char bytes[256];
-    struct md_network_message out={.data=bytes,.capacity=sizeof(bytes)};
+    size_t capacity=sizeof(bytes)+length;
+    struct md_network_message out={.data=length ? malloc(capacity) : bytes,.capacity=capacity};
+    if (!out.data) { if (!owner->no_enobufs) owner->overflow=1; return; }
     struct nlmsghdr h={0};
     struct nfgenmsg nf={.nfgen_family=p->destination.family,.version=NFNETLINK_V0,.res_id=htons(log->group)};
     struct nfulnl_msg_packet_hdr packet={.hw_protocol=htons(p->destination.family==AF_INET6 ? ETH_P_IPV6 : ETH_P_IP),.hook=p->hook};
@@ -108,5 +123,16 @@ void md_network_nflog_emit(struct md_network_namespace *n,const struct md_filter
     const unsigned types[]={NFULA_MARK,NFULA_IFINDEX_INDEV,NFULA_IFINDEX_OUTDEV};
     const uint32_t values[]={htonl(p->mark),htonl(p->input),htonl(p->output)};
     for (unsigned i=0;!error && i<3;++i) error=md_network_message_attribute(&out,types[i],values+i,4);
+    struct timespec now;
+    if (!error && !clock_gettime(CLOCK_REALTIME,&now)) {
+        uint64_t stamp[]={htobe64(now.tv_sec),htobe64(now.tv_nsec/1000)};
+        error=md_network_message_attribute(&out,NFULA_TIMESTAMP,stamp,sizeof(stamp));
+    }
+    if (!error && length) {
+        unsigned char *copy=out.data+out.size+NLA_HDRLEN;
+        error=md_network_message_attribute(&out,NFULA_PAYLOAD,p->wire->data,length);
+        if (!error) md_network_wire_coordinates(p,copy,length);
+    }
     if (!error) md_network_listener_deliver(owner,NULL,out.data,out.size);
+    if (length) free(out.data);
 }

@@ -150,7 +150,9 @@ See [guest debugging](debugging.md) for tested workflows and limits.
 - **Kubernetes and networking:** run a stock k3s server on Debian and an Alpine
   agent on the same phone. Tested workflows include cross-node DNS over VXLAN,
   NetworkPolicy, ingress and persistent volumes. Containers can also use
-  [IPv4/IPv6 networks and port publishing](networking.md).
+  [IPv4/IPv6 networks and port publishing](networking.md). Choose
+  [packet transport](networking.md#tunnels-and-packet-observation) for
+  WireGuard and live capture on guest interfaces.
 - **Desktop and sandboxed applications:** X11/Wayland desktops, Chromium with
   its sandbox enabled, Firefox, VS Code and selected Flatpak/Snap browsers with
   FUSE document portals. Snap uses reduced confinement, not AppArmor isolation.

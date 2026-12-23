@@ -143,6 +143,10 @@ int md_network_endpoint_transport_update(struct md_network_namespace *n) {
     return 0;
 }
 int md_network_endpoint_is(const struct md_fd_object *o) { return o && o->type==&endpoint_type; }
+uint32_t md_network_endpoint_mark(const void *object) {
+    const struct md_network_endpoint *e=object;
+    return e ? e->mark : 0;
+}
 int md_network_endpoint_datagram(const struct md_fd_object *o) {
     return md_network_endpoint_is(o) && ((const struct md_network_endpoint *)o)->type==SOCK_DGRAM;
 }
@@ -275,7 +279,7 @@ static int device_set(struct md_fd_object *o,const struct md_identity *identity,
         }
         md_network_forward_bound(reservation,!error);
         if (!error) {
-            if (e->published && !publish) md_network_forward_endpoint_closed(n,e);
+            if (e->published && !publish) md_network_forward_endpoint_disconnected(n,e,1);
             e->device=next; e->local=local; e->published=publish;
             endpoint_changed(e);
         }
@@ -680,6 +684,24 @@ int md_network_endpoint_service_destination(struct md_fd_object *object,struct m
         struct sockaddr_storage *out,socklen_t *size) {
     return destination_locked((void *)object,-1,target,NULL,out,size);
 }
+static int set_mark(struct md_network_endpoint *e,uint32_t mark) {
+    if (mark==e->mark) return 0;
+    if (e->type==SOCK_DGRAM) {
+        /* Direct carriers cannot be recalled. Validate every retained tuple
+         * before publishing a change to any of them under the fabric lock. */
+        for (struct direct_path *p=e->direct;p;p=p->next) {
+            uint32_t old=p->path.original.mark;
+            p->path.original.mark=mark;
+            int error=md_network_flow_admits(e->space,e->space->filter,&p->path);
+            p->path.original.mark=old;
+            if (error) return error;
+        }
+        for (struct direct_path *p=e->direct;p;p=p->next) p->path.original.mark=mark;
+        md_network_forward_datagram_mark(e->space,e,mark);
+    } else if (e->connected || e->direct || md_network_forward_endpoint_active(e->space,e)) return -EBUSY;
+    e->mark=mark;
+    return 0;
+}
 int md_network_endpoint_sockopt(struct md_fd_object *o,int fd,const struct md_identity *identity,int writing,unsigned level,unsigned option,
         void *buffer,socklen_t *size) {
     if (!md_network_endpoint_is(o)) return -EBADF;
@@ -714,8 +736,7 @@ int md_network_endpoint_sockopt(struct md_fd_object *o,int fd,const struct md_id
             else if (!md_identity_capable_in(identity,e->space->owner,CAP_NET_ADMIN)) error=-EPERM;
             else {
                 uint32_t mark; memcpy(&mark,buffer,sizeof(mark));
-                if (mark!=e->mark && (e->connected || e->direct || md_network_forward_endpoint_active(e->space,e))) error=-EBUSY;
-                else e->mark=mark;
+                error=set_mark(e,mark);
             }
         } else { if (*size>sizeof(e->mark)) *size=sizeof(e->mark); memcpy(buffer,&e->mark,*size); }
     } else if (level==SOL_SOCKET && (option==SO_BINDTOIFINDEX || option==SO_PRIORITY)) {

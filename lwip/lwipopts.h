@@ -20,6 +20,7 @@ void md_lwip_free(void *);
 #define LWIP_IPV4 1
 #define LWIP_IPV6 1
 #define LWIP_TCP 1
+#define LWIP_TCP_PCB_NUM_EXT_ARGS 1
 #define LWIP_UDP 1
 #define LWIP_RAW 1
 #define LWIP_ICMP 1

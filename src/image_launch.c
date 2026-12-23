@@ -180,8 +180,12 @@ static int image_launch(enum md_image_command kind, mode_t caller_mask, int argc
         else if (!strcmp(option, "--path-prefix") && !path_prefix && *value) path_prefix = value;
         else return -EINVAL;
     }
-    int network_error=md_network_profile_validate(&network);
-    if (network_error) return network_error;
+    const char *network_reason;
+    int network_error=md_network_profile_check(&network,&network_reason);
+    if (network_error) {
+        fprintf(stderr,"Shroot: %s\n",network_reason);
+        return network_error;
+    }
     if (position < argc) ++position;
     if (kind == MD_IMAGE_EXEC && position == argc) return -EINVAL;
     if (kind != MD_IMAGE_RUN) entry_override = "";

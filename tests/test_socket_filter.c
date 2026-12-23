@@ -28,6 +28,7 @@ static void compare_prefix(const struct sock_filter *code,unsigned count,enum md
         assert(sendmsg(wrapped[0],&msg,0)==(ssize_t)(prefix+size));
         ssize_t n=recv(native[1],a,sizeof(a),MSG_DONTWAIT);
         if (n<0) assert(errno==EAGAIN);
+        assert(md_socket_filter_snaplen(&filter,payload,size)==(n<0 ? 0U : (size_t)n));
         ssize_t m=recv(wrapped[1],b,sizeof(b),MSG_DONTWAIT);
         if (n<0) assert(m<0 && errno==EAGAIN);
         else assert(m==n+prefix && !memcmp(b,&header,prefix) && !memcmp(b+prefix,a,(size_t)n));
@@ -63,6 +64,9 @@ void test_socket_filter(void) {
     const struct sock_filter indexed[]={BPF_STMT(BPF_LDX|BPF_B|BPF_MSH,3),
         BPF_STMT(BPF_LD|BPF_H|BPF_IND,2),BPF_STMT(BPF_RET|BPF_A,0)};
     compare(indexed,3);
+    const struct sock_filter word[]={BPF_STMT(BPF_LD|BPF_W|BPF_ABS,1),
+        BPF_STMT(BPF_ALU|BPF_MOD|BPF_K,101),BPF_STMT(BPF_RET|BPF_A,0)};
+    compare(word,3);
     const struct sock_filter overflow[]={BPF_STMT(BPF_LDX|BPF_IMM,0xffffffffU-16),
         BPF_STMT(BPF_LD|BPF_B|BPF_IND,0),BPF_STMT(BPF_RET|BPF_A,0)};
     compare(overflow,3);

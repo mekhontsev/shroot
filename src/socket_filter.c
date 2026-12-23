@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "socket_filter.h"
+#include "classic_program.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
@@ -7,6 +8,32 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+static inline int packet_load(const void *data,uint32_t length,unsigned code,
+        uint32_t offset,uint32_t x,unsigned domain,uint32_t *value) {
+    (void)domain;
+    if (BPF_MODE(code)==BPF_IND) {
+        if (x>length) return -EINVAL;
+        if (offset>length-x) return -EINVAL;
+        offset+=x;
+    }
+    if (offset>=length) return -EINVAL;
+    const unsigned char *p=(const unsigned char *)data+offset;
+    if (BPF_MODE(code)==BPF_MSH) *value=(p[0]&15U)<<2;
+    else if (BPF_SIZE(code)==BPF_B) *value=p[0];
+    else if (BPF_SIZE(code)==BPF_H && length-offset>=2) *value=((uint32_t)p[0]<<8)|p[1];
+    else if (BPF_SIZE(code)==BPF_W && length-offset>=4)
+        *value=((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
+    else return -EINVAL;
+    return 0;
+}
+size_t md_socket_filter_snaplen(const struct md_socket_filter *filter,const void *data,size_t size) {
+    if (!filter->count) return size;
+    struct sock_fprog program={.len=(unsigned short)filter->count,.filter=filter->code};
+    uint32_t length;
+    if (size>UINT32_MAX || md_classic_evaluate(&program,data,(uint32_t)size,&length,1,0,packet_load)) return 0;
+    return length<size ? length : size;
+}
 
 struct translation {
     struct sock_filter *code;
@@ -103,7 +130,13 @@ static int translate(const struct sock_filter *code,unsigned count,unsigned pref
     return error;
 }
 void md_socket_filter_clear(struct md_socket_filter *filter) {
-    free(filter->code); *filter=(struct md_socket_filter){0};
+    free(filter->code); filter->code=NULL; filter->count=0;
+}
+static int change_allowed(int fd) {
+    int locked=0;
+    socklen_t length=sizeof(locked);
+    if (getsockopt(fd,SOL_SOCKET,SO_LOCK_FILTER,&locked,&length)) return -errno;
+    return locked ? -EPERM : 0;
 }
 int md_socket_filter_attach(struct md_socket_filter *filter,int fd,const void *data,size_t size,unsigned prefix) {
     if (!size || size%sizeof(struct sock_filter) || size/sizeof(struct sock_filter)>BPF_MAXINSNS
@@ -119,8 +152,18 @@ int md_socket_filter_attach(struct md_socket_filter *filter,int fd,const void *d
     if (!error && setsockopt(validator,SOL_SOCKET,SO_ATTACH_FILTER,&program,sizeof(program))) error=-errno;
     if (validator>=0) close(validator);
     struct sock_fprog translated={0};
-    if (!error) error=translate(original,program.len,prefix,&translated);
-    if (!error && setsockopt(fd,SOL_SOCKET,SO_ATTACH_FILTER,&translated,sizeof(translated))) error=-errno;
+    if (!error && filter->at_capture) {
+        error=change_allowed(fd);
+        /* Packet load offsets describe bytes, not host ancillary metadata. */
+        for (unsigned i=0;!error && i<program.len;++i) {
+            unsigned kind=BPF_CLASS(original[i].code),mode=BPF_MODE(original[i].code);
+            if ((kind==BPF_LD || kind==BPF_LDX) && (mode==BPF_ABS || mode==BPF_IND || mode==BPF_MSH)
+                    && original[i].k>INT_MAX) error=-EOPNOTSUPP;
+        }
+    } else if (!error) {
+        error=translate(original,program.len,prefix,&translated);
+        if (!error && setsockopt(fd,SOL_SOCKET,SO_ATTACH_FILTER,&translated,sizeof(translated))) error=-errno;
+    }
     free(translated.filter);
     if (error) free(original);
     else { md_socket_filter_clear(filter); filter->code=original; filter->count=program.len; }
@@ -128,6 +171,9 @@ int md_socket_filter_attach(struct md_socket_filter *filter,int fd,const void *d
 }
 int md_socket_filter_detach(struct md_socket_filter *filter,int fd) {
     int zero=0;
-    if (setsockopt(fd,SOL_SOCKET,SO_DETACH_FILTER,&zero,sizeof(zero))) return -errno;
+    if (filter->at_capture) {
+        int error=change_allowed(fd);
+        if (error || !filter->count) return error ? error : -ENOENT;
+    } else if (setsockopt(fd,SOL_SOCKET,SO_DETACH_FILTER,&zero,sizeof(zero))) return -errno;
     md_socket_filter_clear(filter); return 0;
 }

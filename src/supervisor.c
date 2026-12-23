@@ -883,8 +883,9 @@ int main(int argc, char **argv) {
         if (error) { errno=-error; perror("Shroot network option"); return 125; }
         argument+=2;
     }
-    int network_error=md_network_profile_validate(&network_profile);
-    if (network_error) { errno=-network_error; perror("Shroot network profile"); return 125; }
+    const char *network_reason;
+    int network_error=md_network_profile_check(&network_profile,&network_reason);
+    if (network_error) { errno=-network_error; perror(network_reason); return 125; }
     unsigned attachment_count = 0;
     const char *gamepad_endpoint=NULL;
     if (argument<argc && !strcmp(argv[argument],"--gamepad-endpoint")) {

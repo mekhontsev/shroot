@@ -148,7 +148,7 @@ list(APPEND origins ${src}/native_mounts.c ${src}/devpts_view.c ${src}/cgroup.c 
     ${src}/packet_carrier.c ${src}/ipc_namespace.c ${src}/mqueue_view.c ${src}/landlock_policy.c
     ${src}/mount_stream.c ${src}/mount_pin.c ${src}/mount_propagation.c ${src}/parcel_rights.c ${src}/temporary_directory.c ${src}/private_tree.c ${src}/private_stage.c ${src}/fs_bind_tmpfile.c
     ${src}/provider_tree.c ${src}/host_fs_view.c ${src}/device_events.c ${src}/identity_snapshot.c ${src}/sysctl_value.c ${src}/proc_sysctl.c ${src}/user_sysctl.c ${src}/proc_static.c ${src}/kernel_policy.c ${src}/uts_namespace.c ${src}/control_event.c)
-list(APPEND origins ${fifo_descriptions} ${src}/descriptor_inode.c ${src}/fd_native_pin.c ${src}/network_ethernet.c ${src}/network_raw6.c ${src}/network_raw4.c ${src}/network_nexthop.c ${src}/network_autoconf.c ${src}/network_multicast.c ${src}/network_link.c ${src}/network_tc.c)
+list(APPEND origins ${fifo_descriptions} ${src}/descriptor_inode.c ${src}/fd_native_pin.c ${src}/network_ethernet.c ${src}/network_ring.c ${src}/network_raw6.c ${src}/network_raw4.c ${src}/network_nexthop.c ${src}/network_autoconf.c ${src}/network_multicast.c ${src}/network_link.c ${src}/network_tc.c)
 list(APPEND origins ${pty_descriptions} ${src}/proc_file.c ${src}/proc_namespace.c ${src}/procfs_policy.c)
 list(APPEND origins ${src}/device_tree.c ${src}/kmsg_device.c ${src}/fuse_device.c ${src}/fuse_transport.c ${src}/fuse_session.c)
 list(APPEND origins ${src}/render_device.c ${src}/render_sysfs.c ${src}/sysfs_uevent.c)
@@ -557,7 +557,7 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(resource_guest STANDALONE tests/test_resource_guest.c tests/test_mount_namespace_guest.c tests/test_mount_flags_guest.c tests/test_uts_namespace_guest.c tests/test_ipc_namespace_guest.c tests/test_user_namespace_guest.c)
     target_compile_options(resource_guest PRIVATE -iquote ${src} -UNDEBUG)
     target_sources(resource_guest PRIVATE tests/test_tmpfs_guest.c tests/test_namespace_handles_guest.c
-        tests/test_netlink_filter.c tests/test_overlay_guest.c)
+        tests/test_netlink_filter.c tests/test_packet_ring.c tests/test_overlay_guest.c)
     target_sources(resource_guest PRIVATE tests/test_setns_guest.c)
     target_sources(resource_guest PRIVATE tests/test_mount_capacity.c)
     target_sources(resource_guest PRIVATE tests/test_mqueue_guest.c)

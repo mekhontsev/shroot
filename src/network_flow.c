@@ -1,8 +1,10 @@
 #include "network_flow.h"
+#include "network_checksum.h"
 #include "network_tracking.h"
 #include "network_forward.h"
 #include "network_nflog.h"
 #include "network_policy.h"
+#include "network_stack.h"
 #include <errno.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
@@ -36,6 +38,56 @@ static void physical(struct md_filter_packet *p,const struct md_network_interfac
     p->physical[direction]=link ? link->info.index : 0;
     memset(p->physical_name[direction],0,16);
     if (link) memcpy(p->physical_name[direction],link->info.name,strnlen(link->info.name,15));
+}
+static void replace(unsigned char *copy,unsigned length,unsigned offset,const void *data,unsigned size) {
+    if (offset<length) memcpy(copy+offset,data,size<length-offset ? size : length-offset);
+}
+static void checksum(unsigned char *copy,unsigned length,const unsigned char *original,unsigned offset,
+        uint32_t delta,int udp) {
+    if (offset>=length) return;
+    uint16_t old;
+    memcpy(&old,original+offset,sizeof(old));
+    if (udp && !old) return;
+    uint16_t value=htons(md_checksum_finish(delta+(uint16_t)~ntohs(old)));
+    if (udp && !value) value=UINT16_MAX;
+    replace(copy,length,offset,&value,sizeof(value));
+}
+static int forward_hop(const struct md_filter_wire *wire) {
+    if (!wire) return 0;
+    unsigned offset=wire->length && wire->data[0]>>4==4 ? 8 : 7;
+    return wire->length<=offset || wire->data[offset]<=1 ? -ETIMEDOUT : 0;
+}
+/* The IP packet belongs to the transport. Translate only the caller's
+ * snapshot, using the full original even when snaplen cuts a field in half. */
+void md_network_wire_coordinates(const struct md_filter_packet *p,unsigned char *copy,unsigned length) {
+    const struct md_filter_wire *wire=p->wire;
+    unsigned size=md_ip_size(p->source),offset=size==4 ? 12 : 8;
+    int udp=p->protocol==IPPROTO_UDP;
+    if (wire->header<offset+size*2 || wire->length<wire->header) return;
+    const unsigned char *ip=wire->data,*ports=ip+wire->header;
+    uint16_t changed[]={p->source_port,p->destination_port};
+    uint32_t delta=0;
+    if (p->forwarded) {
+        unsigned ttl=size==4 ? 8 : 7;
+        if (length>ttl) copy[ttl]=ip[ttl]-1;
+    }
+    if (memcmp(ip+offset,p->source.bytes,size) || memcmp(ip+offset+size,p->destination.bytes,size)) {
+        delta=md_checksum_finish(md_checksum_add(0,ip+offset,2*size));
+        delta=md_checksum_add(md_checksum_add(delta,p->source.bytes,size),p->destination.bytes,size);
+        replace(copy,length,offset,p->source.bytes,size);
+        replace(copy,length,offset+size,p->destination.bytes,size);
+    }
+    /* IPv4 TTL is the high byte of a header word. Its decrement affects
+     * only the header checksum, not the transport pseudo-header. */
+    if (size==4 && (delta || p->forwarded))
+        checksum(copy,length,ip,10,delta+(p->forwarded ? UINT16_MAX-256U : 0),0);
+    if ((!udp && p->protocol!=IPPROTO_TCP) || wire->length<wire->header+(udp ? 8U : 20U)) return;
+    if (memcmp(ports,changed,4)) {
+        delta+=md_checksum_finish(md_checksum_add(0,ports,4));
+        delta=md_checksum_add(delta,changed,4);
+        replace(copy,length,wire->header,changed,4);
+    }
+    if (delta) checksum(copy,length,ip,wire->header+(udp ? 6 : 16),delta,udp);
 }
 static unsigned reverse_hook(unsigned hook) {
     switch (hook) {
@@ -75,6 +127,13 @@ struct route_context {
     const struct md_network_flow_path *path;
     const struct md_filter_rewrite *retained;
 };
+int md_network_tuple_matches(const struct md_filter_packet *p,const struct md_filter_packet *tuple,unsigned reverse) {
+    return p->protocol==tuple->protocol
+        && p->source_port==(reverse ? tuple->destination_port : tuple->source_port)
+        && p->destination_port==(reverse ? tuple->source_port : tuple->destination_port)
+        && md_ip_equal(p->source,reverse ? tuple->destination : tuple->source)
+        && md_ip_equal(p->destination,reverse ? tuple->source : tuple->destination);
+}
 static int source_nat(void *opaque,struct md_filter_packet *p,uint16_t low,uint16_t high) {
     const struct route_context *context=opaque;
     if (context->retained) { p->source_port=context->retained->source_port; return 0; }
@@ -132,6 +191,7 @@ static int hook(struct md_network_namespace *n,unsigned which,struct md_filter_p
     if (path->count==MD_NETWORK_FLOW_STEPS) return -ELOOP;
     struct md_network_flow_step *step=&path->steps[path->count++];
     *step=(struct md_network_flow_step){.space=n->inode,.hook=which,.packet=*p,.ctmark=p->ctmark};
+    step->packet.wire=NULL;
     step->after=tuple(p);
     struct md_network_filter *f=n->filter;
     if (!f || !f->chain_count) return 0;
@@ -140,9 +200,13 @@ static int hook(struct md_network_namespace *n,unsigned which,struct md_filter_p
     unsigned directions=(1U<<which)|(1U<<reverse_hook(which));
     if (f->plan[p->destination.family==AF_INET6].mediated_hooks&directions) path->mediated=1;
     int priority=0;
+    p->planning=path->packet_policy && !p->wire;
     p->route_context=&context; p->route=filter_route; p->source_nat=source_nat; p->log=filter_log;
-    int error=md_filter_evaluate_transition(f,which,p,NULL,&priority);
+    step->choice=path->choices.count;
+    struct md_filter_walk walk={.choices=&path->choices};
+    int error=md_filter_evaluate_transition(f,which,p,NULL,&priority,&walk);
     p->route_context=NULL; p->route=NULL; p->source_nat=NULL; p->log=NULL;
+    p->planning=0;
     step->after=tuple(p); step->after.priority=priority;
     step->ctmark=p->ctmark;
     if (p->snat || p->dnat) path->mediated=1;
@@ -198,12 +262,40 @@ int md_network_flow_group_input(struct md_network_namespace *n,struct md_network
     if (!error && (p.snat || p.dnat)) error=-EOPNOTSUPP;
     path->translated=p; path->destination=n->inode; return error;
 }
+/* End a transport leg at the device. Its receiving namespace owns ingress;
+ * walking it here as well would apply policy twice. */
+static void packet_egress(struct md_network_flow_path *path,struct md_network_namespace *n,
+        const struct md_network_interface *out) {
+    path->packet_space=n->inode;
+    path->packet_output=out->info.index;
+    path->mediated=1;
+}
 int md_network_flow_route(struct md_network_namespace *from,struct md_filter_packet *p,int external,
         unsigned output,struct md_network_flow_path *path) {
-    *path=(struct md_network_flow_path){.generation=from->fabric->policy_generation};
-    /* Only the native listener knows its accepted destination is local.
-     * A raw ingress packet supplies an interface, not this authority. */
-    if (external && !output) { path->native_space=from->inode; path->native_address=p->destination; }
+    *path=(struct md_network_flow_path){.generation=from->fabric->policy_generation,
+        .packet_policy=from->fabric->packet_mode};
+    /* Only a native listener owns the accepted destination. Carry it across
+     * the uplink under the live channel's tuple, never an interface alone. */
+    const struct md_network_flow_path *publisher=NULL;
+    if (external && output && p->wire) {
+        struct md_network_interface *in=md_network_interface_find(from,output,NULL);
+        if (in && in->kind==MD_LINK_UPLINK) {
+            publisher=md_network_stack_publication(from,output,p,0);
+            if (!publisher) return -EACCES;
+        }
+    }
+    if (external && (!output || publisher)) {
+        path->native_space=from->inode; path->native_address=p->destination;
+        if (!output && path->packet_policy) {
+            for (unsigned i=0;i<from->count;++i) if (from->links[i].kind==MD_LINK_UPLINK) {
+                packet_egress(path,from,&from->links[i]);
+                path->native_ingress=1;
+                path->original=path->translated=*p;
+                return 0;
+            }
+            return -ENETUNREACH;
+        }
+    }
     struct route_context context={.space=from,.path=path};
     struct md_network_namespace *n=from;
     /* Packet ingress supplies its input link, not a socket's output binding. */
@@ -221,14 +313,18 @@ int md_network_flow_route(struct md_network_namespace *from,struct md_filter_pac
     if (!external && out && md_network_interface_has(out,p->destination))
         out=md_network_interface_find(n,1,NULL);
     if (!external) path->transport=md_network_route_transport(out,&origin);
-    interface(p,out,0);
+    interface(p,external && p->wire ? NULL : out,0);
     p->fib_type=address_type(&context,p->destination);
     path->original=*p;
+    path->original.wire=NULL;
     int arrived=external;
     unsigned ingress_port=0;
     if (external) interface(p,output ? md_network_interface_find(n,output,NULL)
         : md_ip_is_loopback(p->source) ? md_network_interface_find(n,1,NULL) : md_network_route_find(n,p->source,NULL),1);
     int error=hook(n,external ? NF_INET_PRE_ROUTING : NF_INET_LOCAL_OUT,p,path);
+    if (!error && publisher && publisher->require_dnat && !p->dnat) error=-ECONNREFUSED;
+    if (!error && external && output && p->wire)
+        error=md_network_ingress(n,md_network_interface_find(n,output,NULL),p->source,p->destination,p->mark);
     while (!error) {
         struct md_network_route_entry route={0};
         /* A socket's output binding ends at egress, even when its veth peer
@@ -246,6 +342,10 @@ int md_network_flow_route(struct md_network_namespace *from,struct md_filter_pac
                 interface(p,loop,0);
                 error=hook(n,NF_INET_POST_ROUTING,p,path);
                 if (error) break;
+                if (n->fabric->packet_mode) {
+                    packet_egress(path,n,loop);
+                    break;
+                }
                 interface(p,loop,1);
             }
             interface(p,NULL,0);
@@ -271,18 +371,23 @@ int md_network_flow_route(struct md_network_namespace *from,struct md_filter_pac
         if (arrived) {
             if (md_ip_linklocal(p->source) || md_ip_linklocal(p->destination)) { error=-ENETUNREACH; break; }
             if (!md_network_forwarding(n,p->destination.family,p->input)) { error=-ENETUNREACH; break; }
+            error=forward_hop(p->wire);
+            if (error) break;
+            p->forwarded=!!p->wire;
             error=hook(n,NF_INET_FORWARD,p,path);
         }
         if (!error) error=hook(n,NF_INET_POST_ROUTING,p,path);
         if (error) break;
-        if (out->kind==MD_LINK_TUN || out->kind==MD_LINK_TAP || out->kind==MD_LINK_VXLAN) {
-            path->packet_space=n->inode; path->packet_output=out->info.index; path->mediated=1;
+        if (out->kind==MD_LINK_TUN || out->kind==MD_LINK_TAP || out->kind==MD_LINK_VXLAN
+                || (n->fabric->packet_mode && (out->kind==MD_LINK_VETH || out->kind==MD_LINK_BRIDGE))) {
+            packet_egress(path,n,out);
             break;
         }
         if (out->kind==MD_LINK_UPLINK) {
             if (n->mode!=MD_NETWORK_ROUTED) error=-ENETUNREACH;
             else if (md_ip_multicast(p->destination)
                     || (p->destination.family==AF_INET && p->destination.v4==INADDR_BROADCAST)) error=-EOPNOTSUPP;
+            else if (n->fabric->packet_mode && !arrived) packet_egress(path,n,out);
             break;
         }
         if (out->kind==MD_LINK_VETH) {
@@ -296,7 +401,7 @@ int md_network_flow_route(struct md_network_namespace *from,struct md_filter_pac
                     if(n->links[k].master==out->info.index && (n->links[k].kind==MD_LINK_TAP || n->links[k].kind==MD_LINK_VXLAN)
                             && (n->links[k].info.flags&IFF_UP)) packet_port=1;
                 if(packet_port) {
-                    path->packet_space=n->inode; path->packet_output=out->info.index; path->mediated=1;
+                    packet_egress(path,n,out);
                     break;
                 }
             }
@@ -321,7 +426,12 @@ int md_network_flow_route(struct md_network_namespace *from,struct md_filter_pac
         error=hook(n,NF_INET_PRE_ROUTING,p,path);
         if (!error) error=md_network_ingress(n,input,p->source,p->destination,p->mark);
     }
-    path->translated=*p; return error;
+    /* A native boundary with no packet leg still needs relay policy. */
+    if (!path->packet_space && !(external && output)) path->packet_policy=0;
+    path->wire_seen=p->wire!=NULL;
+    path->translated=*p;
+    path->translated.wire=NULL;
+    return error;
 }
 static int routing_admits(struct md_network_namespace *n,const struct md_network_flow_path *path,
         const struct md_filter_packet *p,unsigned hook,struct md_network_device selected) {
@@ -356,9 +466,9 @@ int md_network_flow_routing_admits(struct md_network_namespace *n,const struct m
 }
 static int check_path(struct md_network_fabric *f,struct md_network_flow_path *path,int reverse,
         struct md_network_namespace *override,struct md_network_filter *filter,int initial,struct md_filter_accounting *accounting,
-        struct md_network_tracking *tracking) {
+        struct md_network_tracking *tracking,const struct md_filter_wire *wire) {
     path->rejection[!!reverse]=(struct md_network_rejection){0};
-    unsigned mark=reverse ? 0 : path->original.mark;
+    unsigned mark=reverse ? path->reply_mark : path->original.mark;
     uint64_t mark_space=0;
     uint32_t *ctmark=NULL;
     if (!override && path->generation!=f->policy_generation)
@@ -370,6 +480,7 @@ static int check_path(struct md_network_fabric *f,struct md_network_flow_path *p
             int error=n ? md_network_flow_routing_admits(n,path) : -ENETUNREACH;
             if (error) return error;
         }
+    unsigned forwarded=0;
     for (unsigned k=0;k<path->count;++k) {
         unsigned i=reverse ? path->count-k-1 : k;
         struct md_network_flow_step *s=&path->steps[i];
@@ -387,14 +498,18 @@ static int check_path(struct md_network_fabric *f,struct md_network_flow_path *p
         /* NEW data may arrive after a ruleset change. Keep its admitted NAT
          * binding (including no translation), while evaluating current filters. */
         int retained=reverse || !initial || override || path->generation!=f->policy_generation;
-        p.state=initial && !reverse ? s->packet.state : 2;
+        /* A retained translation is not evidence of a reply. Repeated SYNs
+         * and one-way datagrams are NEW until the reverse direction runs. */
+        p.state=!reverse && (wire ? !path->reply_seen : initial) ? s->packet.state : 2;
         p.accounting=accounting;
+        p.wire=wire;
         if (!ctmark || mark_space!=s->space) {
             mark_space=s->space;
             struct md_network_tracking_entry *entry=tracking ? md_network_tracking_find(tracking,mark_space) : NULL;
             ctmark=entry ? &entry->mark : path_mark(path,mark_space);
         }
-        p.ctmark=*ctmark; p.status=path->translated.status; p.mark=mark;
+        if (retained) { p.ctmark=*ctmark; p.status=path->translated.status; }
+        p.mark=mark;
         struct md_network_interface *input=md_network_interface_find(n,p.input,NULL);
         struct md_network_interface *output=md_network_interface_find(n,p.output,NULL);
         if (!override && ((p.input && (!input || !(input->info.flags&IFF_UP)))
@@ -417,16 +532,25 @@ static int check_path(struct md_network_fabric *f,struct md_network_flow_path *p
             } else {
                 struct md_network_interface *swap=input; input=output; output=swap;
             }
+            if (wire && hook==NF_INET_PRE_ROUTING) output=NULL;
+            if (wire && hook==NF_INET_POST_ROUTING && s->hook==NF_INET_PRE_ROUTING)
+                input=i+1<path->count && path->steps[i+1].hook==NF_INET_FORWARD
+                    ? md_network_interface_find(n,path->steps[i+1].packet.output,NULL) : NULL;
             rewrite.priority=(hook==NF_INET_PRE_ROUTING || hook==NF_INET_LOCAL_OUT)
                 ? NF_IP_PRI_NAT_DST : NF_IP_PRI_NAT_SRC;
         }
         interface(&p,input,1); interface(&p,output,0);
         if (!override && hook==NF_INET_FORWARD && !md_network_forwarding(n,p.destination.family,p.input)) return -ENETUNREACH;
-        /* Topology admission is separate. An unchanged mark must not make an
-         * unrelated ruleset update revalidate a native connection's old route
-         * after address activation. Changed marks must retain its transport. */
+        if (wire && hook==NF_INET_FORWARD) {
+            int error=forward_hop(wire);
+            if (error) return error;
+            forwarded=1;
+        }
+        p.forwarded=forwarded;
+        /* A mark can change on a retained socket or in a route chain. Neither
+         * grants permission to send to a different link on the old carrier. */
         uint32_t original_mark=reverse ? 0 : s->packet.mark;
-        if (override && p.mark!=original_mark && !s->bridge_ingress
+        if (p.mark!=original_mark && !s->bridge_ingress
                 && routing_admits(n,path,&p,hook,reverse ? (struct md_network_device){0} : output_binding(path,i)))
             return -EBUSY;
         struct md_network_filter *policy=n==override ? filter : n->filter;
@@ -442,7 +566,8 @@ static int check_path(struct md_network_fabric *f,struct md_network_flow_path *p
                 rewrite.source_fib_type=md_ip_equal(p.source,rewrite.source) ? p.source_fib_type
                     : address_type(&context,rewrite.source);
             }
-            int error=md_filter_evaluate_transition(policy,hook,&p,retained ? &rewrite : NULL,NULL);
+            struct md_filter_walk walk={.choices=&path->choices,.offset=s->choice,.replay=1};
+            int error=md_filter_evaluate_transition(policy,hook,&p,retained ? &rewrite : NULL,NULL,&walk);
             if (error) { path->rejection[!!reverse]=p.rejection; return error; }
         }
         if (*ctmark!=p.ctmark) {
@@ -451,21 +576,37 @@ static int check_path(struct md_network_fabric *f,struct md_network_flow_path *p
         }
         if (s->space==path->steps[path->count-1].space) path->translated.ctmark=p.ctmark;
         mark=p.mark;
+        if (wire && hook==NF_INET_PRE_ROUTING) {
+            int error=md_network_ingress(n,input,p.source,p.destination,mark);
+            if (error) return error;
+        }
     }
     return 0;
 }
 int md_network_flow_check(struct md_network_fabric *f,struct md_network_flow_path *path,int reverse) {
-    return check_path(f,path,reverse,NULL,NULL,0,NULL,NULL);
+    return check_path(f,path,reverse,NULL,NULL,0,NULL,NULL,NULL);
 }
 int md_network_flow_accounting(struct md_network_fabric *f,struct md_network_flow_path *path,int reverse,int initial,
         struct md_filter_accounting *accounting) {
     accounting->count=0;
-    return check_path(f,path,reverse,NULL,NULL,initial,accounting,NULL);
+    return check_path(f,path,reverse,NULL,NULL,initial,accounting,NULL,NULL);
 }
 int md_network_flow_tracked(struct md_network_fabric *f,struct md_network_flow_path *path,int reverse,int initial,
         struct md_filter_accounting *accounting,struct md_network_tracking *tracking) {
     accounting->count=0;
-    return check_path(f,path,reverse,NULL,NULL,initial,accounting,tracking);
+    return check_path(f,path,reverse,NULL,NULL,initial,accounting,tracking,NULL);
+}
+int md_network_flow_wire(struct md_network_fabric *f,struct md_network_flow_path *path,unsigned reverse,
+        const struct md_filter_wire *wire,struct md_network_tracking *tracking) {
+    /* NEW persists through SYN retransmission. Only the first accepted
+     * packet establishes a translation; later rules see the retained tuple. */
+    int initial=!reverse && !path->wire_seen;
+    int error=check_path(f,path,reverse,NULL,NULL,initial,NULL,tracking,wire);
+    if (!error) {
+        path->wire_seen=1;
+        if (reverse) path->reply_seen=1;
+    }
+    return error;
 }
 int md_network_flow_admits(struct md_network_namespace *n,struct md_network_filter *filter,const struct md_network_flow_path *path) {
     int affected=0;
@@ -474,8 +615,8 @@ int md_network_flow_admits(struct md_network_namespace *n,struct md_network_filt
     struct md_network_flow_path copy=*path;
     /* Both first payload and established traffic can outlive publication.
      * Probe only the retained tuple, without counting or mutating its marks. */
-    int error=check_path(n->fabric,&copy,0,n,filter,1,NULL,NULL);
-    if (!error) error=check_path(n->fabric,&copy,0,n,filter,0,NULL,NULL);
-    if (!error) error=check_path(n->fabric,&copy,1,n,filter,0,NULL,NULL);
+    int error=check_path(n->fabric,&copy,0,n,filter,1,NULL,NULL,NULL);
+    if (!error) error=check_path(n->fabric,&copy,0,n,filter,0,NULL,NULL,NULL);
+    if (!error) error=check_path(n->fabric,&copy,1,n,filter,0,NULL,NULL,NULL);
     return error==-EACCES || error==-ECONNREFUSED || copy.rejection[0].type || copy.rejection[1].type ? -EBUSY : error;
 }

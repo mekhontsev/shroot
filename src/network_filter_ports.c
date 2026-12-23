@@ -98,7 +98,7 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
             unsigned size=e->size;
             uint32_t number=0;
             if (e->code==MD_FILTER_IMMEDIATE || e->code==MD_FILTER_META || e->code==MD_FILTER_CT
-                    || e->code==MD_FILTER_PAYLOAD || e->code==MD_FILTER_FIB) {
+                    || e->code==MD_FILTER_PAYLOAD || e->code==MD_FILTER_FIB || e->code==MD_FILTER_BYTEORDER) {
                 unsigned padded=(size+3)&~3U;
                 memset(value,0,padded); memset(k,0,padded); memset(tag,0,padded);
                 memset(k+size,1,padded-size);
@@ -110,6 +110,7 @@ static int may_translate(struct md_network_filter *f,const struct md_filter_chai
                 else uncertain|=!all(known+e->src,size,1);
             }
             switch (e->code) {
+            case MD_FILTER_BYTEORDER: break; /* Not a finite address/port proof. */
             case MD_FILTER_ICMP_MATCH: possible=protocol==e->key; uncertain=1; break;
             case MD_FILTER_TRANSPORT: {
                 const struct md_filter_transport *t=&e->transport;
@@ -382,7 +383,8 @@ static int collect_candidates(struct md_network_filter *f,struct md_ip_address u
                 }
                 if (e->code==MD_FILTER_DATA_MAP) memset(tags+e->dst,0,(s->data_size+3)&~3U);
             } else if (e->code==MD_FILTER_IMMEDIATE || e->code==MD_FILTER_META || e->code==MD_FILTER_CT
-                    || e->code==MD_FILTER_FIB || e->code==MD_FILTER_BITWISE) memset(tags+e->dst,0,(size+3)&~3U);
+                    || e->code==MD_FILTER_FIB || e->code==MD_FILTER_BITWISE || e->code==MD_FILTER_BYTEORDER)
+                memset(tags+e->dst,0,(size+3)&~3U);
         }
     }
     return 0;

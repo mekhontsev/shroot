@@ -139,7 +139,9 @@ struct shroot_socket_route { enum shroot_socket_kind kind; const char *source, *
 enum shroot_launch_flags {
     SHROOT_STATISTICS = 1,
     SHROOT_DIAGNOSTICS = 2,
-    SHROOT_SIGNAL_DIAGNOSTICS = 4
+    SHROOT_SIGNAL_DIAGNOSTICS = 4,
+    /* Request packet transport throughout a managed network (not host). */
+    SHROOT_PACKET_NETWORK = 8
 };
 struct shroot_launch_options {
     enum shroot_launch_kind kind;

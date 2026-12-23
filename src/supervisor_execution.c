@@ -836,6 +836,7 @@ static enum execution_continuation execution_complete(struct thread *t,long *res
     retry_clear(t,RETRY_PROC_IO);
     CHECK(!md_proc_file_io_cancel(&t->proc.io));
     md_proc_file_release(t->proc.file); t->proc.file=NULL; t->proc.waiting=t->proc.direct=0;
+    md_fd_object_release(t->control.map_object); t->control.map_object=NULL;
     if (t->process_op.preflight || t->seccomp.preflight) {
         if (t->seccomp.preflight && !value && entry_fence_owner==t) t->entry.fence_replay=1;
         if (t->seccomp.preflight) t->entry.registration_revoked=1;

@@ -186,6 +186,11 @@ def main():
         if args.case == 'network_inbox' or (args.case is None and not prefix):
             network_inbox(build, instance, wall)
         if args.case in (None, 'network'):
+            for host in ([], ['--network', 'host']):
+                result = subprocess.run([*cli, 'exec', str(instance), *host,
+                                         '--network-stack', 'packet', '--', '/bin/client-guest', 'exit42'],
+                                        capture_output=True, timeout=wall(30))
+                assert result.returncode not in (0, 42) and b'--network-stack packet requires' in result.stderr
             with socket.socket() as port:
                 port.bind(('127.0.0.1', 0))
                 publication = f'127.0.0.1:{port.getsockname()[1]}:8080'
@@ -201,6 +206,11 @@ def main():
             for entry in ('0', '1'):
                 mode = ['--env', 'SHROOT_MACHINE_ENTRY=' + entry]
                 guest = ['--', '/bin/client-guest', 'resolver']
+                for stack in ('auto', 'packet'):
+                    result = subprocess.run([*cli, 'exec', str(instance), *mode, '--network-stack', stack,
+                                             '--network', 'none', '--', '/bin/client-guest', 'exit42'],
+                                            timeout=wall(30))
+                    assert result.returncode == 42
                 subprocess.run([*cli, 'exec', str(instance), *mode, '--network', 'bridge',
                                 '--dns', '::ffff:198.51.100.53', '--dns', '2001:db8::53',
                                 *guest, '::ffff:198.51.100.53', '2001:db8::53'], check=True, timeout=wall(30))

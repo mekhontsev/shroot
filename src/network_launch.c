@@ -2,6 +2,7 @@
 #include "network_internal.h"
 #include "network_filter.h"
 #include "network_filter_update.h"
+#include "network_stack.h"
 #include <errno.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter/nf_tables.h>
@@ -158,14 +159,19 @@ int md_network_launch_open(const struct md_network_profile *profile,struct md_us
     struct md_network_fabric *fabric=launch->space->fabric;
     pthread_mutex_lock(&fabric->lock);
     fabric->endpoints_enabled=1;
+    fabric->packet_mode=profile->packet_mode;
     launch->space->publish_ports=profile->auto_publish;
-    if (profile->policy==MD_NETWORK_NONE) fabric->loopback_parent=launch->temporary_parent;
+    /* The private Unix carrier supports direct IO, not packet relays. */
+    if (profile->policy==MD_NETWORK_NONE && !fabric->packet_mode)
+        fabric->loopback_parent=launch->temporary_parent;
     error=configure(launch->space,1,htonl(INADDR_LOOPBACK),8);
     if (!error && launch->gateway) {
         launch->gateway->publish_ports=profile->count!=0;
         error=topology(launch,families);
-        if (!error) error=publications(launch->gateway,profile,families);
     }
+    if (!error && fabric->packet_mode) error=md_network_stack_start(launch->space);
+    if (!error && fabric->packet_mode && launch->gateway) error=md_network_stack_start(launch->gateway);
+    if (!error && launch->gateway) error=publications(launch->gateway,profile,families);
     pthread_mutex_unlock(&fabric->lock);
     if (error) md_network_launch_close(launch);
     return error;

@@ -302,7 +302,7 @@ int md_network_routes(struct md_network_namespace *n,const struct nlmsghdr *h,ui
     if (query) {
         if (!(seen&(UINT64_C(1)<<RTA_DST))) return -EINVAL;
         struct md_network_route_entry route={0}; int error=-ENETUNREACH;
-        struct md_network_interface *link=table ? md_network_route_table(n,value.destination,value.interface,table,&route)
+        struct md_network_interface *link=table ? md_network_route_table(n,value.destination,value.interface,table,0,&route)
             : md_network_policy_route(n,source,value.destination,mark,value.interface,&route,&error);
         if (!link) return error;
         return md_network_route_reply(o,h,port,0,link,&route,&value.destination);

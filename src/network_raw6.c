@@ -31,7 +31,7 @@ void md_network_raw6_detach(struct md_network_raw6 *s) {
 }
 int md_network_raw6_options(const struct md_network_raw6 *s) {
     return MD_NETWORK_PACKET_IPV6 | (s->receive_info ? MD_NETWORK_PACKET_IPV6_INFO : 0)
-        | (s->receive_hops ? MD_NETWORK_PACKET_IPV6_HOPS : 0) | (s->timestamp ? MD_NETWORK_PACKET_TIMESTAMP : 0);
+        | (s->receive_hops ? MD_NETWORK_PACKET_IPV6_HOPS : 0);
 }
 static struct md_ip_address ip(const void *a) { return md_ip_load(AF_INET6,a); }
 static uint32_t pseudo_header(const void *source,const void *destination,
@@ -49,6 +49,8 @@ static struct md_filter_packet packet_tuple(const struct ip6_hdr *h,const void *
 static int packet_policy(struct md_network_namespace *n,struct md_network_interface *link,
         const struct ip6_hdr *h,const void *data,size_t size,int input) {
     struct md_filter_packet packet=packet_tuple(h,data,size);
+    struct md_filter_wire wire={.data=(const unsigned char *)data-sizeof(*h),.length=size+sizeof(*h),.header=sizeof(*h)};
+    if (n->fabric->packet_mode) packet.wire=&wire;
     return md_network_flow_packet_policy(n,link,&packet,input,size);
 }
 static void reply(struct md_network_namespace *n,struct md_network_interface *link,const struct ethhdr *ether,
@@ -259,7 +261,7 @@ static long send_packet(struct md_network_raw6 *s,const void *data,size_t size,c
             if (!check && s->protocol==IPPROTO_UDP) check=UINT16_MAX;
             memcpy(body+s->checksum,&check,2);
         }
-        error=stack && h.ip6_nxt==IPPROTO_ICMPV6 ? 0 : packet_policy(s->space,link,&h,body,size,0);
+        error=packet_policy(s->space,link,&h,body,size,0);
         if (!error && link->kind!=MD_LINK_LOOPBACK && (md_network_interface_has(link,destination)
                 || (multicast && s->multicast.loop)))
             md_network_raw6_receive(s->space,link,frame,length);
@@ -334,8 +336,7 @@ long md_network_raw6_call(struct md_network_raw6 *s,long nr,const unsigned long 
         case IPV6_TCLASS: field=&s->traffic_class; low=-1; high=255; break;
         default: return -ENOPROTOOPT;
         }
-    } else if (a[1]==SOL_SOCKET && a[2]==SO_TIMESTAMP) field=&s->timestamp;
-    else if (a[1]==SOL_SOCKET && a[2]==SO_BROADCAST) field=&s->broadcast;
+    } else if (a[1]==SOL_SOCKET && a[2]==SO_BROADCAST) field=&s->broadcast;
     if (!field) return -ENOPROTOOPT;
     if (!set) { if (capacity<sizeof(int)) return -EINVAL; memcpy(data,field,sizeof(int)); return sizeof(int); }
     int value; if (size<sizeof(value)) return -EINVAL; memcpy(&value,data,sizeof(value));

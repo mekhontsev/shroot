@@ -98,6 +98,7 @@ static int target(struct md_network_filter *f,uint64_t table,const struct attrib
         if (xt_read(wire,&info,sizeof(info))) return -EINVAL;
         if ((info.flags&~XT_NFLOG_MASK) || !memchr(info.prefix,0,sizeof(info.prefix))) return -EINVAL;
         e->code=MD_FILTER_LOG; e->log.group=info.group;
+        if (info.flags&XT_NFLOG_F_COPY_LEN) e->log.snaplen=info.len;
         memcpy(e->log.prefix,info.prefix,sizeof(info.prefix)); return 0;
     }
     if (!strcmp(name,"REJECT")) {
@@ -430,7 +431,7 @@ static int expression(struct md_network_filter *f,uint64_t table,
             REG(NFTA_META_SREG,4,e->src,0);
         } else {
             if (e->key!=NFT_META_NFPROTO && e->key!=NFT_META_L4PROTO && e->key!=NFT_META_MARK
-                    && e->key!=NFT_META_PKTTYPE
+                    && e->key!=NFT_META_PKTTYPE && !(f->packet_mode && e->key==NFT_META_LEN)
                     && e->key!=NFT_META_IIF && e->key!=NFT_META_OIF && e->key!=NFT_META_IIFNAME && e->key!=NFT_META_OIFNAME) return -EOPNOTSUPP;
             REG(NFTA_META_DREG,e->size,e->dst,1);
         }
@@ -440,11 +441,23 @@ static int expression(struct md_network_filter *f,uint64_t table,
         NUM(NFTA_PAYLOAD_BASE,e->key); NUM(NFTA_PAYLOAD_OFFSET,e->aux); NUM(NFTA_PAYLOAD_LEN,e->size);
         if (e->key==NFT_PAYLOAD_NETWORK_HEADER) {
             unsigned family=table_family(f,table);
-            int v4=(e->aux==9 && e->size==1) || (e->aux>=12 && md_filter_ip_header_fits(e,AF_INET));
-            int v6=(e->aux==6 && e->size==1) || (e->aux>=8 && md_filter_ip_header_fits(e,AF_INET6));
+            int v4=(e->aux==9 && e->size==1) || (e->aux>=12 && md_filter_ip_header_fits(e,AF_INET))
+                || (f->packet_mode && e->aux==2 && e->size==2);
+            int v6=(e->aux==6 && e->size==1) || (e->aux>=8 && md_filter_ip_header_fits(e,AF_INET6))
+                || (f->packet_mode && e->aux==4 && e->size==2);
             if (!(family!=NFPROTO_IPV6 && v4) && !(family!=NFPROTO_IPV4 && v6)) return -EOPNOTSUPP;
-        } else if (e->key!=NFT_PAYLOAD_TRANSPORT_HEADER || e->aux>=4 || e->size>4-e->aux) return -EOPNOTSUPP;
+        } else if (e->key!=NFT_PAYLOAD_TRANSPORT_HEADER || ((e->aux>=4 || e->size>4-e->aux)
+                && !(f->packet_mode && e->aux==13 && e->size==1))) return -EOPNOTSUPP;
         REG(NFTA_PAYLOAD_DREG,e->size,e->dst,1);
+    } else if (!strcmp(name,"byteorder")) {
+        FIELDS(BIT(NFTA_BYTEORDER_SREG)|BIT(NFTA_BYTEORDER_DREG)|BIT(NFTA_BYTEORDER_OP)
+            |BIT(NFTA_BYTEORDER_LEN)|BIT(NFTA_BYTEORDER_SIZE));
+        e->code=MD_FILTER_BYTEORDER;
+        NUM(NFTA_BYTEORDER_OP,e->operation); NUM(NFTA_BYTEORDER_LEN,e->size); NUM(NFTA_BYTEORDER_SIZE,e->aux);
+        if (e->operation>NFT_BYTEORDER_HTON || e->size!=e->aux
+                || (e->size!=2 && e->size!=4 && e->size!=8)) return -EOPNOTSUPP;
+        REG(NFTA_BYTEORDER_SREG,e->size,e->src,0);
+        REG(NFTA_BYTEORDER_DREG,e->size,e->dst,1);
     } else if (!strcmp(name,"cmp")) {
         FIELDS(BIT(NFTA_CMP_SREG)|BIT(NFTA_CMP_OP)|BIT(NFTA_CMP_DATA));
         e->code=MD_FILTER_COMPARE; NUM(NFTA_CMP_OP,e->operation);
@@ -563,7 +576,8 @@ static int expression(struct md_network_filter *f,uint64_t table,
             error=string(&a[NFTA_LOG_PREFIX],&prefix);
         if (error) return error;
         if (prefix && strlen(prefix)>=sizeof(e->log.prefix)) return -EINVAL;
-        e->code=MD_FILTER_LOG; e->log.group=group;
+        if (snap>UINT32_MAX) return -ERANGE;
+        e->code=MD_FILTER_LOG; e->log.group=group; e->log.snaplen=(unsigned)snap;
         if (prefix) strcpy(e->log.prefix,prefix);
     } else if (!strcmp(name,"limit")) {
         FIELDS(BIT(NFTA_LIMIT_RATE)|BIT(NFTA_LIMIT_UNIT)|BIT(NFTA_LIMIT_BURST)|BIT(NFTA_LIMIT_TYPE)|BIT(NFTA_LIMIT_FLAGS));
@@ -574,12 +588,12 @@ static int expression(struct md_network_filter *f,uint64_t table,
         if (!error) error=number(&a[NFTA_LIMIT_TYPE],&type,0);
         if (!error) error=number(&a[NFTA_LIMIT_FLAGS],&flags,0);
         if (error) return error;
-        if (type!=NFT_LIMIT_PKTS || flags) return -EOPNOTSUPP;
+        if (type!=NFT_LIMIT_PKTS || (flags && (!f->packet_mode || flags!=NFT_LIMIT_F_INV))) return -EOPNOTSUPP;
         if (!rate || !unit || unit>UINT64_MAX/1000000000U) return -ERANGE;
         uint64_t cost=unit*1000000000U/rate;
         if (!burst) burst=5;
         if (!cost || cost>UINT64_MAX/burst) return -ERANGE;
-        e->code=MD_FILTER_LIMIT;
+        e->code=MD_FILTER_LIMIT; e->operation=(unsigned)flags;
         e->limit=(struct md_filter_limit){.cost=cost,.capacity=cost*burst,.credit=cost*burst};
     } else if (!strcmp(name,"counter")) {
         FIELDS(BIT(NFTA_COUNTER_PACKETS)|BIT(NFTA_COUNTER_BYTES));

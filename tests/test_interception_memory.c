@@ -16,6 +16,40 @@ void *__wrap_malloc(size_t size) {
     if (fail_malloc) { errno=ENOMEM; return NULL; }
     return __real_malloc(size);
 }
+static unsigned retired;
+static void retire(struct md_mapping_lease *lease) {
+    assert(!lease->references);
+    ++retired;
+}
+static void device_custody(void) {
+    size_t page=getpagesize();
+    uintptr_t base=0x100000,alias=0x200000;
+    struct md_interception_memory *parent=md_memory_new();
+    struct md_mapping_change change={0};
+    struct md_mapping_lease pin={1,retire};
+    assert(parent && !md_memory_mapping_prepare(parent,&change,MD_MAPPING_MAP,base,3*page,0,MAP_SHARED,MD_MAPPING_NOEXEC));
+    change.lease=&pin;
+    md_memory_mapping_finish(parent,&change,base);
+    struct md_interception_memory *child=md_memory_fork(parent,0);
+    assert(child && pin.references==2);
+    assert(!md_memory_mapping_prepare(parent,&change,MD_MAPPING_UNMAP,base+page,page,0,0,0));
+    md_memory_mapping_finish(parent,&change,0);
+    assert(pin.references==3);
+    assert(md_memory_mapping_prepare(parent,&change,MD_MAPPING_REMAP,base,page,2*page,MREMAP_MAYMOVE,0)==-EFAULT);
+    assert(!md_memory_mapping_prepare(child,&change,MD_MAPPING_REMAP,base,0,page,MREMAP_MAYMOVE,0));
+    md_memory_mapping_finish(child,&change,alias);
+    md_memory_release(parent);
+    assert(pin.references==2);
+    assert(!md_memory_mapping_prepare(child,&change,MD_MAPPING_REMAP,alias,page,page,MREMAP_MAYMOVE,0));
+    md_memory_mapping_finish(child,&change,-ENOMEM);
+    assert(!md_memory_mapping_prepare(child,&change,MD_MAPPING_MAP,base,3*page,0,MAP_FIXED,MD_MAPPING_NOEXEC));
+    md_memory_mapping_finish(child,&change,base);
+    assert(!retired && pin.references==1);
+    assert(md_memory_protect_check(child,alias,page,PROT_EXEC)<0);
+    md_memory_release(child);
+    assert(retired==1);
+    puts("PASS device mapping lifetime: split, fork, alias, failed remap, replacement and exit");
+}
 static void file_custody(void) {
     int fd=memfd_create("mapping-fork",MFD_CLOEXEC);
     assert(fd>=0 && !ftruncate(fd,4096));
@@ -270,6 +304,7 @@ static void delayed_birth(void) {
     }
 }
 int main(void) {
+    device_custody();
     delayed_birth();
     wait_storage();
     channel_blocks();

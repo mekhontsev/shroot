@@ -7,6 +7,7 @@
  * It owns provenance/lifetime, not a duplicate of the application's data OFD. */
 struct md_fd_object;
 struct md_fd_weak;
+struct md_mapping_lease;
 struct md_task_readiness_epoch { uint64_t domain, pending, configuration; };
 /* Last-reference notification; ordinary authorities have no weak state. */
 void md_fd_weak_retire(struct md_fd_weak *);
@@ -42,6 +43,9 @@ struct md_fd_object_type {
      * export_end invalidates its local-only observation. */
     int portable_origin;
     struct md_control_file (*readiness)(struct md_fd_object *);
+    /* Synchronous shared device mapping. Return an owned source descriptor
+     * and a lease retained by the address space, or a negative errno. */
+    int (*map_shared)(struct md_fd_object *,size_t length,uint64_t offset,struct md_mapping_lease **);
     /* Non-consuming, task-affine supplement to native readiness. No owner is
      * captured at open/dup time, and the native descriptor remains pollable. */
     long (*task_poll)(struct md_fd_object *,const struct md_control_actor *);

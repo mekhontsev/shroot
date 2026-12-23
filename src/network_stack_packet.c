@@ -136,11 +136,13 @@ static void observe(struct md_network_namespace *n,struct md_network_interface *
 static int group_datagram(struct md_network_namespace *n,struct md_network_interface *link,
         struct pbuf *p,unsigned header,const struct md_stack_transport *t) {
     struct md_stack_view view;
-    if(md_stack_packet_view(p,header+8,t->payload,&view)) return 0;
+    if(md_stack_packet_view(p,0,p->tot_len,&view)) return 0;
+    struct md_filter_wire wire={.data=view.data,.length=p->tot_len,.header=header};
     struct md_filter_packet tuple={.source=md_stack_address(ip_current_src_addr()),.destination=md_stack_address(ip_current_dest_addr()),
-        .source_port=t->source_port,.destination_port=t->destination_port,.protocol=IPPROTO_UDP,.state=8};
+        .source_port=t->source_port,.destination_port=t->destination_port,.protocol=IPPROTO_UDP,.state=8,
+        .wire=n->fabric->packet_mode ? &wire : NULL};
     unsigned hops=ip_current_is_v6() ? IP6H_HOPLIM(ip6_current_header()) : IPH_TTL(ip4_current_header());
-    int error=md_network_forward_datagram(n,link->info.index,&tuple,hops,view.data,t->payload);
+    int error=md_network_forward_datagram(n,link->info.index,&tuple,hops,view.data+header+8,t->payload);
     free(view.copy);
     return !error;
 }
@@ -183,26 +185,45 @@ int md_stack_packet_input(struct pbuf *p,struct netif *netif,unsigned protocol) 
     int transport=protocol==IPPROTO_TCP || protocol==IPPROTO_UDP;
     if((transport || protocol==IPPROTO_ICMP || protocol==IPPROTO_ICMPV6)
             && !checked_transport(p,header,protocol,&t)) goto drop;
+    if(i->edge && (!transport || md_ip_multicast(md_stack_address(ip_current_dest_addr()))
+            || md_network_interface_broadcast(link,md_stack_address(ip_current_dest_addr())))) goto drop;
     if(protocol==IPPROTO_UDP && (md_ip_multicast(md_stack_address(ip_current_dest_addr()))
             || md_network_interface_broadcast(link,md_stack_address(ip_current_dest_addr())))) {
         if(group_datagram(n,link,p,header,&t)) observe(n,link,p,header,protocol);
         goto drop;
     }
+    struct md_stack_view view={0};
+    struct md_filter_wire wire={.length=p->tot_len,.header=header};
+    if(n->fabric->packet_mode) {
+        if(md_stack_packet_view(p,0,wire.length,&view)) goto drop;
+        wire.data=view.data;
+    }
     if(!transport) {
         struct md_filter_packet tuple={.source=md_stack_address(ip_current_src_addr()),.destination=md_stack_address(ip_current_dest_addr()),
-            .protocol=protocol,.state=8};
-        /* The transport relay can forward TCP/UDP; other protocols must not
-         * mistake an off-host address for a local endpoint. */
-        if(!md_ip_multicast(tuple.destination) && !md_network_local_interface(n,tuple.destination,1)) goto drop;
+            .protocol=protocol,.state=8,.wire=wire.data ? &wire : NULL};
         tuple.transport_size=p->tot_len-header;
         if(tuple.transport_size>sizeof(tuple.transport)) tuple.transport_size=sizeof(tuple.transport);
         pbuf_copy_partial(p,tuple.transport,(u16_t)tuple.transport_size,(u16_t)header);
-        if(md_network_flow_packet_policy(n,link,&tuple,1,p->tot_len-header)) {
-            md_stack_packet_reject(i,p,protocol,tuple.rejection); goto drop;
+        /* Non-local IP never enters a transport listener. Only another
+         * managed interface may carry it; there is no host raw socket. */
+        if(!md_ip_multicast(tuple.destination) && !md_network_local_interface(n,tuple.destination,1)) {
+            if(tuple.wire) {
+                struct md_network_flow_path path;
+                int error=md_network_flow_route(n,&tuple,1,i->index,&path);
+                if(error) md_stack_packet_reject(i,p,protocol,tuple.rejection);
+                else if(path.packet_space && !tuple.snat && !tuple.dnat)
+                    md_network_stack_route_ip(n,path.packet_output,&tuple);
+            }
+            free(view.copy); goto drop;
         }
+        if(md_network_flow_packet_policy(n,link,&tuple,1,p->tot_len-header)) {
+            free(view.copy); md_stack_packet_reject(i,p,protocol,tuple.rejection); goto drop;
+        }
+    } else if(md_stack_channel_input(i,p,&t,wire.data ? &wire : NULL)) {
+        free(view.copy); return 1;
     }
-    if(transport && md_stack_channel_input(i,p,&t)) return 1;
-    observe(n,link,p,header,protocol);
+    free(view.copy);
+    if(!i->edge) observe(n,link,p,header,protocol);
     /* Raw readers keep the full IP payload. lwIP checks and delivers the
      * entire remaining pbuf, so trim UDP padding only on this handoff. */
     if(protocol==IPPROTO_UDP && header+8+t.payload<p->tot_len)
@@ -218,41 +239,53 @@ int md_stack_packet_input(struct pbuf *p,struct netif *netif,unsigned protocol) 
 drop:
     pbuf_free(p); return 1;
 }
-int md_stack_packet_output(struct md_stack_interface *i,struct pbuf *p) {
+static int output_policy(struct md_stack_interface *i,const unsigned char *data,unsigned length) {
     struct md_network_namespace *n=i->owner->space;
-    if(!n->filter || !n->filter->chain_count) return 0;
-    unsigned offset=i->ethernet ? 14 : 0;
-    unsigned char head[40];
-    if(i->ethernet) {
-        unsigned char type[2];
-        if(pbuf_copy_partial(p,type,2,12)!=2 || (type[0]!=8 && type[0]!=0x86)
-                || (type[0]==8 ? type[1]!=0 : type[1]!=0xdd)) return 0;
-    }
-    unsigned copied=pbuf_copy_partial(p,head,sizeof(head),(u16_t)offset);
-    unsigned version=copied ? head[0]>>4 : 0;
-    unsigned header=version==4 ? (head[0]&15)*4 : 40;
-    if((version!=4 && version!=6) || copied<(version==4 ? 20U : 40U) || header<20 || offset+header>p->tot_len) return -EINVAL;
-    unsigned protocol=head[version==4 ? 9 : 6];
+    unsigned version=length ? data[0]>>4 : 0;
+    unsigned header=version==4 ? (data[0]&15)*4 : 40;
+    if((version!=4 && version!=6) || header<20 || header>length) return -EINVAL;
+    unsigned protocol=data[version==4 ? 9 : 6];
     if(version==6) {
-        /* Walk the actual chain, including the Router Alert header in MLD.
-         * Every step consumes at least eight bytes of this bounded packet. */
         while(protocol==IPPROTO_HOPOPTS || protocol==IPPROTO_ROUTING || protocol==IPPROTO_DSTOPTS
                 || protocol==IPPROTO_FRAGMENT) {
-            unsigned char extension[8];
-            if(pbuf_copy_partial(p,extension,8,(u16_t)(offset+header))!=8) return -EINVAL;
+            if(length-header<8) return -EINVAL;
+            const unsigned char *extension=data+header;
             if(protocol==IPPROTO_FRAGMENT && (extension[2] || (extension[3]&0xf8))) return 0;
-            unsigned length=protocol==IPPROTO_FRAGMENT ? 8 : ((unsigned)extension[1]+1)*8;
-            if(length>p->tot_len-offset-header) return -EINVAL;
-            header+=length; protocol=extension[0];
+            unsigned size=protocol==IPPROTO_FRAGMENT ? 8 : ((unsigned)extension[1]+1)*8;
+            if(size>length-header) return -EINVAL;
+            header+=size; protocol=extension[0];
         }
     }
-    if(protocol!=IPPROTO_ICMP && protocol!=IPPROTO_ICMPV6) return 0;
-    struct md_filter_packet tuple={.protocol=protocol,.state=8,
-        .source=md_ip_load(version==4 ? AF_INET : AF_INET6,head+(version==4 ? 12 : 8)),
-        .destination=md_ip_load(version==4 ? AF_INET : AF_INET6,head+(version==4 ? 16 : 24))};
-    tuple.transport_size=p->tot_len-offset-header;
-    if(tuple.transport_size>sizeof(tuple.transport)) tuple.transport_size=sizeof(tuple.transport);
-    pbuf_copy_partial(p,tuple.transport,(u16_t)tuple.transport_size,(u16_t)(offset+header));
+    int transport=protocol==IPPROTO_TCP || protocol==IPPROTO_UDP;
+    if(!n->fabric->packet_mode && protocol!=IPPROTO_ICMP && protocol!=IPPROTO_ICMPV6) return 0;
+    struct md_filter_wire wire={.data=data,.length=length,.header=header};
+    struct md_filter_packet tuple={.protocol=protocol,.state=8,.wire=n->fabric->packet_mode ? &wire : NULL,
+        .source=md_ip_load(version==4 ? AF_INET : AF_INET6,data+(version==4 ? 12 : 8)),
+        .destination=md_ip_load(version==4 ? AF_INET : AF_INET6,data+(version==4 ? 16 : 24))};
+    if(transport) {
+        if(length-header<4) return -EINVAL;
+        memcpy(&tuple.source_port,data+header,2); memcpy(&tuple.destination_port,data+header+2,2);
+        if(i->group && protocol==IPPROTO_UDP) {
+            struct md_network_interface *link=md_network_interface_find(n,i->index,NULL);
+            tuple.mark=i->group->mark; tuple.state=i->group->state;
+            return link ? md_network_flow_packet_policy(n,link,&tuple,0,length-header) : -ENODEV;
+        }
+        return md_stack_channel_output(i,&tuple,&wire);
+    }
+    tuple.transport_size=length-header<sizeof(tuple.transport) ? length-header : sizeof(tuple.transport);
+    memcpy(tuple.transport,data+header,tuple.transport_size);
     struct md_network_interface *link=md_network_interface_find(n,i->index,NULL);
-    return link ? md_network_flow_packet_policy(n,link,&tuple,0,p->tot_len-offset-header) : -ENODEV;
+    return link ? md_network_flow_packet_policy(n,link,&tuple,0,length-header) : -ENODEV;
+}
+int md_stack_packet_output(struct pbuf *p,struct netif *netif) {
+    struct md_stack_interface *i=netif->state;
+    struct md_network_namespace *n=i->owner->space;
+    /* Retain direction history even if the first filter arrives mid-flow. */
+    if(i->edge || (!n->fabric->packet_mode && (!n->filter || !n->filter->chain_count))) return 0;
+    struct md_stack_view view;
+    if(md_stack_packet_view(p,0,p->tot_len,&view)) return -ENOMEM;
+    int error=output_policy(i,view.data,p->tot_len);
+    free(view.copy);
+    /* Silent loss belongs to TCP's normal retransmission machinery. */
+    return error==-EACCES ? 1 : error;
 }

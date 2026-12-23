@@ -2,6 +2,7 @@
 #include "network_endpoint.h"
 #include "network_internal.h"
 #include "network_forward.h"
+#include "network_stack.h"
 #include "network_route_ip.h"
 #include "network_conntrack.h"
 #include "network_proc.h"
@@ -15,6 +16,8 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/netfilter/nfnetlink_conntrack.h>
+#include <linux/netfilter.h>
+#include <linux/netfilter/nf_tables.h>
 #include <linux/if.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -429,6 +432,49 @@ static uint16_t bind_datagram_port(struct md_fd_object *endpoint,int fd,const st
     struct md_inet_address bound=datagram_local(endpoint,fd);
     assert(md_ip_equal(bound.ip,binding->ip) && bound.port && (!binding->port || bound.port==binding->port));
     return bound.port;
+}
+static void datagram_marks(unsigned family) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_network_filter_table table={.handle=1,.family=NFPROTO_INET};
+    struct md_filter_chain chain={.table=1,.handle=2,.hook=NF_INET_LOCAL_OUT,.policy=NF_ACCEPT};
+    struct md_filter_rule rule={.chain=2,.count=3,.expressions={
+        {.code=MD_FILTER_META,.key=NFT_META_MARK,.size=4},
+        {.code=MD_FILTER_COMPARE,.operation=NFT_CMP_EQ,.size=4,.value={42}},
+        {.code=MD_FILTER_COUNTER}}};
+    struct md_network_filter filter={.tables=&table,.count=1,.chains=&chain,.chain_count=1,.rules=&rule,.rule_count=1};
+    assert(!md_filter_compile(&filter));
+    n->filter=&filter;
+    struct md_fd_object *object[2];
+    int fd[2];
+    struct md_inet_address address[2];
+    for (unsigned i=0;i<2;++i) {
+        assert(!md_network_endpoint_open(n,0,family,SOCK_DGRAM,0,&object[i],&fd[i]));
+        address[i]=(struct md_inet_address){.ip=md_ip_loopback(family)};
+        address[i].port=bind_datagram_port(object[i],fd[i],&root,&address[i]);
+    }
+    /* Change the two socket marks independently after caching both decisions. */
+    unsigned matched=0;
+    for (unsigned round=0;round<4;++round) {
+        for (unsigned i=0;i<2;++i) {
+            unsigned mark=(round>>i)&1 ? 42 : 0;
+            matched+=mark!=0;
+            endpoint_option(object[i],fd[i],SOL_SOCKET,SO_MARK,&mark,sizeof(mark));
+            struct sockaddr_storage wire,native; socklen_t length,size;
+            assert(!md_inet_encode(&address[1-i],0,&wire,&length));
+            assert(!md_network_endpoint_prepare(object[i],fd[i],(void *)&wire,length,NULL,&native,&size));
+            assert(sendto(fd[i],"u",1,0,(void *)&native,size)==1);
+            assert(handoff_received(fd[1-i],object[1-i],&address[i],"u"));
+        }
+        pthread_mutex_lock(&n->fabric->lock);
+        assert(rule.expressions[2].counter.packets==matched);
+        pthread_mutex_unlock(&n->fabric->lock);
+    }
+    for (unsigned i=0;i<2;++i) { close(fd[i]); md_fd_object_release(object[i]); }
+    pthread_mutex_lock(&n->fabric->lock);
+    n->filter=NULL; md_network_forward_changed(n->fabric);
+    pthread_mutex_unlock(&n->fabric->lock);
+    md_identity_release(&root); md_network_namespace_release(n);
 }
 static void published_datagram_disconnect(unsigned family,int wildcard,int fixed) {
     struct md_network_namespace *n=test_network_published();
@@ -1026,7 +1072,7 @@ static void published_datagram_reuse(unsigned family) {
     printf("PASS IPv%u published UDP reuse: wildcard/exact selection, conflict checks, surviving owner, retained burst and atomic flush\n",family==AF_INET ? 4 : 6);
     atomic_store_explicit(&retained_at,0,memory_order_relaxed);
 }
-static void multicast(unsigned family,int collision_option) {
+static void multicast(unsigned family,int collision_option,int packet_mode) {
     struct md_network_namespace *root=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
     struct md_network_namespace *n=md_network_namespace_copy(root,NULL),*other=md_network_namespace_copy(root,NULL);
     assert(n && other);
@@ -1039,6 +1085,29 @@ static void multicast(unsigned family,int collision_option) {
     link->info.flags|=IFF_UP; away->info.flags|=IFF_UP;
     test_network_v4(link,htonl(0x0a580001),24); test_network_v4(away,htonl(0x0a580001),24);
     md_network_interface_up(link); md_network_interface_up(away);
+    struct md_network_filter_table table={.handle=1,.family=NFPROTO_INET};
+    struct md_filter_chain chains[]={
+        {.table=1,.handle=2,.hook=NF_INET_LOCAL_OUT,.policy=NF_ACCEPT},
+        {.table=1,.handle=3,.hook=NF_INET_LOCAL_IN,.policy=NF_ACCEPT}};
+    struct md_filter_rule rules[2]={0};
+    struct md_network_filter filter={.tables=&table,.count=1,.chains=chains,.chain_count=2,
+        .rules=rules,.rule_count=2,.packet_mode=1};
+    if (packet_mode) {
+        /* Link-local control packets run independently of multicast data. */
+        for (unsigned k=0;k<2;++k) {
+            rules[k].chain=chains[k].handle;
+            rules[k].count=2;
+            rules[k].expressions[0]=(struct md_filter_expression){.code=MD_FILTER_TRANSPORT,
+                .transport={.protocol=IPPROTO_UDP,.source={0,65535},.destination={5353,5353}}};
+            rules[k].expressions[1].code=MD_FILTER_COUNTER;
+        }
+        pthread_mutex_lock(&n->fabric->lock);
+        n->fabric->packet_mode=1;
+        assert(!md_network_stack_start(n));
+        assert(!md_filter_compile(&filter));
+        n->filter=&filter;
+        pthread_mutex_unlock(&n->fabric->lock);
+    }
     struct md_inet_address group={.ip=md_ip_v4(htonl(0xe00000fb)),.port=htons(5353)};
     if (family==AF_INET6) { group.ip=md_ip_any(AF_INET6); group.ip.bytes[0]=0xff; group.ip.bytes[1]=2; group.ip.bytes[15]=0xfb; }
     struct md_inet_address any={.ip=md_ip_any(family),.port=group.port};
@@ -1104,6 +1173,15 @@ static void multicast(unsigned family,int collision_option) {
         }
         struct pollfd quiet[]={{.fd=fds[2],.events=POLLIN},{.fd=fds[3],.events=POLLIN},{.fd=fds[0],.events=POLLIN}};
         assert(!poll(quiet,round ? 3 : 2,30));
+        if (packet_mode) {
+            pthread_mutex_lock(&n->fabric->lock);
+            for (unsigned k=0;k<2;++k) {
+                struct md_filter_counter counter=rules[k].expressions[1].counter;
+                assert(counter.packets==round+1);
+                assert(counter.bytes==(round+1)*(family==AF_INET ? 29U : 49U));
+            }
+            pthread_mutex_unlock(&n->fabric->lock);
+        }
         if (!round) {
             if (family==AF_INET) {
                 struct ip_mreqn request={.imr_multiaddr.s_addr=group.ip.v4,.imr_ifindex=(int)index};
@@ -1119,6 +1197,12 @@ static void multicast(unsigned family,int collision_option) {
     assert(write(fds[4],"n",1)==1);
     struct pollfd quiet={.fd=fds[1],.events=POLLIN};
     assert(!poll(&quiet,1,50));
+    if (packet_mode) {
+        pthread_mutex_lock(&n->fabric->lock);
+        assert(rules[0].expressions[1].counter.packets==3 && rules[1].expressions[1].counter.packets==2);
+        n->filter=NULL;
+        pthread_mutex_unlock(&n->fabric->lock);
+    }
     for (unsigned i=0;i<5;++i) { close(fds[i]); md_fd_object_release(objects[i]); }
     md_identity_release(&identity); md_network_namespace_release(other); md_network_namespace_release(n); md_network_namespace_release(root);
     printf("PASS IPv%u UDP multicast: reuse, fanout, leave, loop policy, source metadata and namespace isolation\n",family==AF_INET ? 4 : 6);
@@ -1161,10 +1245,12 @@ static void multicast_retirement(int family) {
 void test_network_multicast(void) {
     multicast_retirement(AF_INET);
     multicast_retirement(AF_INET6);
-    multicast(AF_INET6,SO_REUSEADDR);
-    multicast(AF_INET,SO_REUSEADDR);
-    multicast(AF_INET6,SO_REUSEPORT);
-    multicast(AF_INET,SO_REUSEPORT);
+    for (int packet_mode=0;packet_mode<2;++packet_mode) {
+        multicast(AF_INET6,SO_REUSEADDR,packet_mode);
+        multicast(AF_INET,SO_REUSEADDR,packet_mode);
+        multicast(AF_INET6,SO_REUSEPORT,packet_mode);
+        multicast(AF_INET,SO_REUSEPORT,packet_mode);
+    }
 }
 static void device_binding(void) {
     struct md_network_namespace *n=test_network_published();
@@ -1404,11 +1490,12 @@ void test_network_endpoint(void) {
     unspecified_destination(AF_INET,SOCK_DGRAM); unspecified_destination(AF_INET6,SOCK_DGRAM);
     forwarded_connect(AF_INET);
     forwarded_connect(AF_INET6);
-    multicast(AF_INET,0);
-    multicast(AF_INET6,0);
+    multicast(AF_INET,0,0);
+    multicast(AF_INET6,0,0);
     tcp_defaults();
     tcp_reuse(AF_INET); tcp_reuse(AF_INET6);
     datagram_handoff(AF_INET); datagram_handoff(AF_INET6);
+    datagram_marks(AF_INET); datagram_marks(AF_INET6);
     for (int wildcard=0;wildcard<2;++wildcard) for (int fixed=0;fixed<2;++fixed) {
         published_datagram_disconnect(AF_INET,wildcard,fixed);
         published_datagram_disconnect(AF_INET6,wildcard,fixed);

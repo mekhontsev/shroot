@@ -438,7 +438,7 @@ static void policy_routes(unsigned family) {
     assert(!ack(n,&root,h,NULL));
     assert(md_network_route_lookup(n,destination,0,NULL)->info.index==uplink);
     struct md_network_route_entry route={0};
-    assert(md_network_route_table(n,destination,0,table,&route)->info.index==index && route.table==table);
+    assert(md_network_route_table(n,destination,0,table,0,&route)->info.index==index && route.table==table);
     h=request(&p,RTM_NEWRULE,NLM_F_CREATE|NLM_F_EXCL); h->nlmsg_len=NLMSG_LENGTH(sizeof(struct fib_rule_hdr));
     *(struct fib_rule_hdr *)NLMSG_DATA(h)=(struct fib_rule_hdr){.family=family,.action=FR_ACT_TO_TBL,.src_len=bits,.res1=RTPROT_BOOT};
     attr(h,FRA_TABLE,&table,4); attr(h,FRA_PRIORITY,&priority,4); attr(h,FRA_SRC,source.bytes,width);
@@ -504,6 +504,45 @@ static void policy_routes(unsigned family) {
     uint32_t value=0; assert(!md_network_endpoint_sockopt(socket,fd,&user,0,SOL_SOCKET,SO_MARK,&value,&size) && value==mark);
     close(fd); md_fd_object_release(socket);
     n->listeners=NULL; close(queue[0]); close(queue[1]);
+    /* Prefer specific main routes, then the alternate table for unmarked
+     * traffic, then the original main default for the transport itself. */
+    h->nlmsg_type=RTM_DELRULE;
+    assert(!ack(n,&root,h,NULL));
+    h=request(&p,RTM_NEWRULE,NLM_F_CREATE|NLM_F_EXCL);
+    h->nlmsg_len=NLMSG_LENGTH(sizeof(struct fib_rule_hdr));
+    *(struct fib_rule_hdr *)NLMSG_DATA(h)=(struct fib_rule_hdr){.family=family,.action=FR_ACT_TO_TBL,.flags=FIB_RULE_INVERT};
+    attr(h,FRA_TABLE,&table,4); attr(h,FRA_FWMARK,&mark,4);
+    assert(!ack(n,&root,h,NULL));
+    struct packet main_rule;
+    struct nlmsghdr *main=request(&main_rule,RTM_NEWRULE,NLM_F_CREATE|NLM_F_EXCL);
+    main->nlmsg_len=NLMSG_LENGTH(sizeof(struct fib_rule_hdr));
+    *(struct fib_rule_hdr *)NLMSG_DATA(main)=(struct fib_rule_hdr){.family=family,.action=FR_ACT_TO_TBL,.table=RT_TABLE_MAIN};
+    unsigned suppress=0;
+    struct rtattr *threshold=attr(main,FRA_SUPPRESS_PREFIXLEN,&suppress,4);
+    assert(!ack(n,&root,main,NULL));
+    assert(md_network_policy_route(n,source,destination,0,0,NULL,NULL)->info.index==index);
+    assert(md_network_policy_route(n,source,destination,mark,0,&route,NULL)->info.index==uplink && !route.prefix);
+    assert(md_network_policy_route(n,source,other,0,0,NULL,NULL)->info.index==uplink);
+    link=md_network_interface_find(n,uplink,NULL);
+    struct md_ip_address neighbor=destination;
+    neighbor.bytes[width-1]^=1;
+    assert(!md_network_interface_address(link,(struct md_network_ip_assignment){.address=neighbor,.prefix=bits-1},0,0));
+    assert(md_network_policy_route(n,source,destination,0,0,&route,NULL)==link && route.prefix==bits-1);
+    main->nlmsg_type=RTM_DELRULE;
+    suppress=bits-1; memcpy(RTA_DATA(threshold),&suppress,4);
+    assert(ack(n,&root,main,NULL)==-ENOENT);
+    suppress=0; memcpy(RTA_DATA(threshold),&suppress,4);
+    assert(!ack(n,&root,main,NULL));
+    main->nlmsg_type=RTM_NEWRULE;
+    suppress=bits-1; memcpy(RTA_DATA(threshold),&suppress,4);
+    assert(!ack(n,&root,main,NULL));
+    assert(md_network_policy_route(n,source,destination,0,0,&route,NULL)->info.index==index && route.table==table);
+    main->nlmsg_type=RTM_DELRULE;
+    assert(!ack(n,&root,main,NULL));
+    h->nlmsg_type=RTM_DELRULE;
+    h->nlmsg_len-=RTA_SPACE(4);
+    ((struct fib_rule_hdr *)NLMSG_DATA(h))->flags=0;
+    assert(!ack(n,&root,h,NULL) && n->rule_count==original);
     md_identity_release(&root); md_identity_release(&user); md_network_namespace_release(n);
 }
 static int reject_before_activation(void *context,const void *data,size_t size) {

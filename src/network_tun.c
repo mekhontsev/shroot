@@ -206,6 +206,8 @@ int md_network_tun_output(struct md_network_namespace *n,unsigned index,const vo
 static int ingress(void *context,const void *data,size_t size) {
     struct queue *q=context;
     struct md_network_interface *link=md_network_interface_find(q->space,q->tunnel->index,NULL);
+    if(link && !(q->tunnel->flags&IFF_TAP) && q->space->ethernet)
+        md_network_observe_ip(q->space,link,data,size,0);
     return q->tunnel->flags&IFF_TAP ? md_network_ethernet_receive(q->space,link,data,size)
         : md_network_stack_input(q->space,link,data,size);
 }

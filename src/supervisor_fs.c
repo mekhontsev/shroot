@@ -142,6 +142,7 @@ void adapter_discard(struct thread *t) {
     memory_capture_discard(t);
     CHECK(!md_proc_file_io_cancel(&t->proc.io));
     md_proc_file_release(t->proc.file); t->proc.file=NULL; t->proc.waiting=t->proc.direct=0;
+    md_fd_object_release(t->control.map_object); t->control.map_object=NULL;
     outgoing_discard(t);
     memory_buffers_discard(t);
     md_fd_capture_cancel(&t->descriptors.pidfd_capture);

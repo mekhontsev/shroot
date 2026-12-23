@@ -258,6 +258,10 @@ static long control_call(long nr,const unsigned long *a,enum md_packet_prefix pr
             size=program.len*sizeof(*program.filter); input=program.filter;
         }
     }
+    else if (prefix==MD_PACKET_FULL && nr==SYS_getsockopt && a[1]==SOL_PACKET && a[2]==PACKET_HDRLEN) {
+        if (option_capacity<sizeof(int)) return -EINVAL;
+        size=sizeof(int); input=(void *)a[3];
+    }
     else if (prefix==MD_PACKET_FULL && nr==SYS_getsockopt && a[1]==IPPROTO_IP && a[2]==SO_IP_SET) {
         if (option_capacity>sizeof(struct ip_set_req_get_set_family)) return -EINVAL;
         size=option_capacity; input=(void *)a[3];

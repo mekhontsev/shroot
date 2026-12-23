@@ -13,6 +13,7 @@ struct md_network_filter *md_network_filter_copy(const struct md_network_filter 
     struct md_network_filter *f=calloc(1,sizeof(*f));
     if (!f) return NULL;
     f->generation=md_network_filter_generation(from);
+    f->packet_mode=from && from->packet_mode;
     f->next_handle=from ? from->next_handle : 1;
     if (from && from->count) {
         f->tables=malloc(from->count*sizeof(*f->tables));

@@ -4059,6 +4059,7 @@ int test_user_namespace_lifecycle(void);
 int test_user_namespace_limits(void);
 int test_namespace_handles_guest(void);
 int test_netlink_filter_guest(void);
+int test_packet_ring_guest(void);
 int test_namespace_mounts_pid_guest(void);
 int test_devpts_guest(int);
 int test_memfd_views(void);
@@ -4110,6 +4111,7 @@ static int resource_case(int argc, char **argv) {
     if (argc>=2 && !strcmp(argv[1],"user-limits")) return test_user_namespace_limits();
     if (argc>=2 && !strcmp(argv[1],"namespace-handles")) return test_namespace_handles_guest();
     if (argc>=2 && !strcmp(argv[1],"netlink-filter")) return test_netlink_filter_guest();
+    if (argc>=2 && !strcmp(argv[1],"packet-ring")) return test_packet_ring_guest();
     if (argc>=2 && !strcmp(argv[1],"namespace-mounts-pid")) return test_namespace_mounts_pid_guest();
     if (argc>=2 && !strcmp(argv[1],"devpts")) return test_devpts_guest(0);
     if (argc>=2 && !strcmp(argv[1],"devpts-pid")) return test_devpts_guest(1);

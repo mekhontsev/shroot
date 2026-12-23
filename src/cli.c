@@ -33,6 +33,7 @@ static int option_append(struct option_list *list,const void *value,size_t width
 int cli_launch(const struct cli_context *cli, shroot_store *store, shroot_library *library, const char *name,
         enum shroot_launch_kind kind, int argc, char **argv, shroot_job **out) {
     struct shroot_launch_options options = {.kind=kind};
+    const char *stack=NULL;
     enum { ENV,DNS,PORTS,SUBNETS,GATEWAYS,BINDS,ROUTES,OWNERS,LISTS };
     struct option_list lists[LISTS]={0};
     int at = 0, r=0;
@@ -73,6 +74,7 @@ int cli_launch(const struct cli_context *cli, shroot_store *store, shroot_librar
                 {"--user", &options.user}, {"--cwd", &options.cwd}, {"--entrypoint", &options.entrypoint},
                 {"--hostname", &options.hostname}, {"--gamepad-endpoint", &options.gamepad_endpoint},
                 {"--path-prefix", &options.path_prefix},
+                {"--network-stack", &stack},
                 {"--network", &options.network}, {"--ip", &options.ip}, {"--ip6", &options.ip6}
             };
             r = -EINVAL;
@@ -82,6 +84,8 @@ int cli_launch(const struct cli_context *cli, shroot_store *store, shroot_librar
             }
         }
     }
+    if (stack && !strcmp(stack,"packet")) options.flags|=SHROOT_PACKET_NETWORK;
+    else if (stack && strcmp(stack,"auto")) r=-EINVAL;
     if (at < argc && !strcmp(argv[at], "--")) ++at;
     options.arguments = (const char *const *)(argv + at);
     options.environment=lists[ENV].items; options.dns=lists[DNS].items; options.ports=lists[PORTS].items;

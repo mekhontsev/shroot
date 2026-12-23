@@ -799,6 +799,12 @@ void mapping_start(struct thread *t) {
         if (!error && replace && (image_layout_intersects(owner->request.address,owner->change.length)
                 || md_memory_runtime_intersects(owner->memory,owner->request.address,owner->change.length)))
             error=-EINVAL;
+        if (!error && owner->file && t->control.map_object) {
+            struct md_fd_object *object=t->control.map_object;
+            int fd=object->type->map_shared(object,owner->change.length,owner->request.offset,&owner->change.lease);
+            if (fd<0) error=fd;
+            else owner->request.source=fd;
+        }
         if (!error && owner->file && !owner->noexec) (void)md_memory_mapping_backing(owner->memory,&owner->change,
             owner->request.source,owner->request.offset);
     }
@@ -870,7 +876,7 @@ static void mapping_begin(struct thread *t) {
     uintptr_t address=call->args[1];
     int error=0;
     if (file) {
-        if (!t->proc.file || t->control.mapping_fd<0) error=-EBADF;
+        if (!t->control.map_object && (!t->proc.file || t->control.mapping_fd<0)) error=-EBADF;
     } else {
         error=md_ipc_namespace_memory(t->resources.ipc,&shm);
         if (!error) error=md_shm_address(&address,flags,md_page_size);
@@ -882,10 +888,13 @@ static void mapping_begin(struct thread *t) {
         .request={.source=-1},.file=file,.space=md_shm_space_fork(t->shm_space,1),.memory=md_memory_fork(t->memory,1)};
     if (!owner->space || !owner->memory) error=-ENOMEM;
     else if (file) {
-        struct md_control_file control=md_proc_file_control(t->proc.file);
-        struct md_fs_anchor *origin=control.ops->origin ? control.ops->origin(control.context) : NULL;
-        owner->noexec=!!(md_fs_anchor_policy(origin)&MD_MOUNT_NOEXEC);
-        owner->readonly=control.ops->mapping_readonly && (call->args[3]&MAP_SHARED);
+        if (t->control.map_object) owner->noexec=1;
+        else {
+            struct md_control_file control=md_proc_file_control(t->proc.file);
+            struct md_fs_anchor *origin=control.ops->origin ? control.ops->origin(control.context) : NULL;
+            owner->noexec=!!(md_fs_anchor_policy(origin)&MD_MOUNT_NOEXEC);
+            owner->readonly=control.ops->mapping_readonly && (call->args[3]&MAP_SHARED);
+        }
         owner->request=(struct md_task_mapping_request){.source=t->control.mapping_fd,
             .address=call->args[0],.size=call->args[1],.protection=call->args[2],
             .flags=call->args[3],.offset=call->args[5]};
@@ -1028,31 +1037,32 @@ void memory_start(struct thread *t) {
             if (!error) {
                 CHECK(!md_fd_order_start(&t->memory_op.files));
                 int ordinary=md_fd_origins_native(&t->memory_op.files,(int)call->args[4],&native);
-                struct md_proc_file *control=ordinary ? NULL : proc_file_capture(t,(int)call->args[4]);
-                if (control) {
-                    error=md_proc_file_mapping(control,(unsigned)call->args[2],(unsigned)call->args[3]);
-                    struct md_control_file file=md_proc_file_control(control);
-                    if (!error && file.ops->mapping) {
-                        if (!call->args[1] || call->args[1]>SIZE_MAX-(md_page_size-1)
-                                || (call->args[5]&(md_page_size-1))) error=-EINVAL;
-                        else {
-                            /* Capture the exact OFD, then release both turns
-                             * before asking its userspace provider for data. */
-                            if (!shared && !memory_context(t,&regs)) { md_proc_file_release(control); return; }
-                            CHECK(!md_fd_order_complete(&t->memory_op.files));
-                            CHECK(!md_resource_order_complete(&t->memory_op.order)); t->memory_op.action=0;
-                            t->proc.file=control;
-                            if (shared) {
-                                t->memory_op.arguments_only=0;
-                                t->phase=IDLE; entry_execution_begin(t); return;
-                            }
-                            if (!save_signal_mask(t,&t->execution.mask,"mapping-mask")
-                                    || !shield(t) || !skip(t->pid)) return;
-                            dispatch_with_stack(t); return;
+                struct md_fd_object *object=ordinary ? NULL : md_fd_origins_object(t->resources.files,(int)call->args[4],NULL);
+                struct md_proc_file *control=md_proc_file_from_object(object);
+                if (control) error=md_proc_file_mapping(control,(unsigned)call->args[2],(unsigned)call->args[3]);
+                int device=object && object->type->map_shared;
+                if (device && !(call->args[3]&MAP_SHARED)) error=-EINVAL;
+                if (!error && (device || (control && md_proc_file_control(control).ops->mapping))) {
+                    if (!call->args[1] || call->args[1]>SIZE_MAX-(md_page_size-1)
+                            || (call->args[5]&(md_page_size-1))) error=-EINVAL;
+                    else {
+                        /* Retain the exact description while releasing both turns
+                         * before the provider is asked for storage. */
+                        if (!shared && !memory_context(t,&regs)) { md_fd_object_release(object); return; }
+                        CHECK(!md_fd_order_complete(&t->memory_op.files));
+                        CHECK(!md_resource_order_complete(&t->memory_op.order)); t->memory_op.action=0;
+                        if (device) t->control.map_object=object;
+                        else t->proc.file=control;
+                        if (shared) {
+                            t->memory_op.arguments_only=0;
+                            t->phase=IDLE; entry_execution_begin(t); return;
                         }
+                        if (!save_signal_mask(t,&t->execution.mask,"mapping-mask")
+                                || !shield(t) || !skip(t->pid)) return;
+                        dispatch_with_stack(t); return;
                     }
-                    md_proc_file_release(control);
                 }
+                md_fd_object_release(object);
                 struct md_fs_anchor *origin=ordinary ? native.origin
                     : md_fd_origins_get(t->resources.files,(int)call->args[4],NULL);
                 noexec=!!(md_fs_anchor_policy(origin)&MD_MOUNT_NOEXEC);
