@@ -759,6 +759,11 @@ The anchor's own descriptor needs no repeated identity syscall: its owner keeps
 that slot alive until final release. Separately supplied descriptors still require
 validation. Scoped walks retain a separate boundary pin only for `RESOLVE_BENEATH`
 or `RESOLVE_IN_ROOT`; ordinary walks do not allocate an unused boundary descriptor.
+For a relative `O_PATH|O_DIRECTORY` lookup through the base view's own directory
+pin, the inode walker can enforce the resolve flags from that pin. It checks
+current search permissions even after a rename. A mount crossing hands the
+lookup back to the view walker before opening the result. Mount policy,
+foreign origins and absolute scoped paths retain the view walk.
 
 General application SCM_RIGHTS provenance is not inferred from a successful
 syscall return or a post-receive acknowledgement. Ancillary delivery can publish

@@ -694,13 +694,23 @@ static int native(struct md_filesystem *fs, const struct md_fs_request *q,
     if (r) out->error = r;
     return 0;
 }
+/* For a relative directory lookup the retained pin supplies the scope root.
+ * The inode walker consumes resolve unchanged. An observed mount crossing
+ * still returns to the view walker before the result is opened. */
+static int pinned_directory_lookup(const struct md_fs_request *q) {
+    const struct md_fs_anchor *base=q->origin[0];
+    return q->operation==MD_FS_OPEN && (q->flags&(O_PATH|O_DIRECTORY))==(O_PATH|O_DIRECTORY)
+        && q->path[0] && *q->path[0] && *q->path[0]!='/'
+        && base && base->mount && !base->child && base->kind==S_IFDIR
+        && base->fd==q->directory[0];
+}
 static int local_inode_view(struct md_filesystem *fs, const struct md_fs_request *q) {
     /* Temporary-file support belongs to the selected filesystem. The inode
      * provider cannot reject it before the path crosses a native mount. */
     if (q->operation==MD_FS_OPEN && !(q->flags&O_PATH) && (q->flags&MD_O_TMPFILE_BIT)) return 0;
     /* View object IDs are not inode-store IDs, even without a path crossing. */
     if (q->operation==MD_FS_OPEN_OBJECT && md_mount_namespace_attached(fs->mounts)) return 0;
-    if (fs->native_root || q->resolve || (fs->mounts
+    if (fs->native_root || (q->resolve && !pinned_directory_lookup(q)) || (fs->mounts
             && (fs->mounts->root!=&fs->mounts->base || fs->mounts->base.source))) return 0;
     if (md_view_policy_walk(fs,q)) return 0;
     for (unsigned i=0;i<2;++i) {

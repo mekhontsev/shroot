@@ -1919,7 +1919,16 @@ static void filesystem_operations(void) {
     assert(!direct6(SYS_unlinkat,base,(uintptr_t)"symlink",0,0,0,0));
     assert(!chdir(directory));
     assert(!direct6(SYS_mkdirat,AT_FDCWD,(uintptr_t)"cwd-first",0700,0,0,0));
+    how=(struct open_how){.flags=O_PATH|O_CLOEXEC|O_DIRECTORY,.resolve=RESOLVE_BENEATH|RESOLVE_NO_XDEV};
+    pin=direct6(SYS_openat2,base,(uintptr_t)"./cwd-first",(uintptr_t)&how,sizeof(how),0,0);
+    assert(pin>=0 && !fstat(pin,&st) && S_ISDIR(st.st_mode));
     assert(!direct6(SYS_renameat,AT_FDCWD,(uintptr_t)"cwd-first",AT_FDCWD,(uintptr_t)"cwd-second",0,0));
+    assert(!mkdir("cwd-first",0700));
+    struct stat visible;
+    assert(!stat("cwd-first",&visible) && visible.st_ino!=st.st_ino);
+    assert(!stat("cwd-second",&visible) && visible.st_ino==st.st_ino);
+    assert(!fstat(pin,&visible) && visible.st_ino==st.st_ino && !close(pin));
+    assert(!rmdir("cwd-first"));
     assert(!direct6(SYS_unlinkat,AT_FDCWD,(uintptr_t)"cwd-second",AT_REMOVEDIR,0,0,0));
     assert(!chdir("/"));
     char entries[4096];
