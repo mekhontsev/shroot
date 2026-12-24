@@ -467,6 +467,13 @@ static struct md_fd_origin_entry **slot(struct md_fd_origins *t, int fd) {
 static struct md_fd_origin_entry *existing(struct md_fd_origins *t,int fd) {
     return fd>=0 && (t->occupied&(UINT64_C(1)<<md_fd_group((unsigned)fd))) ? *slot(t,fd) : NULL;
 }
+int md_fd_origins_untracked(struct md_fd_origins *t,int fd) {
+    if (fd<0 || !md_fd_origins_sole_owner(t)) return 0;
+    pthread_mutex_lock(&t->lock);
+    int untracked=!existing(t,fd) && !marked_slot(t,fd);
+    pthread_mutex_unlock(&t->lock);
+    return untracked;
+}
 static void changed(struct md_fd_origins *t) {
     /* Saturation must invalidate discovery, not allow an ABA after wrapping. */
     if (t->generation!=UINT64_MAX) ++t->generation;
@@ -587,15 +594,16 @@ static int native_data(const struct md_fd_origin_entry *e,struct md_fd_native *o
     if (out) *out=slot;
     return 1;
 }
-int md_fd_origins_native_io(const struct md_fd_order *turn,pid_t actor,int fd,struct md_fd_native *out) {
+static int native_io(const struct md_fd_order *turn,pid_t actor,int fd,struct md_fd_native *out,int table_only) {
     if (out) *out=(struct md_fd_native){0};
     if (fd<0 || !md_fd_origins_exclusive(turn)) return 0;
     struct md_fd_origins *t=turn->table;
     pthread_mutex_lock(&t->lock);
     struct md_fd_origin_entry *e=existing(t,fd);
-    int found=!!e,native=e && native_data(e,out);
+    int native=e ? native_data(e,out) : table_only && !marked_slot(t,fd);
+    int probe=!e && !table_only && actor>0;
     pthread_mutex_unlock(&t->lock);
-    if (found || actor<=0) return native;
+    if (!probe) return native;
     /* The sole owner is stopped for both observations. Opening even an
      * O_PATH pin here can emit inotify events on an ordinary file. */
     struct stat st;
@@ -619,6 +627,12 @@ int md_fd_origins_native_io(const struct md_fd_order *turn,pid_t actor,int fd,st
     pthread_mutex_unlock(&t->lock);
     free(e);
     return native;
+}
+int md_fd_origins_native_io(const struct md_fd_order *turn,pid_t actor,int fd,struct md_fd_native *out) {
+    return native_io(turn,actor,fd,out,0);
+}
+int md_fd_origins_table_io(const struct md_fd_order *turn,int fd,struct md_fd_native *out) {
+    return native_io(turn,0,fd,out,1);
 }
 int md_fd_origins_close_untracked(const struct md_fd_order *turn,int number) {
     if (!md_fd_origins_exclusive(turn)) return 0;

@@ -9,6 +9,7 @@
 #include "interception_buffers.h"
 #include "interception.h"
 #include "linux_abi.h"
+#include "owner_ids.h"
 #include "process_access.h"
 #include "process_image_view.h"
 #include "process_limits.h"
@@ -84,8 +85,7 @@ static long identity_groups(struct thread *t,int query,unsigned long offset,unio
     unsigned n=md_identity_group_chunk(count-(unsigned)offset);
     if (!setting) {
         const uint32_t *ids=md_identity_group_data(&t->identity)+offset;
-        if (!t->identity.user_namespace) memcpy(p->words,ids,n*sizeof(*ids));
-        else for (unsigned i=0;i<n;++i) p->words[i]=md_identity_visible_id(&t->identity,1,ids[i]);
+        md_identity_visible_groups(&t->identity,p->words,ids,n);
         return query ? (long)count : 0;
     }
     if (count==n) return md_identity_setgroups(&t->identity,p->words,count);
@@ -126,11 +126,32 @@ static long identity_capabilities(struct thread *t,int query,uint32_t version,in
     return 0;
 }
 
+static long owner_ids(const struct md_identity *identity,unsigned long pair,unsigned long direction) {
+    uint32_t uid=(uint32_t)pair,gid=(uint32_t)(pair>>32);
+    if (direction==MD_OWNER_VISIBLE)
+        return (long)md_owner_pair(md_identity_visible_id(identity,0,uid),md_identity_visible_id(identity,1,gid));
+    if (direction!=MD_OWNER_CANONICAL) return -EINVAL;
+    uid=uid==UINT32_MAX ? 0 : md_user_namespace_into(identity->user_namespace,0,uid);
+    gid=gid==UINT32_MAX ? 0 : md_user_namespace_into(identity->user_namespace,1,gid);
+    if (uid==UINT32_MAX || gid==UINT32_MAX) return -EINVAL;
+    return (long)md_owner_pair(uid,gid);
+}
+
 void identity_buffer_control(struct thread *t,const struct supervisor_control_request *control) {
     long result=-EINVAL;
     struct md_buffer_span span;
     const struct seccomp_data *call=&t->execution.request;
-    if (t->phase==DISPATCHING && t->fs.buffer.pool && t->fs.open.fd<0
+    if (t->phase==DISPATCHING && control->command==MD_BUFFER_OWNER_IDS)
+        result=owner_ids(&t->identity,control->args[0],control->args[1]);
+    else if (t->phase==DISPATCHING && control->command==MD_BUFFER_OWNER_GROUPS) {
+        unsigned long count=control->args[0];
+        if (call->nr==SYS_getsockopt && !control->args[1] && count<=MD_IDENTITY_GROUPS_MAX
+                && t->fs.buffer.pool && !md_buffer_span(&t->fs.buffer,&span)
+                && count<=span.size/sizeof(uint32_t)) {
+            md_identity_visible_groups(&t->identity,span.data,span.data,(unsigned)count);
+            result=0;
+        }
+    } else if (t->phase==DISPATCHING && t->fs.buffer.pool && t->fs.open.fd<0
             && md_identity_transfer_call(call->nr) && !md_buffer_span(&t->fs.buffer,&span)
             && span.size>=sizeof(union md_identity_transfer)) {
         union md_identity_transfer *p=span.data;

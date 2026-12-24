@@ -16,7 +16,7 @@
 #include <sys/signalfd.h>
 #include <unistd.h>
 
-/* Grow only repeatable options present before "--". Guest argv is borrowed
+/* Grow only repeatable options before the command. Guest argv is borrowed
  * unchanged and can be much larger than the launch configuration. */
 struct option_list { void *items; size_t count,capacity; };
 static int option_append(struct option_list *list,const void *value,size_t width) {
@@ -38,7 +38,7 @@ int cli_launch(const struct cli_context *cli, shroot_store *store, shroot_librar
     enum { ENV,DNS,PORTS,SUBNETS,GATEWAYS,BINDS,ROUTES,OWNERS,LISTS };
     struct option_list lists[LISTS]={0};
     int at = 0, r=0;
-    while (!r && at < argc && strcmp(argv[at], "--")) {
+    while (!r && at < argc && argv[at][0]=='-' && strcmp(argv[at], "--")) {
         const char *name = argv[at++];
         if (!strcmp(name, "--statistics")) { options.flags |= SHROOT_STATISTICS; continue; }
         if (!strcmp(name, "--diagnostics")) { options.flags |= SHROOT_DIAGNOSTICS; continue; }
@@ -166,45 +166,59 @@ static int runtime_directory(char path[PATH_MAX],const char *helper) {
     if (strlen(path) + sizeof("/../libexec/shroot") > PATH_MAX) return -ENAMETOOLONG;
     strcat(path, "/../libexec/shroot"); return 0;
 }
-#define NATIVE_USAGE "exec --native [--] PROGRAM [ARG...]"
-static int native_command(const char *directory,int argc,char **argv,int at) {
+static void host_usage(FILE *out,enum md_host_mode mode,const char *prefix) {
+    fprintf(out,"%sexec %s [--argv0 NAME] [--] PROGRAM [ARG...]\n    %s\n",
+            prefix,md_host_option(mode),mode==MD_HOST_FULL
+            ? "Full host supervision, including nested Shroot and the program image in /proc."
+            : "Follow program launches with native host file IO.");
+}
+static int host_command(const char *directory,int argc,char **argv,int at,enum md_host_mode mode) {
     int help = argc-at == 1 && !strcmp(argv[at],"--help");
+    const char *name=NULL;
+    if (argc-at>=2 && !strcmp(argv[at],"--argv0")) {
+        name=argv[at+1];
+        at+=2;
+    }
     int separator = at < argc && !strcmp(argv[at],"--");
     if (separator) ++at;
     if (help || at == argc || !*argv[at] || (!separator && argv[at][0] == '-')) {
-        fputs("Usage: shroot " NATIVE_USAGE "\n"
-              "Run a trusted ARM64 ELF by path as the current user. No guest or sandbox.\n",
-              help ? stdout : stderr);
+        FILE *out=help ? stdout : stderr;
+        host_usage(out,mode,"Usage: shroot ");
+        fputs("Run a trusted ARM64 executable by path. No store or sandbox.\n",out);
         return help ? 0 : 2;
     }
-    char runtime[PATH_MAX], *worker=NULL;
-    int r=directory ? 0 : runtime_directory(runtime,SHROOT_NATIVE_WORKER);
-    if (!r) r=shroot_worker_path(directory ? directory : runtime,SHROOT_NATIVE_WORKER,&worker);
+    char runtime[PATH_MAX];
+    struct shroot_host_paths paths;
+    int r=directory ? 0 : runtime_directory(runtime,SHROOT_SUPERVISOR);
+    if (!r) r=shroot_host_paths(directory ? directory : runtime,mode,&paths);
     if (!r) {
-        /* Reuse the CLI prefix. No fork, job channel or signal changes. */
-        argv[at-2]=worker;
-        argv[at-1]="--";
-        execv(worker,argv+at-2);
-        r=-errno;
-        free(worker);
+        const char *program=argv[at];
+        if (name) argv[at]=(char *)name;
+        r=shroot_host_exec(&paths,program,(const char *const *)(argv+at));
+        free(paths.bootstrap);
+        free(paths.worker);
     }
-    fprintf(stderr,"shroot exec --native: runtime: %s\n",strerror(-r));
+    fprintf(stderr,"shroot exec %s: runtime: %s\n",md_host_option(mode),strerror(-r));
     return 125;
 }
 static void launch_usage(void) {
-    puts("  run NAME|STORE [OPTIONS] [-- COMMAND...]\n"
-        "  exec NAME|STORE [OPTIONS] -- COMMAND...\n"
-        "  " NATIVE_USAGE "  (host ARM64 ELF, no guest or sandbox)\n"
-        "  login NAME|STORE [OPTIONS] [-- SHELL...]");
+    puts("  run NAME|STORE [OPTIONS] [--] [COMMAND...]\n"
+        "  exec NAME|STORE [OPTIONS] [--] COMMAND...\n"
+        "  login NAME|STORE [OPTIONS] [--] [SHELL...]");
+    host_usage(stdout,MD_HOST_NATIVE,"  ");
+    host_usage(stdout,MD_HOST_FULL,"  ");
+    puts("Options stop at the first command word. Use -- before a word starting with '-'.");
     shroot_launch_usage(stdout);
 }
 static int probe_runtime(const char *directory) {
-    char supervisor[PATH_MAX], bootstrap[PATH_MAX];
-    if (snprintf(supervisor,sizeof(supervisor),"%s/libshroot_guest_supervisor.so",directory) >= (int)sizeof(supervisor) ||
-        snprintf(bootstrap,sizeof(bootstrap),"%s/libshroot_guest_bootstrap.so",directory) >= (int)sizeof(bootstrap))
-        return -ENAMETOOLONG;
-    execl(supervisor,supervisor,bootstrap,"--probe",(char *)NULL);
-    return -errno;
+    struct shroot_host_paths paths;
+    int r=shroot_host_paths(directory,MD_HOST_FULL,&paths);
+    if (r) return r;
+    execl(paths.worker,paths.worker,paths.bootstrap,"--probe",(char *)NULL);
+    r=-errno;
+    free(paths.bootstrap);
+    free(paths.worker);
+    return r;
 }
 static void usage(void) {
     puts("Usage: shroot [--library DIR] [--runtime DIR] [--parent-pid PID] COMMAND [ARGS]\n"
@@ -260,12 +274,22 @@ static int cli_main(int argc, char **argv) {
         char path[PATH_MAX];
         if (library || !(r = cli_default_library(path))) { puts(library ? library : path); return 0; }
     }
-    if (!r && argc-at >= 2 && !strcmp(argv[at], "exec") && !strcmp(argv[at+1], "--native")) {
-        if (!library) return native_command(directory,argc,argv,at+2);
-        r=-EINVAL;
+    if (!r && argc-at >= 2 && !strcmp(argv[at], "exec")) {
+        enum md_host_mode mode=md_host_mode(argv[at+1]);
+        if (mode) {
+            if (!library) return host_command(directory,argc,argv,at+2,mode);
+            r=-EINVAL;
+        } else if (!strncmp(argv[at+1],"--host=",7)) {
+            fprintf(stderr,"shroot exec: unknown host mode: %s\n",argv[at+1]);
+            return 2;
+        }
     }
-    if (!r && !directory) { r = runtime_directory(runtime,SHROOT_IMAGE_WORKER); directory = runtime; }
-    if (!r && argc-at == 1 && !strcmp(argv[at], "--probe")) r = probe_runtime(directory);
+    int probe = argc-at == 1 && !strcmp(argv[at], "--probe");
+    if (!r && !directory) {
+        r = runtime_directory(runtime,probe ? SHROOT_SUPERVISOR : SHROOT_IMAGE_WORKER);
+        directory = runtime;
+    }
+    if (!r && probe) r = probe_runtime(directory);
     struct cli_context cli = {.signal_fd = -1};
     if (!r) r = shroot_context_open(directory, &cli.runtime);
     sigset_t mask;

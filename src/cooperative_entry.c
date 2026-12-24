@@ -25,14 +25,11 @@ extern long md_guest_entry_kernel(long,const uint64_t *);
 static unsigned char offers[512];
 static unsigned char strings[512];
 static struct md_interception_routes routes;
-int md_cooperative_routes_init(const struct md_interception_abi *abi) {
-    return md_interception_routes_init(&routes,abi);
-}
 uintptr_t md_cooperative_registration=1;
 void md_cooperative_revoke(void) {
     __atomic_store_n(&md_cooperative_registration,0,__ATOMIC_RELEASE);
 }
-void md_cooperative_init(void) {
+int md_cooperative_routes_init(const struct md_interception_abi *abi) {
     for (unsigned i=0;i<sizeof(offers);++i) {
         enum md_entry_route route=md_entry_route(i);
         offers[i]=MD_ENTRY_ORDINARY
@@ -41,6 +38,7 @@ void md_cooperative_init(void) {
             |(md_execution_dispatch_context(i)!=MD_CONTEXT_COUNT ? MD_ENTRY_ORIGINAL_CONTEXT : 0);
         strings[i]=(unsigned char)md_fs_syscall_strings(i);
     }
+    return md_interception_routes_init(&routes,abi);
 }
 static enum md_entry_outcome kernel_call(struct md_entry_call *call) {
     if (!call->kernel) call->kernel=md_guest_entry_kernel;

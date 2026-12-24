@@ -17,6 +17,8 @@
 /* Linux owns the real FD table, cwd/umask and open descriptions. Optional path
  * annotations share their lifetimes without retaining data descriptions. */
 struct md_task_resources {
+    /* Inherited views remain kernel-owned until a logical namespace commits. */
+    unsigned long host_namespaces;
     struct md_process_access *access;
     struct md_process_member *process;
     struct md_guest_domain *fs;

@@ -13,7 +13,7 @@ static inline unsigned md_fs_syscall_strings(long number) {
         return 2;
     case SYS_renameat: case SYS_renameat2: case SYS_linkat: return 2|(4<<3);
     case SYS_symlinkat: return 3|(1<<3);
-    case SYS_statfs: case SYS_fsopen: case SYS_listxattr: case SYS_llistxattr: return 1;
+    case SYS_truncate: case SYS_statfs: case SYS_fsopen: case SYS_listxattr: case SYS_llistxattr: return 1;
     case SYS_getxattr: case SYS_lgetxattr: case SYS_setxattr: case SYS_lsetxattr:
     case SYS_removexattr: case SYS_lremovexattr: return 1|(2<<3);
     case SYS_fgetxattr: case SYS_fsetxattr: case SYS_fremovexattr: return 2<<3;

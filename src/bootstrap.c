@@ -11,7 +11,7 @@
 #include "interception.h"
 #include "adapter_buffer.h"
 #include "fs_buffer.h"
-#include "cooperative_channel.h"
+#include "cooperative_entry.h"
 #include "svc_runtime.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -43,7 +43,6 @@ void md_boot(uintptr_t *kernel_stack) {
     if (md_elf_launch_init(&launch,kernel_stack)) md_die("invalid page size", -EINVAL);
     size_t argc = launch.argc;
     char **argv = launch.argv;
-    md_cooperative_init();
     if (!md_launch_identity(RAW0(getuid), RAW0(geteuid), RAW0(getgid), RAW0(getegid)))
         md_die("unsupported host identity or capabilities", -EACCES);
     if (argc == 2 && md_equal(argv[1], "--probe")) {
@@ -118,7 +117,9 @@ void md_boot(uintptr_t *kernel_stack) {
     r = RAW4(readlinkat, AT_FDCWD, "/proc/self/exe", md_bootstrap, sizeof(md_bootstrap) - 1);
     if (r < 0) md_die("read bootstrap identity", r);
     md_bootstrap[r] = 0;
-    if (namespace) {
+    if (!plan.root) {
+        md_files.host_files=plan.host;
+    } else if (namespace) {
         if (md_copy(md_files.endpoint,sizeof(md_files.endpoint),plan.root) || !md_files.endpoint[0])
             md_die("invalid namespace endpoint",-EINVAL);
     } else {
@@ -139,6 +140,7 @@ void md_boot(uintptr_t *kernel_stack) {
     r = md_interception_install(inherited,plan.observe_code_writes);
     if (r < 0) md_die("install syscall adapter", r);
     int machine_admitted=!!(r&MD_INTERCEPTION_MACHINE);
+    int cooperative=!!(r&MD_INTERCEPTION_COOPERATIVE);
     int statistics=!!(r&MD_INTERCEPTION_STATISTICS);
     if (namespace && !inherited) {
         /* Initial placement uses the same authenticated descriptor publication
@@ -150,7 +152,7 @@ void md_boot(uintptr_t *kernel_stack) {
     }
     struct md_command command;
     if (!execfn) execfn = plan.command[0];
-    r=md_command_arguments(&command,plan.command[0],plan.command+inherited);
+    r=md_command_arguments(&command,plan.command[0],plan.command+(inherited || !plan.root));
     if (r<0) md_die("guest arguments",r);
     if (inherited) {
         if (!namespace && *object) md_die("unexpected prepared object identity", -EINVAL);
@@ -170,15 +172,17 @@ void md_boot(uintptr_t *kernel_stack) {
         r = md_interception_map_image(command.fd);
         if (r<0) md_die("admit guest program",r);
     }
-    Elf64_auxv_t extra[] = {
-        {.a_type=MD_AT_COOPERATIVE, .a_un.a_val=(uintptr_t)&md_cooperative_entry},
-        {.a_type=AT_EXECFD, .a_un.a_val=(unsigned)command.execfd}
-    };
+    Elf64_auxv_t extra[2];
+    size_t extra_count=0;
+    if (cooperative) extra[extra_count++]=(Elf64_auxv_t){
+        .a_type=MD_AT_COOPERATIVE, .a_un.a_val=(uintptr_t)&md_cooperative_entry};
+    if (command.execfd>=0) extra[extra_count++]=(Elf64_auxv_t){
+        .a_type=AT_EXECFD, .a_un.a_val=(unsigned)command.execfd};
     launch.argv = command.args.values;
     launch.argc = command.args.count;
     launch.execfn = execfn;
     launch.extra = extra;
-    launch.extra_count = command.execfd>=0 ? 2 : 1;
+    launch.extra_count = extra_count;
     struct md_elf_entry entry;
     struct md_elf_layout program;
     r = md_elf_layout_read(command.fd,0,&program);

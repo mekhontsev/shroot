@@ -107,6 +107,9 @@ void md_fd_origins_unpin(struct md_fd_origins *);
 /* A retained origin, or NULL for an untracked descriptor, not proof of EBADF. */
 struct md_fs_anchor *md_fd_origins_get(struct md_fd_origins *, int fd, unsigned *flags);
 struct md_fd_object *md_fd_origins_object(struct md_fd_origins *, int fd, unsigned *flags);
+/* For a stopped sole owner only. The kernel can answer a host metadata
+ * query on the original slot without a provider or pending publication. */
+int md_fd_origins_untracked(struct md_fd_origins *,int fd);
 /* Optimistic discovery outside a table turn. Before using provider discovery
  * made from this snapshot, acquire the turn and validate its generation.
  * Metadata-free replacement and uncertain terminal mutations also invalidate
@@ -202,6 +205,9 @@ int md_fd_origins_matches_native(struct md_fd_origins *,int number,const struct 
  * Cache only IO classification, never filesystem authority or flags. An
  * optional slot observation borrows a regular origin only until turn end. */
 int md_fd_origins_native_io(const struct md_fd_order *,pid_t actor,int number,struct md_fd_native *slot);
+/* When the table is the complete set of IO providers, an unpublished,
+ * unmarked slot needs no kernel probe. Same turn and borrowing rules. */
+int md_fd_origins_table_io(const struct md_fd_order *,int number,struct md_fd_native *slot);
 /* No published object can supply virtual readiness. Requires a RUNNING turn;
  * counts potential providers, not their mutable current readiness. */
 int md_fd_origins_native_poll(const struct md_fd_order *);

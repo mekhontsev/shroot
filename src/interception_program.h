@@ -53,6 +53,8 @@ static inline void md_interception_program_build(const struct md_interception_ab
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
 #define DESCRIPTOR(n) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 1), \
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_FD),
+#define BIRTH_CALLS DESCRIPTOR(clone) DESCRIPTOR(clone3)
+#define EXEC_CALLS TRACE(execve) TRACE(execveat)
 /* Match the kernel's int operand without rewriting the guest's registers. */
 #define INT_ARGUMENT_RESULT(n, index, value, result) \
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 4), \
@@ -157,7 +159,7 @@ static inline void md_interception_program_build(const struct md_interception_ab
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MD_GUEST_MAP_IMAGE, 0, 1),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-            DESCRIPTOR(clone) DESCRIPTOR(clone3) OBSERVE(chroot) OBSERVE(waitid) DESCRIPTOR(signalfd4)
+            BIRTH_CALLS OBSERVE(chroot) OBSERVE(waitid) DESCRIPTOR(signalfd4)
             MD_FD_CLOSE_FILTER,
             MD_DOMAIN_FD_CALLS(DESCRIPTOR)
             /* Descriptor commands use the kernel's unsigned-int argument. */
@@ -181,11 +183,11 @@ static inline void md_interception_program_build(const struct md_interception_ab
             NATIVE(mmap) NATIVE(munmap) NATIVE(mremap) NATIVE(mprotect)
             NATIVE(prlimit64) NATIVE(lseek)
             BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-            /* File mappings require their descriptor's live mount policy.
-             * Anonymous non-replacing mappings and ordinary data IO stay native. */
+            /* Only a guest file view needs to observe every file mapping.
+             * The provider selector still intercepts controlled descriptors. */
             BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_mmap,0,6),
             BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[3])),
-            BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,MAP_FIXED,2,0),
+            BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,MAP_FIXED,2,!md_guest_file_mappings(abi->files)),
             BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,MAP_ANONYMOUS,0,1),
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|MD_INTERCEPT_MEMORY),
@@ -245,7 +247,6 @@ static inline void md_interception_program_build(const struct md_interception_ab
 #define NATIVE_QUERY(name,value) INT_ARGUMENT_RESULT(name,1,value,SECCOMP_RET_ALLOW)
             MD_DESCRIPTOR_SERVICE_QUERIES(NATIVE_QUERY)
 #undef NATIVE_QUERY
-#undef INT_ARGUMENT_RESULT
             /* Immutable properties of the underlying socket. Peer credentials,
              * pending errors and protocol-specific options keep their owners. */
             BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getsockopt,0,8),
@@ -283,7 +284,16 @@ static inline void md_interception_program_build(const struct md_interception_ab
             TRACE(uname) TRACE(sethostname) TRACE(setdomainname) TRACE(reboot)
 #define IDENTITY(n) BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_##n, 0, 1), \
     BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_IDENTITY),
-            MD_IDENTITY_CALLS(IDENTITY)
+            MD_IDENTITY_CONTROL(IDENTITY)
+#define VIEW(n,kind) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##n,0,1), \
+            BPF_STMT(BPF_RET|BPF_K,abi->files==MD_FILES_HOST ? SECCOMP_RET_ALLOW : SECCOMP_RET_TRACE|kind),
+#define VIEW_ID(n) VIEW(n,MD_INTERCEPT_IDENTITY)
+#define VIEW_ENTRY(n) VIEW(n,MD_INTERCEPT_DISPATCH)
+            MD_IDENTITY_READS(VIEW_ID)
+            MD_FILE_ENTRY_CALLS(VIEW_ENTRY)
+#undef VIEW_ENTRY
+#undef VIEW_ID
+#undef VIEW
             TRACE(shmget) TRACE(shmat) TRACE(shmdt) TRACE(shmctl)
             TRACE(semget) TRACE(semctl) TRACE(semop) TRACE(semtimedop)
             TRACE(msgget) TRACE(msgctl) TRACE(msgsnd) TRACE(msgrcv)
@@ -309,11 +319,11 @@ static inline void md_interception_program_build(const struct md_interception_ab
             BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PR_SET_DUMPABLE, 0, 1),
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | MD_INTERCEPT_IDENTITY),
             BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-            MD_FILE_TASK_CALLS(TRACE)
+            MD_FILE_VIEW_CALLS(TRACE)
             TRACE(inotify_init1) TRACE(inotify_rm_watch)
             TRACE(recvmmsg)
             MD_SOCKET_CALLS(TRACE)
-            TRACE(execve) TRACE(execveat)
+            EXEC_CALLS
             BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_ioctl,1,0),
             BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|MD_INTERCEPT_NATIVE),
             BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[1])),
@@ -328,9 +338,56 @@ static inline void md_interception_program_build(const struct md_interception_ab
 #undef OWNED_IOCTL
             /* A plain-directory launch can enter a restricted proc root.
              * Its domain decides which inherited descriptor calls remain legal. */
-            BPF_STMT(BPF_RET|BPF_K,abi->filesystem_endpoint ? SECCOMP_RET_ALLOW
+            BPF_STMT(BPF_RET|BPF_K,abi->files==MD_FILES_NAMESPACE ? SECCOMP_RET_ALLOW
                 : SECCOMP_RET_TRACE|MD_INTERCEPT_NATIVE)
         };
+    for (unsigned i=0;i<3;++i) out->code[i]=prefix[i];
+    if (abi->files==MD_FILES_NATIVE) {
+        /* Only markers, task replay, loan retirement, helper exit and image
+         * replacement use service sites. Keep ordinary IO cacheable by nr. */
+        const unsigned sites[]={SYS_gettid,SYS_getpid,SYS_close,SYS_close_range,
+            SYS_exit,SYS_execve,SYS_execveat};
+        const struct sock_filter follow[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BIRTH_CALLS
+            /* Control requests belong to the bootstrap, not to host prctl. */
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_prctl,0,10),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)+4),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)(gate>>32),0,7),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,instruction_pointer)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,(uint32_t)gate,0,5),
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,MD_GUEST_BUFFER,2,0),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,MD_GUEST_MAP_IMAGE,1,0),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,MD_GUEST_FD_CHANNEL,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        const struct md_interception_site replacement[]={
+            {gate,SYS_execve,SECCOMP_RET_TRACE|MD_INTERCEPT_EXEC},
+            {gate,SYS_execveat,SECCOMP_RET_TRACE|MD_INTERCEPT_EXEC}};
+        const struct sock_filter finish[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            EXEC_CALLS
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        enum { service_count=sizeof(services)/sizeof(*services),
+            effect_count=sizeof(replacement)/sizeof(*replacement), start=sizeof(follow)/sizeof(*follow),
+            checks=sizeof(sites)/sizeof(*sites), tail=sizeof(finish)/sizeof(*finish) };
+        _Static_assert(3+start+checks+1+7*(service_count+effect_count)+tail<=MD_INTERCEPTION_PROGRAM_INSTRUCTIONS,
+            "native interception filter capacity");
+        unsigned used=3;
+        for (unsigned i=0;i<start;++i) out->code[used++]=follow[i];
+        for (unsigned i=0;i<checks;++i)
+            out->code[used++]=(struct sock_filter)BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,sites[i],checks-i,0);
+        out->code[used++]=(struct sock_filter)BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW);
+        used+=md_interception_sites(services,service_count,out->code+used);
+        used+=md_interception_sites(replacement,effect_count,out->code+used);
+        for (unsigned i=0;i<tail;++i) out->code[used++]=finish[i];
+        out->count=used;
+        return;
+    }
+#undef INT_ARGUMENT_RESULT
+#undef BIRTH_CALLS
+#undef EXEC_CALLS
 #undef TRACE
 #undef OBSERVE
 #undef NATIVE
@@ -341,7 +398,6 @@ static inline void md_interception_program_build(const struct md_interception_ab
         +7*(sizeof(waits)/sizeof(*waits)+sizeof(services)/sizeof(*services))
         +MD_SIGNAL_QUERY_INSTRUCTIONS<=MD_INTERCEPTION_PROGRAM_INSTRUCTIONS,"interception filter capacity");
     _Static_assert(5*sizeof(services)/sizeof(*services)<256,"service group branch capacity");
-    for (unsigned i=0;i<3;++i) out->code[i]=prefix[i];
     unsigned query=md_signal_query_program(abi,SECCOMP_RET_USER_NOTIF,out->code+3);
     unsigned used=3+query;
     for (unsigned i=3;i<sizeof(prefix)/sizeof(*prefix);++i) out->code[used++]=prefix[i];

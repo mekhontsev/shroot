@@ -161,6 +161,27 @@ static void directory_policy(struct md_filesystem *fs,const char *base) {
     md_fs_anchor_release(origin);
     assert(!close(fd) && !rmdir(name));
 }
+static void removed_directory(struct md_filesystem *fs,const char *path) {
+    struct md_fs_request mkdir={.operation=MD_FS_MKDIR,.directory={-1,-1},.path={path},.mode=0700};
+    struct md_fs_result r;
+    md_fs_execute(fs,&mkdir,&r,NULL);
+    assert(!r.error);
+    r=request(fs,NULL,-1,MD_FS_OPEN,path,O_PATH|O_DIRECTORY,0,NULL);
+    assert(!r.error && r.fd>=0);
+    int fd=r.fd;
+    assert(!request(fs,NULL,-1,MD_FS_UNLINK,path,AT_REMOVEDIR,0,NULL).error);
+    /* The RPC can carry a directory FD without an open-time dentry. */
+    char text[PATH_MAX],expected[PATH_MAX];
+    test_format(expected,sizeof(expected),"%s (deleted)",path);
+    struct md_fs_request q={.operation=MD_FS_PATH,.directory={fd,-1}};
+    struct md_fs_output output={.data=text,.capacity=sizeof(text)};
+    md_fs_execute(fs,&q,&r,&output);
+    assert(r.error==-ENOENT);
+    q.mode=MD_FS_PATH_DISPLAY;
+    md_fs_execute(fs,&q,&r,&output);
+    assert(!r.error && r.size==strlen(expected)+1 && !strcmp(text,expected));
+    assert(!close(fd));
+}
 static void inherited_directory(struct md_filesystem *fs) {
     unsigned before=md_test_open_fds();
     int flags=O_PATH|O_CLOEXEC|O_DIRECTORY;
@@ -717,7 +738,9 @@ void test_fs_anchor(const char *base) {
     assert(!md_inode_mkdir(s,-1,"/mnt",0700)); assert(!md_inode_mkdir(s,-1,"/jail",0700));
     struct md_filesystem original={.store=s}, current={.store=s};
     struct md_fs_attachment entries[]={{host[0],"/mnt",0},{host[1],"/mnt/child",1}};
+    removed_directory(&original,"/removed");
     assert(!md_fs_mounts_open(&original,entries,2));
+    removed_directory(&original,"/mnt/removed");
     directory_policy(&original,base);
     struct md_fs_location root={0},rebased;
     assert(!md_fs_mounts_copy(&original,&root,&current.mounts,&rebased));

@@ -7,6 +7,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stddef.h>
 #include <signal.h>
@@ -142,6 +143,13 @@ static int check_policy(enum test_policy policy,int count) {
     return 0;
 }
 
+static void *replace_native(void *program) {
+    execl("/no-such-shroot-test-program","missing",NULL);
+    if (errno!=ENOENT) _exit(17);
+    execl(program,"followed","native-policy",NULL);
+    _exit(18);
+}
+
 static int install_test_policy(enum test_policy policy) {
     enum { count=sizeof(policy_ids)/sizeof(*policy_ids), tag=2+count+1, verdict=tag+2 };
     struct sock_filter code[verdict+2]={
@@ -252,7 +260,40 @@ static int check_read_only_token(int directory) {
     return 1;
 }
 
+/* Namespace support and access to nsfs differ between kernels. Compare to
+ * a native sibling, including errors rather than assuming an accessible FD. */
+int md_test_client_tree(int argc,char **argv);
+
 int main(int argc, char **argv) {
+    if (argc>=2 && !strcmp(argv[1],"--help")) {
+        return argc==7 && !strcmp(argv[2],"--host=full") && !strcmp(argv[3],"--user")
+            && !strcmp(argv[4],"--") && !*argv[5] && !strcmp(argv[6],"two words") ? 42 : 1;
+    }
+    if (argc>=2 && !strncmp(argv[1],"tree-",5)) return md_test_client_tree(argc,argv);
+    if (argc==2 && !strcmp(argv[1],"native-follow")) {
+        if (prctl(PR_GET_SECCOMP,0,0,0,0)!=SECCOMP_MODE_FILTER || install_test_policy(DENY_PRIORITY)) return 15;
+        for (int peer=0;peer<=1;++peer) {
+            pid_t child=fork();
+            if (child<0) return 16;
+            if (!child) {
+                if (!peer) replace_native(argv[0]);
+                pthread_t worker;
+                if (pthread_create(&worker,NULL,replace_native,argv[0])) _exit(22);
+                /* EVENT_WAIT: successful nonleader exec replaces the entire group. */
+                pthread_join(worker,NULL);
+                _exit(23);
+            }
+            int status;
+            if (waitpid(child,&status,0)!=child || !WIFEXITED(status)) return 19;
+            if (WEXITSTATUS(status)!=42) return WEXITSTATUS(status);
+        }
+        return 42;
+    }
+    if (argc==2 && !strcmp(argv[1],"native-policy")) {
+        if (strcmp(argv[0],"followed") || prctl(PR_GET_SECCOMP,0,0,0,0)!=SECCOMP_MODE_FILTER) return 20;
+        if (syscall(SYS_getpriority,PRIO_PROCESS,0)!=-1 || errno!=EACCES) return 21;
+        return 42;
+    }
     if (argc==2 && !strcmp(argv[1],"native-hold")) {
         if (write(STDOUT_FILENO,"+",1)!=1) return 14;
         /* EVENT_WAIT: the client cancels this program after seeing readiness. */

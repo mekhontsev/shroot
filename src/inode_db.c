@@ -425,6 +425,8 @@ int mdi_query_acquire(struct md_inode_store *s, enum mdi_query slot, sqlite3_stm
             "JOIN objects o ON o.object=v.upper WHERE v.scope=?1))",
         [MDI_ADD_NAME] = "INSERT INTO names(parent,name,object) VALUES(?1,?2,?3)",
         [MDI_DELETE_NAME] = "DELETE FROM names WHERE parent=?1 AND name=?2",
+        [MDI_RETAIN_DIRECTORY_NAME] = "INSERT INTO file_paths(parent,name,object,ambiguous) VALUES(?1,?2,?3,0) "
+            "ON CONFLICT(object) DO UPDATE SET parent=excluded.parent,name=excluded.name",
         [MDI_REPARENT] = "UPDATE objects SET parent=?1 WHERE object=?2",
         [MDI_EMPTY] = "SELECT NOT EXISTS(SELECT 1 FROM names WHERE parent=?1)",
         [MDI_CREATE_OBJECT] = "INSERT INTO objects(object,kind,device,inode,parent,backing,logical_inode,logical_device,mode,uid,gid,scope) "
@@ -531,14 +533,18 @@ int mdi_lookup(struct md_inode_store *s,const struct mdi_node *parent,const char
     if (r==-ENOENT) return mdi_leaf_lookup(s,parent,name,node,attributes,pin);
     return !r && attributes ? mdi_stat(s,node,attributes) : r;
 }
-int mdi_add_name(struct md_inode_store *s, const char *parent, const char *name, const char *object) {
+static int write_name(struct md_inode_store *s,enum mdi_query query,
+        const char *parent,const char *name,const char *object) {
     sqlite3_stmt *q = NULL;
-    int r = mdi_query_acquire(s, MDI_ADD_NAME, &q);
+    int r = mdi_query_acquire(s, query, &q);
     if (!r) r = mdi_bind_id(q, 1, parent);
     if (!r) r = mdi_bind_name(q, 2, name);
     if (!r) r = mdi_bind_id(q, 3, object);
     if (!r) r = mdi_sql_error(mdi_step(s, q));
     return mdi_query_release(q,r);
+}
+int mdi_add_name(struct md_inode_store *s, const char *parent, const char *name, const char *object) {
+    return write_name(s,MDI_ADD_NAME,parent,name,object);
 }
 int mdi_delete_name(struct md_inode_store *s, const char *parent, const char *name) {
     sqlite3_stmt *q = NULL;
@@ -548,6 +554,14 @@ int mdi_delete_name(struct md_inode_store *s, const char *parent, const char *na
     if (!r) r = mdi_sql_error(mdi_step(s, q));
     if (!r && !sqlite3_changes(s->db)) r = -ENOENT;
     return mdi_query_release(q,r);
+}
+int mdi_unlink_name(struct md_inode_store *s,const struct mdi_location *loc) {
+    int r=mdi_delete_name(s,loc->parent.id,loc->name);
+    /* A directory has one name. Keep its final spelling only on removal,
+     * never on open or while moving an entry between live parents. */
+    if (!r && loc->node.kind==S_IFDIR)
+        r=write_name(s,MDI_RETAIN_DIRECTORY_NAME,loc->parent.id,loc->name,loc->node.id);
+    return r;
 }
 int mdi_reparent(struct md_inode_store *s, const struct mdi_node *node, const char *parent) {
     if (node->kind != S_IFDIR) return 0;

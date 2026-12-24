@@ -60,6 +60,17 @@ enum md_interception_kind {
  * Larger/negative numbers retain the full descriptor-observation path. */
 enum { MD_INTERCEPT_CLOSE=0x8000, MD_INTERCEPT_CLOSE_MAX=0x7fff };
 
+enum md_file_scope { MD_FILES_DIRECTORY, MD_FILES_NAMESPACE, MD_FILES_HOST, MD_FILES_NATIVE };
+/* Monotonic group selectors. The same bits describe the installed programs
+ * and the routes used to resume an admitted application request. */
+enum md_process_selector { MD_ROUTE_PID=1, MD_ROUTE_HOST_VIEW=16 };
+
+/* Host mappings have no guest mount policy or private-file repair. Typed
+ * descriptors and replacement of existing ranges are separate owners. */
+static inline int md_guest_file_mappings(enum md_file_scope files) {
+    return files==MD_FILES_DIRECTORY || files==MD_FILES_NAMESPACE;
+}
+
 /* Bootstrap-owned entry points, published before entering guest code. The
  * supervisor reads this descriptor at each image handshake, not linker symbols. */
 struct md_interception_abi {
@@ -94,7 +105,9 @@ struct md_interception_abi {
     uintptr_t task_abort_return;
     uintptr_t compare_exchange, exchanged;
     uintptr_t signal_entry, signal_entry_committed, signal_entry_end, clone_clear_actions;
-    unsigned host_policy,filesystem_endpoint,range_fallback,observe_code_writes;
+    unsigned host_policy;
+    enum md_file_scope files;
+    unsigned range_fallback,observe_code_writes;
 };
 long md_guest_buffer_admit(unsigned purpose);
 long md_guest_channel_result(unsigned purpose,long result,int capture);
@@ -106,13 +119,14 @@ extern uintptr_t md_cooperative_registration;
 
 enum { MD_INTERCEPTION_COOPERATIVE=1, MD_INTERCEPTION_MACHINE=2, MD_INTERCEPTION_STATISTICS=4,
     MD_INTERCEPTION_HOST_POLICY=8, MD_INTERCEPTION_RANGE_MARK=16, MD_INTERCEPTION_RANGE_ALL=32,
-    MD_INTERCEPTION_CODE_WRITES=64, MD_INTERCEPTION_ADDRESS_LENGTH_FIRST=128 };
+    MD_INTERCEPTION_CODE_WRITES=64, MD_INTERCEPTION_ADDRESS_LENGTH_FIRST=128,
+    MD_INTERCEPTION_REGISTRATION_REVOKED=256 };
 /* Returns admitted entry capabilities, or a negative errno. */
 int md_interception_install(int inherited,int observe_code_writes);
 int md_cooperative_routes_init(const struct md_interception_abi *);
 long md_shm_dispatch(long, const unsigned long *);
 long md_ipc_dispatch(long, const unsigned long *);
-long md_pid_filter_install(void);
+long md_guest_task_control(enum md_process_selector selector);
 int md_interception_map_image(int fd);
 long md_interception_take_image(unsigned kind);
 __attribute__((noreturn)) void md_interception_enter_image(uintptr_t entry, uintptr_t stack,

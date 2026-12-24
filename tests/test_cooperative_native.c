@@ -506,7 +506,7 @@ static void park_handoff(void) {
         atomic_store(&channel.state,MD_ENTRY_IDLE); atomic_store(&channel.native.state,MD_NATIVE_EMPTY);
         enum md_entry_owner owner=(i%4)==3 ? MD_ENTRY_SUPERVISOR_OWNER : MD_ENTRY_WORKER_OWNER;
         channel.call.reserved=owner==MD_ENTRY_SUPERVISOR_OWNER ? MD_ENTRY_BUFFER_CONTROL : MD_ENTRY_SYSCALL;
-        atomic_store(md_entry_owner_awake(&channel,owner),1); atomic_store(&wake_requested,0);
+        md_entry_begin_scan(&channel,owner); atomic_store(&wake_requested,0);
         barrier(); unsigned pending=md_entry_prepare_wait(&channel,owner); barrier();
         assert((pending&(i&1 ? MD_ENTRY_PENDING_CALL : MD_ENTRY_PENDING_NATIVE)) || atomic_load(&wake_requested));
     }
@@ -548,7 +548,9 @@ static void unclaimed_park(void) {
     for (unsigned kind=MD_ENTRY_SYSCALL;kind<=MD_ENTRY_TRANSFER_DONE;++kind) {
         struct md_entry_channel c={.sequence=2,.receipt=1,.call={.reserved=kind}};
         enum md_entry_owner owner=md_entry_request_owner(kind);
-        atomic_store(md_entry_owner_awake(&c,owner),1);
+        enum md_entry_owner other=owner==MD_ENTRY_WORKER_OWNER ? MD_ENTRY_SUPERVISOR_OWNER : MD_ENTRY_WORKER_OWNER;
+        md_entry_begin_scan(&c,other);
+        atomic_store(md_entry_owner_awake(&c,owner),MD_ENTRY_QUEUED);
         int unannounced=!md_entry_publish_request(&c,MD_ENTRY_REQUEST);
         assert(unannounced);
         unsigned state;
@@ -562,7 +564,26 @@ static void unclaimed_park(void) {
         assert(md_entry_publish_response(&c,MD_ENTRY_RESPONSE));
         assert(md_entry_prepare_reply_wait(&c,0,&unannounced,&state)==MD_REPLY_READY);
     }
-    puts("PASS unclaimed request: enroll once before parking without replaying the operation");
+    puts("PASS queued request: enroll once even if the other owner is scanning");
+}
+static void scanning_park(void) {
+    for (unsigned kind=MD_ENTRY_SYSCALL;kind<=MD_ENTRY_TRANSFER_DONE;++kind) {
+        enum md_entry_owner owner=md_entry_request_owner(kind);
+        for (int released=0;released<=1;++released) {
+            struct md_entry_channel c={.sequence=2,.receipt=1,.call={.reserved=kind}};
+            md_entry_begin_scan(&c,owner);
+            int unannounced=!md_entry_publish_request(&c,MD_ENTRY_REQUEST);
+            assert(unannounced);
+            if (released) assert(md_entry_prepare_wait(&c,owner)&MD_ENTRY_PENDING_CALL);
+            unsigned expected;
+            enum md_reply_park park=md_entry_prepare_reply_wait(&c,0,&unannounced,&expected);
+            assert(park==(released ? MD_REPLY_ENROLL : MD_REPLY_FUTEX));
+            assert(!unannounced && expected==MD_ENTRY_REQUEST && c.sequence==2 && c.receipt==1);
+            if (!released) assert(md_entry_prepare_wait(&c,owner)&MD_ENTRY_PENDING_CALL);
+            assert(md_entry_publish_response(&c,MD_ENTRY_RESPONSE));
+        }
+    }
+    puts("PASS active scan owns the pending request through its final check");
 }
 int main(void) {
     unsigned count=0;
@@ -572,6 +593,7 @@ int main(void) {
     open_admission();
     park_handoff();
     unclaimed_park();
+    scanning_park();
     cancellation_custody();
     for (int kind=0;kind<11;++kind)
         for (uintptr_t pc=(uintptr_t)md_cooperative_native;pc<=(uintptr_t)md_cooperative_native_end;pc+=4) {

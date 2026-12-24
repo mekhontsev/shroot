@@ -157,9 +157,6 @@ int md_catalogue_reopen(struct md_image_catalogue *c, struct md_inode_store *s, 
     if (c && original == c->source.pin) return mutable ? -EROFS : open_selected(c,s,flags,delivery);
     return md_inode_plan_reopen(s,original,flags,mutable,completion,delivery->plan==MD_CATALOGUE_CALLER);
 }
-int md_catalogue_path(struct md_image_catalogue *c, struct md_inode_store *s, int fd, char *out, size_t size) {
-    return md_inode_path(s, md_catalogue_original_fd(c, s, fd), out, size);
-}
 int md_catalogue_fstat(struct md_image_catalogue *c, struct md_inode_store *s, int fd, struct stat *st,int native_leaf) {
     int source = md_catalogue_original_fd(c, s, fd);
     int error = md_inode_fstat_origin(s, source, st, native_leaf && source==fd);

@@ -23,11 +23,11 @@ def await_tree(process, wall):
     assert ready == b'ready\n', (ready, process.poll(), process.args)
 
 
-def owner_lifetime(command, wall):
+def owner_lifetime(command, tail, wall):
     reader, owner = socket.socketpair()
     process = None
     try:
-        process = subprocess.Popen(command + ['--owner-fd', str(owner.fileno()), '--', '/bin/client-guest', 'hold'],
+        process = subprocess.Popen([*command, '--owner-fd', str(owner.fileno()), *tail, 'hold'],
                                    pass_fds=(owner.fileno(),), stdout=subprocess.PIPE)
         owner.close()
         await_tree(process, wall)
@@ -64,6 +64,56 @@ def parent_lifetime(cli, instance, wall):
             process.wait(timeout=wall(15))
 
 
+def check_entry(output, mode):
+    marker = 'SHROOT_ENTRY_ADMISSION '
+    admission, = (json.loads(line[len(marker):]) for line in output.splitlines()
+                  if line.startswith(marker))
+    assert admission['requestedMode'] == admission['admittedMode'] == mode, admission
+
+
+def host_tree(runtime, build, root, cli, instance, wall):
+    program = build / 'client-guest'
+    supervisor = [runtime / 'libshroot_guest_supervisor.so', runtime / 'libshroot_guest_bootstrap.so']
+    tree = [*cli, 'exec', '--host=full', program]
+    env = dict(os.environ, TMPDIR=str(root))
+    env.pop('SHROOT_TEST_REPORT_ENTRY', None)
+    native = [*cli, 'exec', '--host', program]
+    for option in ('--host=full', '--host'):
+        conflict = subprocess.run([supervisor[0], '--user', '0:0', supervisor[1], option, program, program, 'exit42'],
+                                  capture_output=True, env=env, timeout=wall(10))
+        assert conflict.returncode == 125 and b'host files' in conflict.stderr, conflict
+    view = subprocess.check_output([program, 'tree-host-view'], text=True, env=env, timeout=wall(10))
+    for launch in (native, tree):
+        subprocess.run([*launch, 'tree-host-view', view.rstrip('\n')], check=True, env=env, timeout=wall(30))
+    subprocess.run([*tree, 'tree-namespace-transition'], check=True, env=env, timeout=wall(30))
+    subprocess.run([*tree, 'tree-namespace-join'], check=True, env=env, timeout=wall(30))
+    subprocess.run([*tree, 'tree-owner-view', root], check=True, env=env, timeout=wall(30))
+    for launcher in ([], supervisor):
+        subprocess.run([program, 'tree-ipc', *launcher], check=True, env=env, timeout=wall(30))
+    sockets = subprocess.check_output([program, 'tree-host-socket', root], text=True, env=env, timeout=wall(30))
+    for launch in (native, tree):
+        subprocess.run([*launch, 'tree-host-socket', root, sockets.rstrip('\n')], check=True, env=env, timeout=wall(30))
+    subprocess.run([*tree, 'tree-exec', root], check=True, env=env, timeout=wall(30))
+    subprocess.run([*native, 'tree-native-exec', root], check=True, env=env, timeout=wall(30))
+    followed = subprocess.run([*native, 'native-follow'], env=env, timeout=wall(10))
+    assert followed.returncode == 42, followed
+    # A launcher may have a private cache but no writable system temporary directory.
+    fallback = dict(env, TMPDIR='/dev/null', XDG_RUNTIME_DIR='relative', XDG_CACHE_HOME=str(root))
+    subprocess.run([*tree, 'tree-exec', root], check=True, env=fallback, timeout=wall(30))
+    subprocess.run([*tree, 'install-guest-policy'], check=True, env=env, timeout=wall(30))
+    io = build / 'libshroot_guest_ipc_io_job.so'
+    subprocess.run([io], check=True, env=env, timeout=wall(30))
+    subprocess.run([*native[:-1], io], check=True, env=env, timeout=wall(30))
+    subprocess.run([*tree[:-1], io], check=True, env=env, timeout=wall(30))
+    for entry, mode in (('0', 'base'), ('1', 'lazy')):
+        command = [*tree, 'exec-nnp', *cli, 'exec', instance, '--statistics',
+                   '--env', 'SHROOT_MACHINE_ENTRY=' + entry, '--', '/bin/client-guest', 'fork-exec', 'exit42']
+        result = subprocess.run(command, env=env, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=wall(30))
+        assert result.returncode == 42, result
+        check_entry(result.stdout, mode)
+
+
 def network_inbox(build, instance, wall):
     profile = KernelProfile('linux-5.4')
 
@@ -76,10 +126,7 @@ def network_inbox(build, instance, wall):
                                 stderr=subprocess.STDOUT, timeout=wall(30))
         print(result.stdout, end='')
         profile.observe(result.stdout, required=True)
-        marker = 'SHROOT_ENTRY_ADMISSION '
-        admission, = (json.loads(line[len(marker):]) for line in result.stdout.splitlines()
-                      if line.startswith(marker))
-        assert admission['requestedMode'] == admission['admittedMode'] == mode, admission
+        check_entry(result.stdout, mode)
         result.check_returncode()
         assert receipt in result.stdout.splitlines()
 
@@ -123,20 +170,39 @@ def main():
             assert json.loads(result.stdout)["format"] == 17
         if args.case in (None, 'cli'):
             program = str(build / 'client-guest')
-            native = [*cli, 'exec', '--native']
-            for separator in ([], ['--']):
-                result = subprocess.run([*native, *separator, program, 'native-check', program,
-                                         '--help', '', "spaces ' ; $(false)"],
-                                        env=dict(os.environ, NATIVE_CHECK='host', SHROOT_LIBRARY='invalid-relative'),
-                                        timeout=wall(10))
-                assert result.returncode == 42, result
-            for help_args in (['--help'], ['exec', '--help'], ['exec', '--native', '--help']):
-                help_text = subprocess.check_output([*cli, *help_args], text=True, timeout=wall(10))
-                assert 'exec --native [--] PROGRAM' in help_text, help_text
-            for argv, code in (([], 2), (['--'], 2), (['--unknown'], 2),
-                               (['./missing'], 127), ([str(archive)], 126)):
-                result = subprocess.run([*native, *argv], capture_output=True, timeout=wall(10))
-                assert result.returncode == code, result
+            literal = ['--help', '--host=full', '--user', '--', '', 'two words']
+            for action in ('exec', 'run', 'login'):
+                launch = [*cli, action, instance, '--cwd', '/']
+                for separator in ([], ['--']):
+                    result = subprocess.run([*launch, *separator, '/bin/client-guest', *literal], timeout=wall(30))
+                    assert result.returncode == 42, result
+                bad = subprocess.run([*launch, '--typo', '/bin/client-guest', 'exit42'],
+                                     capture_output=True, timeout=wall(10))
+                assert bad.returncode == 125, bad
+            bad = subprocess.run([*cli, 'exec', '--host=unknown', program, 'exit42'],
+                                 capture_output=True, timeout=wall(10))
+            assert bad.returncode == 2, bad
+            host_tree(runtime, build, root, cli, instance, wall)
+            for mode in ('--host', '--host=full'):
+                host = [*cli, 'exec', mode]
+                for name in ('probe', '-option', 'name with spaces', ''):
+                    result = subprocess.run([*host, '--argv0', name, '--', program,
+                                             'native-check', name, '--help', '', "spaces ' ; $(false)"],
+                                            env=dict(os.environ, NATIVE_CHECK='host'), timeout=wall(10))
+                    assert result.returncode == 42, result
+                for separator in ([], ['--']):
+                    result = subprocess.run([*host, *separator, program, 'native-check', program,
+                                             '--help', '', "spaces ' ; $(false)"],
+                                            env=dict(os.environ, NATIVE_CHECK='host', SHROOT_LIBRARY='invalid-relative'),
+                                            timeout=wall(10))
+                    assert result.returncode == 42, result
+                for help_args in (['--help'], ['exec', '--help'], ['exec', mode, '--help']):
+                    help_text = subprocess.check_output([*cli, *help_args], text=True, timeout=wall(10))
+                    assert f'exec {mode} [--argv0 NAME] [--] PROGRAM' in help_text, help_text
+                for argv, code in (([], 2), (['--'], 2), (['--unknown'], 2),
+                                   (['./missing'], 127), ([str(archive)], 126)):
+                    result = subprocess.run([*host, *argv], capture_output=True, timeout=wall(10))
+                    assert result.returncode == code, result
             for launch in ([*cli, "run", str(instance)],
                            [str(runtime / "libshroot_guest_run.so"), "--store", str(instance)]):
                 subprocess.run([*launch, "--", "/bin/client-guest", "umask=0027"],
@@ -198,7 +264,10 @@ def main():
         if args.case in (None, 'lifetime'):
             parent_lifetime(cli, instance, wall)
             for command in ([*cli, 'exec', str(instance)], [str(runtime / 'libshroot_guest_run.so'), '--store', str(instance)]):
-                owner_lifetime(command, wall)
+                owner_lifetime(command, ['--', '/bin/client-guest'], wall)
+            owner_lifetime([runtime / 'libshroot_guest_supervisor.so'],
+                           [runtime / 'libshroot_guest_bootstrap.so', '--host=full', build / 'client-guest',
+                            'client-guest'], wall)
         if args.case == 'network_inbox' or (args.case is None and not prefix):
             network_inbox(build, instance, wall)
         if args.case in (None, 'network'):

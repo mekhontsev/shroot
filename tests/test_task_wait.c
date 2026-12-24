@@ -355,10 +355,18 @@ int main(void) {
     md_task_wait_untrack(&w,&members[2]);
     md_task_wait_untrack(&w,&members[2]);
     assert(w.cursor==&members[1] && members[1].next==&members[1]);
-    /* One live tracee does not acquire an extra fairness syscall. */
+    /* With one member a single query must handle a hit, an empty queue
+     * and an unregistered newborn, even with a stale parent hint. */
     md_task_wait_hint(&w,91);
-    expect(91,91,0);
+    expect(-1,91,0);
     assert(md_task_wait_ready(&w,&status,NULL,0)==91); done();
+    expect(-1,0,0);
+    assert(!md_task_wait_ready(&w,&status,NULL,0) && w.drained); done();
+    md_task_wait_sigchld(&w,91);
+    expect(-1,-1,EINTR);
+    assert(md_task_wait_ready(&w,&status,NULL,0)==-1 && errno==EINTR && !w.drained); done();
+    expect(-1,93,0);
+    assert(md_task_wait_ready(&w,&status,NULL,0)==93 && !w.drained); done();
     md_task_wait_untrack(&w,&members[1]);
     assert(!w.cursor);
     /* Larger trees still impose a finite discovery bound on a hot hint. */

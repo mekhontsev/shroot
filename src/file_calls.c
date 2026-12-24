@@ -16,6 +16,7 @@
 #include <sys/inotify.h>
 #include "namespace_internal.h"
 #include "open_request.h"
+#include "owner_ids.h"
 #include "fs_path_call.h"
 
 long md_file_link_result(void *out,int capacity,const void *data,size_t size) {
@@ -72,16 +73,39 @@ static long path_at(const struct md_fs *fs, const char *exe, int fd,
     return r<0 ? r : resolve_local(fs,exe,fd,path,follow|MD_PATH_AT,empty,out);
 }
 
-static long native_effect(long nr,const unsigned long a[6]) {
+/* Only kernel metadata needs projection. Proc and tracked descriptor owners
+ * already return the observer's view. Never expose a partial native record. */
+static long projected_metadata(long nr,const unsigned long *a) {
+    if (nr==SYS_fchown || nr==SYS_fchownat) {
+        unsigned i=nr==SYS_fchown ? 1 : 2;
+        uint32_t uid=a[i],gid=a[i+1];
+        long error=md_owner_ids(MD_OWNER_CANONICAL,&uid,&gid);
+        if (error) return error;
+        return nr==SYS_fchown ? RAW3(fchown,a[0],uid,gid) : RAW5(fchownat,a[0],a[1],uid,gid,a[4]);
+    }
+    if (nr==SYS_statx) {
+        struct md_statx st;
+        long error=RAW5(statx,a[0],a[1],a[2],a[3],&st);
+        if (!error) error=md_owner_ids(MD_OWNER_VISIBLE,&st.stx_uid,&st.stx_gid);
+        return error ? error : md_write_memory((void *)a[4],&st,sizeof(st));
+    }
+    struct stat st;
+    long error=nr==SYS_fstat ? RAW2(fstat,a[0],&st) : RAW4(newfstatat,a[0],a[1],&st,a[3]);
+    if (!error) error=md_owner_ids(MD_OWNER_VISIBLE,&st.st_uid,&st.st_gid);
+    return error ? error : md_write_memory((void *)a[nr==SYS_fstat ? 1 : 2],&st,sizeof(st));
+}
+
+static long native_effect(const struct md_fs *fs,long nr,const unsigned long a[6]) {
+    if (fs->project_ids && md_file_owner_call(nr)) return projected_metadata(nr,a);
     return md_raw(nr,a[0],a[1],a[2],a[3],a[4],a[5]);
 }
 
 /* The supervisor holds the actual image across this one native operation.
  * No pathname replay and no temporary FD in the caller's table. */
-static long executable_effect(const struct md_proc_path *ref,long nr,unsigned long args[6],unsigned index) {
+static long executable_effect(const struct md_fs *fs,const struct md_proc_path *ref,long nr,unsigned long args[6],unsigned index) {
     if (*ref->tail) return -ENOTDIR;
 #ifdef MD_USE_LIBC
-    (void)nr; (void)args; (void)index; return -ENOTSUP;
+    (void)fs; (void)nr; (void)args; (void)index; return -ENOTSUP;
 #else
     long address=md_adapter_buffer_take();
     if (address<0) return address;
@@ -92,13 +116,13 @@ static long executable_effect(const struct md_proc_path *ref,long nr,unsigned lo
         /* Only an untracked process has a real host proc entry. An error
          * from the following syscall, including EXDEV, is final. */
         if (r!=MD_FS_HOST_PATH) return r;
-        return released<0 ? released : native_effect(nr,args);
+        return released<0 ? released : native_effect(fs,nr,args);
     }
     if (!md_prefix(frame->source,"/proc/") || frame->source[sizeof(frame->source)-1]) r=-EPROTO;
     else if (nr==SYS_truncate) r=-ETXTBSY;
     else {
         args[index]=(uintptr_t)frame->source;
-        r=native_effect(nr,args);
+        r=native_effect(fs,nr,args);
     }
     /* A completed operation cannot be retracted on buffer cleanup. */
     md_adapter_buffer_release();
@@ -109,9 +133,9 @@ static long executable_effect(const struct md_proc_path *ref,long nr,unsigned lo
 static long local_effect(const struct md_fs *fs,long nr,unsigned long args[6],unsigned index,int follow) {
     if (fs->image && follow) {
         struct md_proc_path ref=md_proc_path((const char *)args[index]);
-        if (md_proc_target_kind(&ref)==MD_PROC_EXE) return executable_effect(&ref,nr,args,index);
+        if (md_proc_target_kind(&ref)==MD_PROC_EXE) return executable_effect(fs,&ref,nr,args,index);
     }
-    return native_effect(nr,args);
+    return native_effect(fs,nr,args);
 }
 
 static long open_direct(const struct md_fs *fs, const char *exe, int base, const char *path,
@@ -137,7 +161,7 @@ static long open_direct(const struct md_fs *fs, const char *exe, int base, const
     }
     if (md_proc_control_kind(control)) {
         long result=*image.tail ? -ENOTDIR : md_proc_control_open(&image,flags,0);
-        if (result!=-EXDEV || !md_proc_network_control(control)) return result;
+        if (result!=-EXDEV) return result;
     }
     if (image.kind==MD_PROC_CMDLINE || image.kind==MD_PROC_AUXV)
         return *image.tail ? -ENOTDIR : md_proc_image_open(fs,image.kind,flags);
@@ -222,14 +246,11 @@ long md_file_call(const struct md_fs *fs, const char *exe, long nr, const unsign
         return xattr_extended(fs,exe,nr,a);
     int descriptor=nr==SYS_fstat || nr==SYS_fstatfs || nr==SYS_fchown || nr==SYS_fchmod
         || nr==SYS_getdents64 || nr==SYS_fchdir || (nr==SYS_utimensat && !a[1]);
-    if (nr==SYS_readlinkat || nr==SYS_newfstatat || nr==SYS_statx || nr==SYS_faccessat2 || nr==SYS_fchownat || nr==SYS_fchmodat2) {
-        unsigned index=nr==SYS_statx ? 2 : nr==SYS_fchownat ? 4 : 3;
-        if (nr==SYS_readlinkat || (a[index]&AT_EMPTY_PATH)) {
-            char first;
-            long error=md_read_memory(&first,(void *)a[1],1);
-            if (error<0) return error;
-            descriptor=!first;
-        }
+    if (md_fs_empty_descriptor(nr,a[2],a[3],a[4])) {
+        char first;
+        long error=md_read_memory(&first,(void *)a[1],1);
+        if (error<0) return error;
+        descriptor=!first;
     }
     if (descriptor) {
         long known=md_descriptor_kind((int)a[0]);
@@ -252,7 +273,7 @@ long md_file_call(const struct md_fs *fs, const char *exe, long nr, const unsign
     case SYS_fstat: case SYS_fstatfs: case SYS_getdents64: case SYS_lseek: case SYS_fsetxattr:
     case SYS_fchmod: case SYS_fchown: case SYS_fremovexattr: case SYS_fchdir:
     case SYS_fgetxattr: case SYS_flistxattr:
-        return md_raw(nr,a[0],a[1],a[2],a[3],a[4],a[5]);
+        return native_effect(fs,nr,a);
     case SYS_openat:
         r=md_read_string(second,sizeof(second),(const char *)a[1]);
         return r<0 ? r : open_direct(fs,exe,(int)a[0],second,(int)a[2],(unsigned)a[3],MD_PATH_AT,first);
@@ -267,13 +288,13 @@ long md_file_call(const struct md_fs *fs, const char *exe, long nr, const unsign
             struct md_proc_path ref=md_proc_path(first);
             enum md_proc_kind kind=md_proc_target_kind(&ref);
             if (fs->image && kind==MD_PROC_EXE && !(flags&AT_SYMLINK_NOFOLLOW))
-                return executable_effect(&ref,nr,(unsigned long[6]){a[0],(uintptr_t)first,a[2],a[3],a[4]},1);
+                return executable_effect(fs,&ref,nr,(unsigned long[6]){a[0],(uintptr_t)first,a[2],a[3],a[4]},1);
             if (md_proc_control_kind(kind)) {
                 long result=*ref.tail ? -ENOTDIR : md_proc_control_metadata(&ref,nr,a);
-                if (result!=-EXDEV || !md_proc_network_control(kind)) return result;
+                if (result!=-EXDEV) return result;
             }
         }
-        return r < 0 ? r : md_raw(nr, a[0], (long)first, a[2], a[3], a[4], 0);
+        return r<0 ? r : native_effect(fs,nr,(unsigned long[6]){a[0],(uintptr_t)first,a[2],a[3],a[4]});
     case SYS_mkdirat:
     case SYS_unlinkat:
     case SYS_mknodat:
@@ -342,7 +363,7 @@ long md_file_call(const struct md_fs *fs, const char *exe, long nr, const unsign
         if (r<0) return r;
         ref=md_proc_path(second);
         if (fs->image && md_proc_target_kind(&ref)==MD_PROC_EXE && !*ref.tail)
-            r=executable_effect(&ref,nr,(unsigned long[6]){a[0],(uintptr_t)second,(uintptr_t)first,sizeof(first)},1);
+            r=executable_effect(fs,&ref,nr,(unsigned long[6]){a[0],(uintptr_t)second,(uintptr_t)first,sizeof(first)},1);
         else if ((ref.kind==MD_PROC_FD || ref.kind==MD_PROC_CWD) && !*ref.tail && !ref.ordinary_link)
             r=RAW4(readlinkat,a[0],second,first,sizeof(first));
         else return RAW4(readlinkat,a[0],second,a[2],a[3]);

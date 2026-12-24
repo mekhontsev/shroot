@@ -238,6 +238,23 @@ static void bootstrap_reservation(void) {
     char *resume[]={"/root","/program",NULL};
     assert(!md_bootstrap_arguments(&plan,resume,0,NULL));
     assert(md_bootstrap_arguments(&plan,resume,1,NULL)==-EINVAL);
+    char *host[]={"--host=full","./program","--namespace","other",NULL};
+    assert(!md_bootstrap_arguments(&plan,host,0,NULL));
+    assert(plan.host==MD_HOST_FULL);
+    assert(!plan.namespaced && !plan.root && !plan.cwd && plan.command==host+1);
+    assert(!md_bootstrap_arguments(&plan,host,1,NULL));
+    assert(!plan.root && plan.command[1]==host[2]);
+    host[0]="--host";
+    for (int inherited=0;inherited<=1;++inherited) {
+        assert(!md_bootstrap_arguments(&plan,host,inherited,NULL));
+        assert(plan.host==MD_HOST_NATIVE && !plan.root && !plan.cwd && plan.command==host+1);
+        assert(!strcmp(md_host_option(plan.host),host[0]));
+    }
+    host[2]=NULL;
+    assert(md_bootstrap_arguments(&plan,host,1,NULL)==-EINVAL);
+    assert(md_bootstrap_arguments(&plan,host,0,NULL)==-EINVAL);
+    host[1]=NULL;
+    assert(md_bootstrap_arguments(&plan,host,0,NULL)==-EINVAL);
     bootstrap_segments();
     assert(!bootstrap_layout.segments && !bootstrap_layout.size);
     pid_t child=fork(); assert(child>=0);
@@ -3286,7 +3303,7 @@ static void stopped_path_admission(void) {
     };
     struct md_launch_entry saved=launch_entry;
     for (int host=0;host<=1;++host) for (int base=0;base<=host;++base) {
-        launch_entry=entry_admission(host ? SECCOMP_MODE_FILTER : SECCOMP_MODE_DISABLED,!base);
+        launch_entry=entry_admission(host ? SECCOMP_MODE_FILTER : SECCOMP_MODE_DISABLED,!base,1);
         for (unsigned i=0;i<sizeof(mutations)/sizeof(*mutations);++i) {
             t.execution.request.nr=mutations[i].nr;
             assert(direct_path_operation(&t)==mutations[i].operation);
@@ -3356,18 +3373,20 @@ static void machine_context_admission(void) {
     assert(!md_svc_registry_pool_reserve(r));
     r->pool_count=1; r->pools[0]=(struct md_svc_code_pool){.address=0x3000,.used=8};
     assert(machine_context(&t,&info) && machine_discovery(&t));
-    launch_entry=entry_admission(SECCOMP_MODE_FILTER,0);
+    launch_entry=entry_admission(SECCOMP_MODE_FILTER,1,0);
+    assert(!machine_discovery(&t) && !launch_entry.cooperative && !filter_entry_eligible(&t));
+    launch_entry=entry_admission(SECCOMP_MODE_FILTER,0,1);
     assert(!machine_discovery(&t) && effective_filter(&t) && launch_entry.original_site);
     assert(!entry_needs_policy(&t) && filter_entry_eligible(&t));
     t.seccomp.guest_filter_count=1;
     assert(entry_needs_policy(&t) && !filter_entry_eligible(&t));
     t.seccomp.guest_filter_count=0;
     for (int machine=0;machine<=1;++machine) {
-        launch_entry=entry_admission(-1,machine);
+        launch_entry=entry_admission(-1,machine,1);
         assert(!machine_discovery(&t) && effective_filter(&t) && launch_entry.original_site);
         assert(entry_needs_policy(&t) && !filter_entry_eligible(&t));
     }
-    launch_entry=entry_admission(SECCOMP_MODE_DISABLED,1);
+    launch_entry=entry_admission(SECCOMP_MODE_DISABLED,1,1);
     t.seccomp.notification_continued=1;
     assert(!machine_discovery(&t));
     t.seccomp.notification_continued=0; t.seccomp.admission_policy_valid=1;
@@ -3418,9 +3437,9 @@ static void machine_context_admission(void) {
      * of both launch entry mode and inherited host filtering. */
     t.execution.request.nr=SYS_openat;
     assert(guest_service_gates_bound(&t) && !buffer_result_needs_replay(&t,0));
-    launch_entry=entry_admission(SECCOMP_MODE_DISABLED,0);
+    launch_entry=entry_admission(SECCOMP_MODE_DISABLED,0,1);
     assert(!machine_entry_admitted() && !machine_discovery(&t) && guest_service_gates_bound(&t));
-    launch_entry=entry_admission(-1,1);
+    launch_entry=entry_admission(-1,1,1);
     assert(effective_filter(&t) && guest_service_gates_bound(&t) && !machine_discovery(&t));
     assert(ipc_requires_broker(&t));
     assert(!buffer_result_needs_replay(&t,0));
@@ -3432,9 +3451,9 @@ static void machine_context_admission(void) {
     t.seccomp.guest_filter_count=0;
     assert(effective_filter(&t) && !machine_discovery(&t));
     assert(!ipc_requires_broker(&t));
-    launch_entry=entry_admission(SECCOMP_MODE_FILTER,1);
+    launch_entry=entry_admission(SECCOMP_MODE_FILTER,1,1);
     assert(effective_filter(&t) && machine_discovery(&t) && !guest_service_gates_bound(&t));
-    launch_entry=entry_admission(SECCOMP_MODE_DISABLED,1);
+    launch_entry=entry_admission(SECCOMP_MODE_DISABLED,1,1);
     assert(!effective_filter(&t));
     t.seccomp.guest_filter_count=1;
     t.seccomp.policy=bound;
@@ -3514,7 +3533,7 @@ static void native_alias_routing(void) {
         call.args[0]=17; cookie=MD_INTERCEPT_TASK;
         assert(!machine_native_entry(&t,&call,&cookie) && cookie==MD_INTERCEPT_TASK);
     }
-    call.nr=SYS_getpid; call.args[0]=7; t.process_op.filter=1;
+    call.nr=SYS_getpid; call.args[0]=7; t.process_op.selectors=MD_ROUTE_PID;
     unsigned long cookie=MD_INTERCEPT_TASK;
     assert(machine_native_entry(&t,&call,&cookie)==1 && cookie==MD_INTERCEPT_PROCESS);
     call.nr=SYS_openat; cookie=MD_INTERCEPT_TASK;
@@ -6074,6 +6093,122 @@ static void signal_execution_admission(void) {
     close(fd_ready); fd_ready=saved_fd;
     puts("PASS signal execution checkpoint: interrupted wait, handler acknowledgement and sigreturn retirement");
 }
+static void host_view_transitions(void) {
+    enum md_file_scope saved=abi.files;
+    struct thread t={.ready=1,.entered=1,.phase=IDLE};
+    struct seccomp_data call={.nr=SYS_clone,.instruction_pointer=0x4010000004};
+    abi.files=MD_FILES_HOST;
+    call.args[0]=SIGCHLD;
+    assert(!host_view_change(&t,&call));
+    call.args[0]|=CLONE_FILES|CLONE_VM;
+    assert(!host_view_change(&t,&call));
+    call.args[0]|=CLONE_FS;
+    assert(host_view_change(&t,&call));
+    call.nr=SYS_unshare;
+    call.args[0]=CLONE_FS;
+    assert(!host_view_change(&t,&call));
+    call.args[0]=CLONE_NEWUSER;
+    assert(host_view_change(&t,&call));
+    call.nr=SYS_seccomp;
+    call.args[0]=SECCOMP_GET_ACTION_AVAIL;
+    assert(!host_view_change(&t,&call));
+    call.args[0]=SECCOMP_SET_MODE_FILTER;
+    assert(host_view_change(&t,&call));
+    const int changes[]={SYS_setresuid,SYS_setgid,SYS_setns,SYS_chroot,SYS_landlock_restrict_self};
+    for (unsigned i=0;i<sizeof(changes)/sizeof(*changes);++i) {
+        call.nr=changes[i];
+        abi.files=MD_FILES_HOST;
+        t.process_op.selectors=MD_ROUTE_PID;
+        assert(host_view_change(&t,&call));
+        t.process_op.selectors|=MD_ROUTE_HOST_VIEW;
+        assert(!host_view_change(&t,&call));
+        t.process_op.selectors=0;
+        abi.files=MD_FILES_DIRECTORY;
+        assert(!host_view_change(&t,&call));
+    }
+    abi.files=saved;
+}
+static void host_file_admission(void) {
+    struct thread t={.pid=getpid(),.tgid=getpid(),.resources.files=md_fd_origins_new()};
+    assert(t.resources.files);
+    enum md_file_scope saved=abi.files;
+    abi.files=MD_FILES_HOST;
+    struct seccomp_data change={.nr=SYS_renameat2,.args={AT_FDCWD,(uintptr_t)"a",AT_FDCWD,(uintptr_t)"b"}};
+    assert(host_file_request(&t,&change));
+    abi.files=MD_FILES_DIRECTORY;
+    assert(!host_file_request(&t,&change));
+    abi.files=MD_FILES_NAMESPACE;
+    assert(!host_file_request(&t,&change));
+    abi.files=MD_FILES_HOST;
+    change.args[4]=RENAME_NOREPLACE|RENAME_EXCHANGE;
+    assert(!host_file_request(&t,&change));
+    change.nr=SYS_linkat;
+    change.args[1]=(uintptr_t)"/proc/self/exe";
+    change.args[4]=0;
+    assert(host_file_request(&t,&change));
+    change.args[4]=AT_SYMLINK_FOLLOW;
+    assert(!host_file_request(&t,&change));
+    change.nr=SYS_utimensat;
+    change.args[3]=0;
+    assert(!host_file_request(&t,&change));
+    change.args[1]=(uintptr_t)"a";
+    assert(host_file_request(&t,&change));
+    change.nr=SYS_fchownat;
+    change.args[4]=0;
+    assert(host_file_request(&t,&change));
+    t.identity.user_namespace=md_user_namespace_new(NULL,1234,1234,0,UINT64_MAX);
+    assert(t.identity.user_namespace && !host_file_request(&t,&change));
+    md_user_namespace_release(t.identity.user_namespace);
+    t.identity.user_namespace=NULL;
+    struct seccomp_data link={.nr=SYS_readlinkat,.args={AT_FDCWD,(uintptr_t)"/proc/self/fd/5"}};
+    struct seccomp_data statfs_call={.nr=SYS_fstatfs,.args={5}};
+    struct seccomp_data empty={.nr=SYS_newfstatat,.args={5,(uintptr_t)"",0,AT_EMPTY_PATH}};
+    struct seccomp_data extended={.nr=SYS_statx,.args={5,(uintptr_t)"",AT_EMPTY_PATH,STATX_BASIC_STATS}};
+    struct seccomp_data times={.nr=SYS_utimensat,.args={5,0}};
+    assert(host_file_request(&t,&empty) && host_file_request(&t,&extended) && host_file_request(&t,&times));
+    empty.args[3]=0;
+    assert(!host_file_request(&t,&empty));
+    empty.args[3]=AT_EMPTY_PATH;
+    extended.args[2]|=AT_STATX_SYNC_TYPE;
+    assert(!host_file_request(&t,&extended));
+    extended.args[2]=AT_EMPTY_PATH;
+    assert(host_file_request(&t,&link) && host_file_request(&t,&statfs_call));
+    struct md_fs_anchor *origin=NULL;
+    struct md_fs_result result={.fd=memfd_create("host-file",MFD_CLOEXEC)};
+    assert(result.fd>=0);
+    md_view_capture(&(struct md_filesystem){0},NULL,NULL,&result,&(struct md_fs_output){.origin=&origin});
+    assert(!result.error && origin && !close(result.fd));
+    struct md_fd_origin_update update;
+    assert(!md_fd_origins_prepare(t.resources.files,origin,FD_CLOEXEC,&update));
+    md_fd_origins_finish(&update,5);
+    md_fs_anchor_release(origin);
+    assert(!host_file_request(&t,&link) && !host_file_request(&t,&statfs_call));
+    assert(!host_file_request(&t,&empty) && !host_file_request(&t,&extended) && !host_file_request(&t,&times));
+    assert(!md_fd_origins_close_range(t.resources.files,5,5,0));
+    assert(host_file_request(&t,&link) && host_file_request(&t,&statfs_call));
+    struct md_fd_origins *shared=md_fd_origins_fork(t.resources.files,1);
+    assert(shared && !host_file_request(&t,&link) && !host_file_request(&t,&statfs_call));
+    assert(!host_file_request(&t,&empty) && !host_file_request(&t,&extended) && !host_file_request(&t,&times));
+    md_fd_origins_release(shared);
+    assert(host_file_request(&t,&link));
+    link.args[1]=(uintptr_t)"/proc/self/fd/5/file";
+    assert(!host_file_request(&t,&link));
+    link.args[1]=(uintptr_t)"/proc/self/cwd";
+    assert(host_file_request(&t,&link));
+    link.args[1]=(uintptr_t)"/proc/self/exe";
+    assert(!host_file_request(&t,&link));
+    link.args[1]=(uintptr_t)"";
+    assert(!host_file_request(&t,&link));
+    link.args[1]=0;
+    assert(!host_file_request(&t,&link));
+    t.resources.fs=md_domain_new();
+    assert(t.resources.fs && !md_domain_restrict(t.resources.fs,t.pid,"/proc/self/fd"));
+    assert(!host_file_request(&t,&change));
+    md_domain_release(t.resources.fs);
+    abi.files=saved;
+    md_fd_origins_release(t.resources.files);
+    puts("PASS host file admission: image identity, descriptor publication and retirement");
+}
 static void fd_native_admission(void) {
     assert(!debugger);
     debugger=md_debugger_create(&(struct md_debugger_host){0}); assert(debugger);
@@ -6094,6 +6229,20 @@ static void fd_native_admission(void) {
     struct md_fd_order held={0};
     assert(md_fd_order_begin(t.resources.files,&held,NULL)==1 && !md_fd_order_start(&held));
     assert(!fd_native_classify(&t,&call,MD_INTERCEPT_PROC));
+    assert(!md_fd_order_complete(&held));
+    /* A selector on a retired slot still fires on its next native file.
+     * No worker owns that IO and a negative probe must not poison fstat. */
+    int next=memfd_create("slot-reuse",MFD_CLOEXEC);
+    assert(next>=0 && !filesystem && dup3(next,fd,O_CLOEXEC)==fd);
+    close(next);
+    assert(!md_fd_origins_close_range(t.resources.files,fd,fd,0));
+    assert(fd_native_classify(&t,&call,MD_INTERCEPT_PROC)==1);
+    assert(md_fd_origins_untracked(t.resources.files,fd));
+    call.nr=SYS_read;
+    assert(fd_native_classify(&t,&call,MD_INTERCEPT_WATCH)==1);
+    assert(md_fd_origins_untracked(t.resources.files,fd));
+    assert(md_fd_order_begin(t.resources.files,&held,NULL)==1 && !md_fd_order_start(&held));
+    assert(!md_fd_origins_native_io(&held,t.pid,fd,NULL));
     assert(!md_fd_order_complete(&held));
     close(fd); md_fd_origins_release(t.resources.files);
     md_debugger_destroy(debugger); debugger=NULL;
@@ -11053,7 +11202,7 @@ static void checkpoint_admission(void) {
     assert(!md_seccomp_policy_bind_entry(parent,resident ? image : 0,gates,FILTER_SERVICE_GATES));
     t.execution.request.nr=SYS_openat;
     for (unsigned host=0;host<2;++host) {
-        launch_entry=entry_admission(host ? SECCOMP_MODE_FILTER : SECCOMP_MODE_DISABLED,1);
+        launch_entry=entry_admission(host ? SECCOMP_MODE_FILTER : SECCOMP_MODE_DISABLED,1,1);
         t.signals.host=host; assert(!checkpoint_restricted(t.pid));
         assert(!buffer_result_needs_replay(&t,0));
     }
@@ -11752,6 +11901,7 @@ static void native_scalar_selection(void) {
         struct seccomp_data calls[]={
             {.nr=SYS_prctl,.args={PR_GET_NAME|high}},
             {.nr=SYS_prctl,.args={PR_SET_NAME|high}},
+            {.nr=SYS_prctl,.args={MD_PR_SET_VMA|high}},
             {.nr=SYS_prlimit64,.args={high,RLIMIT_STACK}},
             {.nr=SYS_fcntl,.args={17,F_GETFL|high}},
             {.nr=SYS_fcntl,.args={17,F_SETFL|high}},
@@ -12848,7 +12998,7 @@ static void signal_sender_credentials(void) {
 }
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IOLBF,0);
-    launch_entry=entry_admission(SECCOMP_MODE_DISABLED,1);
+    launch_entry=entry_admission(SECCOMP_MODE_DISABLED,1,1);
     native_uid=getuid();
     md_page_size=(size_t)sysconf(_SC_PAGESIZE);
     if (argc==3 && !strcmp(argv[1],"--case")) {
@@ -13045,6 +13195,8 @@ int main(int argc,char **argv) {
     receive_layouts();
     native_capture();
     duplicate_retirement_order();
+    host_view_transitions();
+    host_file_admission();
     fd_native_admission();
     fd_native_retirement();
     scalar_activation_order();

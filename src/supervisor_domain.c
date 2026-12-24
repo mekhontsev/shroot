@@ -7,10 +7,13 @@
 #include "fd_object.h"
 #include "fd_origins.h"
 #include "filesystem_ioctl.h"
+#include "fs_path_call.h"
+#include "fs_syscall_strings.h"
 #include "fs_worker.h"
 #include "guest_domain.h"
 #include "guest_execution.h"
 #include "guest_identity.h"
+#include "identity_call.h"
 #include "interception.h"
 #include "interception_buffers.h"
 #include "ipc_pid.h"
@@ -19,6 +22,8 @@
 #include "namespace_broker.h"
 #include "network_endpoint.h"
 #include "network_namespace.h"
+#include "owner_ids.h"
+#include "proc_paths.h"
 #include "pid_calls.h"
 #include "pid_namespace.h"
 #include "resource_order.h"
@@ -31,6 +36,7 @@
 #include "supervisor_execution.h"
 #include "supervisor_fs.h"
 #include "supervisor_internal.h"
+#include "supervisor_proc.h"
 #include "supervisor_seccomp.h"
 #include "supervisor_task.h"
 #include "supervisor_transfer.h"
@@ -40,6 +46,80 @@
 static int guest_root_path(struct thread *t, long nr);
 static int domain_path_apply(struct thread *t, long nr, const char *path);
 static void domain_path_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r);
+
+int plain_host_view(const struct thread *t) {
+    return abi.files==MD_FILES_HOST && !(t->process_op.selectors&MD_ROUTE_HOST_VIEW);
+}
+
+/* While direct, the task owns a private, unchanged native view. Arm the
+ * group before making that view mutable by a peer or a guest policy. For
+ * clone3 the application arguments are only authoritative after capture. */
+int host_view_change(const struct thread *t,const struct seccomp_data *call) {
+    if (!plain_host_view(t) || t->phase!=IDLE || !t->entered || !t->ready
+            || call->instruction_pointer==RAW_GATE || call->instruction_pointer==abi.task_return) return 0;
+    unsigned long flags=call->args[0];
+    switch (call->nr) {
+    case SYS_clone: return md_clone_needs_view(flags);
+    case SYS_unshare: return !!(flags&CLONE_NEWUSER);
+    case SYS_setns: case SYS_chroot: case SYS_landlock_restrict_self: return 1;
+    default: return md_identity_scalar_update(call->nr)
+            || md_seccomp_filter_call(call->nr,flags,call->args[1]);
+    }
+}
+
+/* Both notification and trace admission may leave a host operation at
+ * its original syscall. Never infer that from an absent worker: directory
+ * roots also have none, and a shared root can change between calls. */
+int host_file_request(const struct thread *t,const struct seccomp_data *call) {
+    if (abi.files!=MD_FILES_HOST || md_domain_restricted(t->resources.fs)
+            || md_domain_scoped(t->resources.fs) || t->resources.landlock) return 0;
+    if (t->identity.user_namespace && md_file_owner_call(call->nr)) return 0;
+    if (!md_fs_name_flags_valid(call->nr,call->args[2],call->args[4])) return 0;
+    switch (call->nr) {
+    /* Directory entries themselves never follow the final image link.
+     * The kernel reads both names and performs the mutation exactly once. */
+#define ENTRY(name) case SYS_##name:
+    MD_FILE_ENTRY_CALLS(ENTRY)
+#undef ENTRY
+        return 1;
+    case SYS_linkat:
+        if (!(call->args[4]&AT_SYMLINK_FOLLOW)) return 1;
+        break;
+    case SYS_fstat: case SYS_fstatfs: case SYS_fgetxattr: case SYS_flistxattr: case SYS_getdents64:
+    case SYS_fsetxattr: case SYS_fremovexattr: case SYS_fchmod: case SYS_fchown:
+    case SYS_fsync: case SYS_fdatasync: case SYS_syncfs: case SYS_lseek:
+        return md_fd_origins_untracked(t->resources.files,(int)call->args[0]);
+    case SYS_utimensat:
+        if (!call->args[1]) return md_fd_origins_untracked(t->resources.files,(int)call->args[0]);
+        break;
+    case SYS_openat: case SYS_newfstatat: case SYS_statx: case SYS_readlinkat:
+    case SYS_faccessat: case SYS_faccessat2: case SYS_statfs:
+    case SYS_getxattr: case SYS_lgetxattr: case SYS_listxattr: case SYS_llistxattr:
+    case SYS_setxattr: case SYS_removexattr: case SYS_fchmodat: case SYS_fchownat:
+    case SYS_truncate:
+        break;
+    default: return 0;
+    }
+    /* A descriptor operand needs the same ownership proof as fstat.
+     * Following a proc link may instead need the retained image. */
+    unsigned path_arg=md_fs_syscall_strings(call->nr)&7;
+    char path[PATH_MAX];
+    if (!path_arg || read_string(t->pid,call->args[path_arg-1],path,sizeof(path))) return 0;
+    if (!*path) {
+        if ((call->nr==SYS_newfstatat || call->nr==SYS_statx)
+                && md_fs_stat_flags(call->nr,call->args[2],call->args[3])<0) return 0;
+        return md_fs_empty_descriptor(call->nr,call->args[2],call->args[3],call->args[4])
+            && md_fd_origins_untracked(t->resources.files,(int)call->args[0]);
+    }
+    struct md_proc_path ref=md_proc_path_for(path,t->pid,t->tgid);
+    if (ref.kind==MD_PROC_NONE) return 1;
+    if (proc_native_view(ref.process,md_proc_target_kind(&ref))) return 1;
+    /* These local links need no guest-root translation. A foreign table,
+     * a controlled descriptor or a lookup through the link is different. */
+    if (call->nr!=SYS_readlinkat || !ref.tail || *ref.tail) return 0;
+    return ref.kind==MD_PROC_CWD || (ref.kind==MD_PROC_FD
+        && md_fd_origins_untracked(t->resources.files,ref.descriptor));
+}
 
 static int guest_root_path(struct thread *t, long nr) {
     return nr == SYS_chroot && t->endpoint[0] && !md_domain_restricted(t->resources.fs);
@@ -129,11 +209,11 @@ void setns_complete(struct thread *t,int error) {
 static void setns_filter_begin(struct thread *t) {
     if (entry_require_stop(t,MD_CONTEXT_POLICY,0,setns_filter_begin)) return;
     struct user_pt_regs continuation;
-    if (registers(t->pid,&continuation)) pid_filter_begin(t,&continuation,setns_prepared);
+    if (registers(t->pid,&continuation)) process_filter_begin(t,MD_ROUTE_PID,&continuation,setns_prepared);
 }
 
 void setns_prepared(struct thread *t,long error) {
-    if (!error && t->resource_change.pid_children_pending && !t->process_op.filter) {
+    if (!error && t->resource_change.pid_children_pending && !(t->process_op.selectors&MD_ROUTE_PID)) {
         setns_filter_begin(t);
         return;
     }
@@ -283,10 +363,10 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
          * request against its restricted root. Kernel filters still apply. */
         resume(t->pid,0); return 1;
     }
-    if (t->phase==IDLE && !t->process_op.filter
+    if (abi.files!=MD_FILES_NATIVE && t->phase==IDLE && !(t->process_op.selectors&MD_ROUTE_PID)
             && ((nr==SYS_clone || nr==SYS_unshare) && (call->args[0]&CLONE_NEWPID))) {
         if (entry_context(t,MD_CONTEXT_BIRTH)) return 1;
-        t->process_op.preflight=1;
+        t->process_op.preflight=MD_ROUTE_PID;
         execution_begin(t,call,r,"pid-filter-mask");
         return 1;
     }
@@ -349,6 +429,12 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
         if (nr==SYS_clone3) {
             struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
             flags=((struct clone_args *)span.data)->flags;
+        }
+        if (abi.files==MD_FILES_NATIVE && md_resources_namespace_flags(flags)) {
+            return_value(t,r,-EOPNOTSUPP); return 1;
+        }
+        if (plain_host_view(t) && md_clone_needs_view(flags)) {
+            return_value(t,r,-EPROTO); return 1;
         }
         if ((flags&CLONE_PARENT) && md_pid_identity_number(t->resources.pid_group,
                 md_pid_identity_namespace(t->resources.pid))==1) {

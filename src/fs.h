@@ -2,6 +2,7 @@
 #define MD_FS_H
 #include <linux/limits.h>
 #include "proc_paths.h"
+#include "launch_options.h"
 struct md_process_image;
 struct md_socket_routes;
 struct md_fs {
@@ -9,7 +10,8 @@ struct md_fs {
     char endpoint[108];
     const struct md_process_image *image;
     const struct md_socket_routes *connections;
-    int managed_paths;
+    int managed_paths, project_ids;
+    enum md_host_mode host_files;
 };
 static inline int md_fs_host_path(const struct md_fs *fs, const char *path) {
     return !fs->managed_paths && md_host_path(path);

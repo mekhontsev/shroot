@@ -183,10 +183,10 @@ pid_t md_task_wait_ready(struct md_task_wait *w, int *status, struct rusage *usa
     if (pending) return pending;
     if (w->drained) return 0;
     if (w->guarded) return guarded_ready(w,status,usage);
-    /* Small trees cost less to scan once than to query several sleeping TIDs.
-     * Collect before resuming anyone: a hot child cannot take the list head
-     * again while an older stop is waiting. Untracked births are retained too. */
-    if (w->members>1 && w->members<=4) return collect(w,status,usage,4);
+    /* One general query also sees births not yet in the ring. With a single
+     * member a directed miss would only force that same query. With peers,
+     * collect before a resumed hot child can take the list head again. */
+    if (w->members && w->members<=4) return collect(w,status,usage,w->members==1 ? 1 : 4);
     /* A completely drained burst proves that collection reached every ready
      * child before any resumed. Reuse batching while that remains productive;
      * a full batch restores round-robin discovery, and a sparse one restores
@@ -204,7 +204,7 @@ pid_t md_task_wait_ready(struct md_task_wait *w, int *status, struct rusage *usa
      * waits can starve an unnotified stop behind perpetually hot children.
      * Advance round-robin on two of every three discovery passes. This bounds
      * unnotified stops independently of lossy hints while amortizing idle probes.
-     * A single tracee keeps the original fast path; no full task scan occurs. */
+     * The cursor never requires a full task scan. */
     if (w->cursor && w->cursor->next!=w->cursor && w->directed<directed_budget
             && w->fair_phase<2) {
         ++w->fair_phase;

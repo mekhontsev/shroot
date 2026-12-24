@@ -723,7 +723,7 @@ static int host_policy_deliver(struct thread *t,struct user_pt_regs *regs,const 
     return 0;
 }
 
-uint32_t host_policy_interception(const struct seccomp_data *call) {
+uint32_t host_policy_interception(const struct thread *t,const struct seccomp_data *call) {
     if (call->arch!=AUDIT_ARCH_AARCH64) return SECCOMP_RET_ALLOW;
     if (call->nr<0) return SECCOMP_RET_ERRNO|ENOSYS;
     if (call->nr==SYS_set_robust_list || call->nr==SYS_get_robust_list)
@@ -743,9 +743,9 @@ uint32_t host_policy_interception(const struct seccomp_data *call) {
      * interception policy, not a second list of adapter-supported syscalls.
      * Native calls remain denied; guest policy was evaluated before entry. */
     const struct md_interception_routes *routes=interception_routes();
-    if (md_seccomp_cache_allows(&routes->base_allow,call)) return SECCOMP_RET_ALLOW;
-    struct sock_fprog program={routes->base.count,(struct sock_filter *)routes->base.code}; uint32_t decision;
-    CHECK(!md_seccomp_program_eval(&program,call,&decision));
+    uint32_t decision;
+    CHECK(!md_interception_routes_eval(routes,&(struct md_fd_selector_view){0},
+        t->process_op.selectors&MD_ROUTE_HOST_VIEW,call,&decision));
     unsigned action=decision&SECCOMP_RET_ACTION_FULL;
     unsigned cookie=decision&SECCOMP_RET_DATA;
     /* Only the timespec ABI has a complete implementation using older
@@ -759,7 +759,7 @@ uint32_t host_policy_interception(const struct seccomp_data *call) {
 }
 
 static int host_policy_dispatch(struct thread *t,struct user_pt_regs *regs,const struct seccomp_data *call) {
-    uint32_t decision=host_policy_interception(call);
+    uint32_t decision=host_policy_interception(t,call);
     unsigned action=decision&SECCOMP_RET_ACTION_FULL;
     if (action==SECCOMP_RET_ALLOW) return 0;
     /* The kernel syscall exit preceded this SIGSYS. Publish the logical exit
@@ -777,9 +777,10 @@ static int host_policy_dispatch(struct thread *t,struct user_pt_regs *regs,const
     if (robust_call(t,call,regs,MD_TASK_CALL_USER)) return 1;
     /* No syscall entry remains here. Capture the guest request normally,
      * then use the baseline birth ABI at its own kernel admission point. */
-    if (call->nr==SYS_clone3) t->process_op.legacy_birth=1;
+    if (host_view_change(t,call)) t->process_op.preflight=MD_ROUTE_HOST_VIEW;
+    else if (call->nr==SYS_clone3) t->process_op.legacy_birth=1;
     else if (identity_call(t,call,regs,cookie) || domain_call(t,call,regs,cookie)) return 1;
-    if (cookie!=MD_INTERCEPT_DISPATCH) return 0;
+    if (!t->process_op.preflight && cookie!=MD_INTERCEPT_DISPATCH) return 0;
     if (call->nr==SYS_shmdt) { memory_begin(t,call,regs,MEMORY_DETACH); return 1; }
     if (save_signal_mask(t,&t->execution.mask,"host-policy-dispatch-mask") && shield(t)) dispatch_with_stack(t);
     return 1;
@@ -1372,7 +1373,7 @@ static const struct md_interception_routes *interception_routes(void) {
 uint32_t interception_decision(struct thread *t,const struct seccomp_data *call) {
     struct md_fd_selector_view view;
     md_fd_selector_export(t->descriptors.selector,&view);
-    unsigned flags=(t->process_op.filter ? MD_ROUTE_PID : 0)|(t->signals.host ? MD_ROUTE_SIGNALS : 0);
+    unsigned flags=t->process_op.selectors|(t->signals.host ? MD_ROUTE_SIGNALS : 0);
     uint32_t decision;
     CHECK(!md_interception_routes_eval(interception_routes(),&view,flags,call,&decision));
     return decision;

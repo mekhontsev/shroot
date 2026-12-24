@@ -21,11 +21,84 @@ The bootstrap publishes a private, size-checked ABI containing its gate addresse
 at an explicit readiness stop. The supervisor reads it before resuming the guest;
 exec republishes the same immutable bundle's ABI. No generated address header,
 Java class name or environment-variable switch selects an implementation.
-The bootstrap also publishes the internal [cooperative entry](cooperative-entry.md)
-used by lazy SVC rewriting in unmodified programs. It reuses the same worker and
-execution context. Unsupported sites and calls without admitted application
+Launches with a shared entry service also publish the internal
+[cooperative entry](cooperative-entry.md) used by lazy SVC rewriting in
+unmodified programs. Channel availability is fixed at launch; permission to
+register a caller can change as its policy changes. An image without a channel
+uses Base, omits the private auxiliary vector entry and builds no channel routes.
+Unsupported sites and calls without admitted application
 policy retain Base admission. Compatible filtered calls can use the cooperative
 entry with their original number, arguments and instruction pointer.
+
+Both host launch modes keep the caller's paths and working directory across
+exec. They share the supervisor, birth tracking, interpreter resolution and
+the transfer of pinned images to the replacement bootstrap.
+
+`exec --host` admits application `clone`, `clone3`, `execve`
+and `execveat` through that protocol. Private bootstrap and transfer
+operations retain their service sites. Ordinary calls, including file IO,
+credential reads, signals and application filters, go to the kernel.
+Consequently proc describes the actual bootstrap. There is no virtual
+listener or debugger in this mode. Clone requests for guest namespaces,
+explicit TIDs or cgroup placement are unsupported. Use `--host=full` for nesting
+or for operations requiring a virtual process view.
+
+`exec --host=full` uses the same task, descriptor and process-image owners as
+directory and namespace launches. With the initial private host view, the
+kernel handles scalar UID/GID reads and directory-entry changes that cannot
+follow the final image link without stopping for a Shroot decision. A private
+fork inherits that eligibility. Operations such as open and stat can refer to
+the process image on their very first call and still require admission.
+
+Before sharing the filesystem context, forming a thread group, entering a user
+namespace, joining namespaces, changing scalar credentials or restricting the
+view (chroot, Landlock or application filters), the task installs a group
+selector for those direct calls. It precedes sharing because a different
+thread group can change the shared root. Clone3 uses the already captured
+arguments. Installation failure prevents the transition. The selector survives
+fork and exec, even if the triggering request subsequently fails. It is
+independent of PID namespace selection. Once selected, ordinary host lookups
+and directory-entry mutations can still continue in the calling task after
+admission. Notification and trace entry share this decision.
+Process images, controlled descriptors, restricted views and ambiguous lookups
+retain their adapters. Untracked descriptor metadata, including an empty-path
+lookup, requires a stopped sole owner and no pending slot publication.
+Ordinary non-replacing host mappings need neither guest mount lookup nor a
+retained file for later protection repair. Provider selectors and mapping
+replacement still apply. This file view does not imply unmediated execution.
+Its initial capability snapshot comes from the launcher, not a synthetic root
+identity. Inherited namespace proc views stay kernel-owned, including access
+failures. Resource publication switches only the namespaces successfully
+replaced by a guest operation; fork preserves this ownership and a pending PID
+namespace does not change the caller's current PID namespace. Namespace lookup
+borrows one selected resource, while opened handles and pending joins retain it.
+A missing logical mount tree is not an initial namespace object.
+
+Without a logical user namespace, host file owners and UNIX socket credentials
+stay native. Scalar identity reads can keep the kernel result only while the
+requested ID still matches the native launch identity. Once a task enters a
+user namespace, the identity owner projects kernel file
+metadata, peer IDs, supplementary groups and received credentials through the
+observer's current maps. A retained file or a message queued before unshare
+does not freeze the receiver's view. Proc and tracked descriptor metadata
+already carry that view and must not be translated twice. For ownership
+changes and explicit sender credentials the adapter translates the requested
+IDs back before the native call. The kernel still checks the caller's actual
+authority. Kernel rights can travel alongside credentials without a store
+worker; only managed identity and descriptor tokens need that worker.
+
+Host-file cmdline and auxv snapshots use the supervisor's launch environment,
+not the calling task's current directory or the environment of a later exec.
+The writer needs a usable absolute temporary directory: `TMPDIR`, then
+`XDG_RUNTIME_DIR`, `XDG_CACHE_HOME` or the platform default. Only path
+failures try another location. The exposed descriptor is reopened read-only
+or as O_PATH. Directory and store launches retain their own backing.
+
+With unmodified host paths the kernel resolves UNIX socket addresses in the
+calling task, including pathname bind failures and abstract addresses.
+A blocking receive that needs no ancillary data translation still uses the
+interruptible socket path; it must not block inside a shielded adapter.
+
 The task-affine C executor and operation retirement are separate from register
 encoding and resumption. Admitted calls enter this executor through the shared
 channel; its internal buffer, descriptor and IPC controls retain their existing
@@ -99,8 +172,9 @@ The kernel's saved vector still describes the bootstrap, so `PR_GET_AUXV`
 and `/proc/self/auxv` both read the saved guest image; multicall programs
 therefore see the guest invocation in `AT_EXECFN`. Proc ends at `AT_NULL`.
 An image publishes its own ABI keys exactly once. Inherited keys with the
-same type do not precede the new value, and `AT_EXECFD` is present only
-when this image hands a descriptor to its interpreter.
+same type do not precede the new value. Neither `AT_EXECFD` nor
+`MD_AT_COOPERATIVE` survives an image transition: the new image must
+supply its own interpreter descriptor or cooperative channel, if any.
 The prctl returns the saved table's capacity (at least 25 AArch64 pairs),
 copying at most the requested bytes and zero-filling any copied unused slots.
 Neither reading it nor querying its size requires host prctl support.
@@ -196,8 +270,11 @@ With the all-FD selector active, ordinary regular-file and anonymous-pipe IO use
 one classifier for Base and resident entry. Base reads the real number and
 arguments from `PTRACE_GET_SYSCALL_INFO`, not the filter cookie; resident entry
 supplies its admitted logical call. Admission requires a running file-table
-turn, sole task ownership and explicit native-data provenance. Unknown,
-provider-backed, provisional and uncertain FDs, shared tables and debugger
+turn and sole task ownership. With a filesystem worker, native data needs
+positive evidence because providers can exist outside the table. Without
+one, an unmarked, untracked slot suffices for data IO: a selector surviving
+close does not give the previous object ownership of the reused number.
+Provider-backed, provisional and uncertain FDs, shared tables and debugger
 execution retain their owners. The table turn ends before potentially blocking
 IO. Base resumes the untouched kernel call. A filtered blocking call retains
 a syscall-exit observer when another thread could synchronize policy (TSYNC)
@@ -336,8 +413,11 @@ A sequence owner can collect a completed noninterruptible native effect while
 retaining its shielded borrowed exit. Further effects reuse that custody; the
 original registers, signal mask and syscall boundary are restored once, before
 releasing admission, lending the task or returning to the application. A collected
-result cannot resume the task directly. Interruptible effects and original
-restart recovery retain full restoration. Typed syscall-info observations supply
+result cannot resume the task directly. When the owner consumes the original
+entry, a completed replacement can supply its exit directly if it preserved
+both the latched syscall number and original first argument. All visible
+registers and the signal mask are still restored. Interruptible effects and
+original restart recovery retain full restoration. Typed syscall-info observations supply
 entry arguments, PC and exit results; full register reads are reserved for actual
 register mutation or context recovery. Signal control uses this same sequence
 owner, including protected-copy fallback and consumed notification entries.
@@ -362,8 +442,9 @@ recently stopped TIDs (including alternating caller/helper checkpoints). These
 queries share a budget of 64, or the population above 64 members, capped at 1024.
 This amortizes both idle probes and the kernel's full child-list scan without
 removing their discovery bounds. General collection resets the probe cadence.
-A single live tracee keeps the hint/MRU fast path with an eight-query budget;
-trees of two to four members collect up to four statuses directly.
+A single live tracee uses one general wait, which also sees a newborn before
+registration and proves an empty queue without a second query. Trees of two
+to four members collect up to four statuses directly.
 The bounded round-robin is necessary:
 `wait4(-1)` can repeatedly select hot children at the head of the kernel list,
 even with frequent general waits, while a coalesced signal loses another TID.

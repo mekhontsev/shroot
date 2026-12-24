@@ -71,8 +71,6 @@
 #include <stdlib.h>
 #include <sys/ioctl.h>
 static struct proc_owner proc_selected_owner(pid_t pid,struct thread *t);
-static int proc_node_stat(struct proc_owner target, enum md_proc_file_kind kind,
-        struct md_proc_file_node *node, struct stat *value);
 static void proc_metadata_value(struct md_proc_metadata_result *out,const struct stat *st,
         const struct md_proc_file *file);
 static struct md_control_file proc_control_view(struct thread *t,enum md_proc_kind kind,
@@ -227,15 +225,26 @@ struct proc_owner proc_owner(pid_t pid) {
     return proc_selected_owner(pid,find_thread(pid));
 }
 
+int proc_native_view(pid_t process,enum md_proc_kind kind) {
+    struct thread *target=find_thread(process);
+    if (!target || !target->born) return 0;
+    const struct md_task_resources *r=&target->resources;
+    if (kind>=MD_PROC_NS_USER && kind<=MD_PROC_NS_CGROUP)
+        return md_namespace_native((enum md_namespace_kind)(kind-MD_PROC_NS_USER),r);
+    if (kind>=MD_PROC_UID_MAP && kind<=MD_PROC_SETGROUPS) return md_namespace_native(MD_NAMESPACE_USER,r);
+    if (kind==MD_PROC_CGROUP) return md_namespace_native(MD_NAMESPACE_CGROUP,r);
+    if (kind==MD_PROC_MOUNTS || kind==MD_PROC_MOUNTINFO) return md_namespace_native(MD_NAMESPACE_MOUNT,r);
+    /* Unimplemented namespace kinds are not synthetic guest handles. */
+    return kind==MD_PROC_NS_UNSUPPORTED && abi.files==MD_FILES_HOST;
+}
+
 static int proc_node_stat(struct proc_owner target, enum md_proc_file_kind kind,
-        struct md_proc_file_node *node, struct stat *value) {
+        struct md_proc_file_node *node, struct stat *value,struct md_namespace_reference *ref) {
     if (md_proc_file_namespace(kind)) {
-        if (!target.resources || (kind==MD_PROC_FILE_NS_PID_CHILDREN
-                && !md_pid_namespace_initialized(target.resources->pid_children)))
-            return -ENOENT;
-        struct md_namespace_reference ref=md_namespace_reference_capture(
-            (enum md_namespace_kind)(kind-MD_PROC_FILE_NS_USER),target.resources,target.identity->user_namespace);
-        md_namespace_reference_stat(&ref,value); md_namespace_reference_release(&ref);
+        int error=md_namespace_borrow((enum md_namespace_kind)(kind-MD_PROC_FILE_NS_USER),
+            target.resources,target.identity->user_namespace,ref);
+        if (error) return error;
+        md_namespace_reference_stat(ref,value);
         *node=(struct md_proc_file_node){.device=value->st_dev,.inode=value->st_ino,.process=target.pid}; return 0;
     }
     if (md_proc_file_sysctl(kind)) {
@@ -272,6 +281,7 @@ static struct md_control_file proc_control_view(struct thread *t,enum md_proc_ki
 
 static int proc_node_metadata(struct thread *t, const struct md_proc_metadata_request *q, struct md_proc_metadata_result *out) {
     *out=(struct md_proc_metadata_result){0};
+    if (proc_native_view(q->process,q->kind)) return -EXDEV;
     struct stat st={0}, *value=&st;
     if (md_proc_network_control(q->kind) || q->kind==MD_PROC_MAX_USER_NAMESPACES || md_proc_catalogue(q->kind)) {
         if (!memchr(q->interface,0,sizeof(q->interface))) return -EINVAL;
@@ -345,7 +355,7 @@ static int proc_node_metadata(struct thread *t, const struct md_proc_metadata_re
     if (namespace && file) md_namespace_reference_stat(md_proc_file_namespace_reference(file),value);
     else if (namespace && !q->nofollow && target.pid!=t->pid && !proc_allowed(t->pid,target.pid)) error=-EACCES;
     else if (!namespace && !sysctl && file) error=md_proc_file_retained_stat(file,tasks,0,value);
-    else if (sysctl || target.identity) error=proc_node_stat(target,kind,&current,value);
+    else if (sysctl || target.identity) error=proc_node_stat(target,kind,&current,value,&(struct md_namespace_reference){0});
     if (!error && namespace) {
         if (q->nofollow || (file && (md_proc_file_flags(file)&(O_NOFOLLOW|O_PATH))==(O_NOFOLLOW|O_PATH))) {
             value->st_mode=S_IFLNK|0777; value->st_blksize=MD_PROC_INODE_BLKSIZE;
@@ -420,6 +430,7 @@ int control_file_capture(pid_t actor,const char *path,struct md_fd_object **out)
     if (!t) return -ESRCH;
     struct md_proc_path selected=md_proc_path_for(path,t->pid,t->tgid);
     enum md_proc_kind kind=md_proc_target_kind(&selected);
+    if (proc_native_view(selected.process,kind)) return 0;
     if (kind!=MD_PROC_FD && !md_proc_control_kind(kind)) return 0;
     if (*selected.tail && kind!=MD_PROC_FD) return -ENOTDIR;
     struct thread *target=find_thread(selected.process);
@@ -443,7 +454,8 @@ int control_file_capture(pid_t actor,const char *path,struct md_fd_object **out)
         if (kind==MD_PROC_NS_UNSUPPORTED) return -ENOENT;
         if (!md_proc_file_namespace(type) && !md_proc_file_sysctl(type)) return -EOPNOTSUPP;
         struct md_proc_file_node node={0}; struct stat st;
-        int error=proc_node_stat(proc_selected_owner(target->pid,target),type,&node,&st);
+        struct md_namespace_reference ref;
+        int error=proc_node_stat(proc_selected_owner(target->pid,target),type,&node,&st,&ref);
         if (error) return error;
         if (md_proc_file_sysctl(type)) {
             struct md_control_file control=md_proc_sysctl_new(type,NULL,t->resources.uts);
@@ -451,12 +463,7 @@ int control_file_capture(pid_t actor,const char *path,struct md_fd_object **out)
             file=md_proc_file_open_control(control.ops,control.context,
                 &(struct md_control_opener){.identity=&t->identity,.network=t->resources.network},O_PATH);
             md_control_file_release(control);
-        } else {
-            struct md_namespace_reference ref=md_namespace_reference_capture(
-                (enum md_namespace_kind)(type-MD_PROC_FILE_NS_USER),&target->resources,target->identity.user_namespace);
-            file=md_proc_file_open_namespace(&ref,&t->identity,O_PATH);
-            md_namespace_reference_release(&ref);
-        }
+        } else file=md_proc_file_open_namespace(&ref,&t->identity,O_PATH);
         if (!file) return -errno;
         md_proc_file_node(file,node);
     }
@@ -548,6 +555,7 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
     unsigned operation=(unsigned)q->operation;
     if (t->phase!=DISPATCHING
             || (q->view && operation!=MD_PROC_FILE_OPEN)) reply.error=-EPERM;
+    else if (operation==MD_PROC_FILE_OPEN && proc_native_view(q->process,q->selector)) reply.error=-EXDEV;
     else if ((operation==MD_PROC_FILE_PIDFD_NAMESPACE || operation==MD_PROC_FILE_NAMESPACE_QUERY)
             && (t->execution.request.nr!=SYS_ioctl || (int)t->execution.request.args[0]!=q->process
                 || (unsigned)t->execution.request.args[1]!=q->selector)) reply.error=-EPERM;
@@ -635,9 +643,10 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
             int control=source && file_kind==MD_PROC_FILE_CONTROL;
             struct proc_owner owner=sysctl ? proc_selected_owner(t->pid,t) : selected;
             int retained=source && !control && !namespace && !sysctl;
+            struct md_namespace_reference ref;
             int error=control ? md_proc_file_control_stat(source,&st) : namespace && source ? 0
                 : retained ? md_proc_file_retained_stat(source,tasks,1,&st) : !owner.identity ? -ESRCH
-                : proc_node_stat(owner,file_kind,&node,&st);
+                : proc_node_stat(owner,file_kind,&node,&st,&ref);
             if (!error && retained) node=previous;
             if (!error && q->view && !view && q->view!=md_pid_namespace_inode(NULL)) error=-ENOENT;
             if (namespace && source) {
@@ -659,11 +668,8 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
             struct md_proc_file *file=NULL;
             if (!error && source) file=md_proc_file_reopen(source,
                 &(struct md_control_opener){.identity=&t->identity,.network=t->resources.network},flags,retained ? &st : NULL);
-            else if (!error && namespace) {
-                struct md_namespace_reference ref=md_namespace_reference_capture(
-                    (enum md_namespace_kind)(file_kind-MD_PROC_FILE_NS_USER),selected.resources,selected.identity->user_namespace);
-                file=md_proc_file_open_namespace(&ref,&t->identity,flags); md_namespace_reference_release(&ref);
-            } else if (!error && sysctl) {
+            else if (!error && namespace) file=md_proc_file_open_namespace(&ref,&t->identity,flags);
+            else if (!error && sysctl) {
                 struct md_control_file control=md_proc_sysctl_new(file_kind,NULL,t->resources.uts);
                 if (control.ops) {
                     file=md_proc_file_open_control(control.ops,control.context,

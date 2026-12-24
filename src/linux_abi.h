@@ -45,6 +45,8 @@ struct md_xattr_args { uint64_t value; uint32_t size, flags; };
 #define MD_PIDFD_THREAD 0x80
 /* Linux 6.4 prctl. Shroot answers it from the guest image on every host kernel. */
 #define MD_PR_GET_AUXV 0x41555856
+/* Optional VMA naming. The kernel owns both the name and any error. */
+#define MD_PR_SET_VMA 0x53564d41
 /* Linux 6.11 pidfs namespace queries; implemented against guest namespaces. */
 static inline int md_pidfd_namespace_command(unsigned command) {
     return command>=0xff01 && command<=0xff0a;

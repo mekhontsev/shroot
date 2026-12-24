@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "client_internal.h"
 #include "client_protocol.h"
+#include "launch_options.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -37,6 +38,15 @@ int shroot_worker_path(const char *directory, const char *name, char **out) {
     else *out = path;
     return r;
 }
+int shroot_host_paths(const char *directory,enum md_host_mode mode,struct shroot_host_paths *paths) {
+    *paths=(struct shroot_host_paths){.mode=mode};
+    int r=shroot_worker_path(directory,mode ? SHROOT_SUPERVISOR : SHROOT_NATIVE_WORKER,&paths->worker);
+    if (!r && mode) {
+        r=shroot_worker_path(directory,SHROOT_BOOTSTRAP,&paths->bootstrap);
+        if (r) { free(paths->worker); paths->worker=NULL; }
+    }
+    return r;
+}
 int shroot_context_open(const char *directory, shroot_context **out) {
     if (!out) return -EINVAL;
     *out = NULL;
@@ -48,10 +58,12 @@ int shroot_context_open(const char *directory, shroot_context **out) {
     context->directory = canonical;
     int r = shroot_worker_path(canonical, SHROOT_IMAGE_WORKER, &context->worker);
     if (r == -ENOENT) {
-        /* An embedder may ship just the native launcher. */
-        char *native = NULL;
-        r = shroot_worker_path(canonical, SHROOT_NATIVE_WORKER, &native);
-        free(native);
+        /* Embedders can ship a complete host launcher without image tools. */
+        struct shroot_host_paths paths;
+        r=shroot_host_paths(canonical,MD_HOST_NONE,&paths);
+        if (r==-ENOENT) r=shroot_host_paths(canonical,MD_HOST_FULL,&paths);
+        free(paths.bootstrap);
+        free(paths.worker);
     }
     if (r) { shroot_context_close(context); return r; }
     *out = context; return 0;
@@ -249,19 +261,54 @@ int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
     else if (!context->worker && !args->error) args->error = -ENOENT;
     return start_worker(context ? context->worker : NULL, args, io, out);
 }
-int shroot_native_launch(shroot_context *context, const char *const argv[],
+static void host_arguments(struct shroot_arguments *args,const struct shroot_host_paths *paths,
+        const char *program,const char *const argv[]) {
+    if (paths->bootstrap) {
+        shroot_argument(args,paths->bootstrap);
+        shroot_argument(args,md_host_option(paths->mode));
+        shroot_argument(args,program);
+    }
+    for (size_t i=0;argv[i] && !args->error;++i) shroot_argument(args,argv[i]);
+}
+int shroot_host_exec(const struct shroot_host_paths *paths,const char *program,const char *const argv[]) {
+    struct shroot_arguments args={0};
+    host_arguments(&args,paths,program,argv);
+    int r=args.error;
+    if (!r) {
+        /* CLI replacement needs only argv[0], not the job admission prefix. */
+        args.values[WORKER_PREFIX-1]=paths->worker;
+        execv(paths->worker,(char *const *)(args.values+WORKER_PREFIX-1));
+        r=-errno;
+    }
+    if (args.values!=args.local) free(args.values);
+    return r;
+}
+static int host_launch(shroot_context *context,enum md_host_mode mode,const char *const argv[],
         const struct shroot_io *io, shroot_job **out) {
     if (!out) return -EINVAL;
     *out = NULL;
     if (!context || !argv || !argv[0] || !*argv[0]) return -EINVAL;
-    char *worker = NULL;
-    int r = shroot_worker_path(context->directory, SHROOT_NATIVE_WORKER, &worker);
+    struct shroot_host_paths paths;
+    int r=shroot_host_paths(context->directory,mode,&paths);
     if (r) return r;
     struct shroot_arguments args = {.launch=1};
-    for (size_t i=0; argv[i] && !args.error; ++i) shroot_argument(&args, argv[i]);
-    r = start_worker(worker, &args, io, out);
-    free(worker);
+    host_arguments(&args,&paths,argv[0],argv);
+    r=start_worker(paths.worker,&args,io,out);
+    free(paths.bootstrap);
+    free(paths.worker);
     return r;
+}
+int shroot_native_launch(shroot_context *context,const char *const argv[],
+        const struct shroot_io *io,shroot_job **out) {
+    return host_launch(context,MD_HOST_NONE,argv,io,out);
+}
+int shroot_native_tree_launch(shroot_context *context,const char *const argv[],
+        const struct shroot_io *io,shroot_job **out) {
+    return host_launch(context,MD_HOST_NATIVE,argv,io,out);
+}
+int shroot_tree_launch(shroot_context *context,const char *const argv[],
+        const struct shroot_io *io,shroot_job **out) {
+    return host_launch(context,MD_HOST_FULL,argv,io,out);
 }
 int shroot_job_fd(const shroot_job *job) { return job ? job->process : -EINVAL; }
 pid_t shroot_job_pid(const shroot_job *job) { return job ? job->pid : -1; }

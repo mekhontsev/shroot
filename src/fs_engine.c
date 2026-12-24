@@ -825,10 +825,13 @@ static void inode_execute(struct md_filesystem *fs,
         }
         return;
     }
-    case MD_FS_PATH:
-        r = md_catalogue_path(images, s, first, data, capacity);
+    case MD_FS_PATH: {
+        int fd=md_catalogue_original_fd(images,s,first);
+        r=q->mode==MD_FS_PATH_DISPLAY ? md_inode_dentry_path(s,fd,0,0,data,capacity)
+            : md_inode_path(s,fd,data,capacity);
         if (!r) out->size = strlen(data) + 1;
         break;
+    }
     case MD_FS_REALPATH:
         r = md_inode_realpath(s, first, a, data, capacity);
         if (!r) out->size = strlen(data) + 1;

@@ -20,7 +20,7 @@
 #include "notification_result.h"
 #include "operation_result.h"
 #include "pending.h"
-#include "pid_filter_program.h"
+#include "process_filter_program.h"
 #include "proc_paths.h"
 #include "process_limits.h"
 #include "queue_signal.h"
@@ -483,9 +483,9 @@ static void task_action_call_complete(long result,int retry) {
             else if (!retry) result=loan_close_finish(owner,result);
         }
     } else if (!owner->capture && !result && !retry) {
-        if (owner->pid_filter) {
+        if (owner->process_filter) {
             for (struct thread *peer=threads;peer;peer=peer->next)
-                if (peer->pid && peer->tgid==actor->tgid) peer->process_op.filter=1;
+                if (peer->pid && peer->tgid==actor->tgid) peer->process_op.selectors|=owner->process_filter;
         } else result=md_fd_selector_installed_window(owner->group,owner->kind,
             owner->selector_number,owner->selector_width,owner->selector_instructions);
         if (!result) for (struct thread *peer=threads;peer;peer=peer->next)
@@ -525,12 +525,12 @@ static void task_action_call_complete(long result,int retry) {
     if (owner->capture && !retry) { task_action_finish(owner,result); return; }
     if (!owner->requester || (result<0 && !retry)) task_action_finish(owner,result);
     else if (result>0) {
-        if (!owner->remote && !owner->selected_group && !owner->pid_filter) task_action_finish(owner,result);
+        if (!owner->remote && !owner->selected_group && !owner->process_filter) task_action_finish(owner,result);
         else {
             owner->rejected_group=actor->tgid; owner->rejected_task=(pid_t)result;
             retry_wait(owner->requester,RETRY_TASK_ACTION);
         }
-    } else if ((owner->selected_group || owner->pid_filter) && !retry) task_action_finish(owner,0);
+    } else if ((owner->selected_group || owner->process_filter) && !retry) task_action_finish(owner,0);
     else retry_wait(owner->requester,RETRY_TASK_ACTION);
 }
 
@@ -845,10 +845,14 @@ static void task_action_call_start(struct task_action *owner) {
         /* seccomp reports the PC after SVC, not the address used to enter it. */
         struct md_fd_filter_gates gates=md_fd_filter_runtime_gates(&abi);
         struct md_task_filter_image *image=span.data;
-        if (owner->pid_filter) {
-            struct md_pid_filter_program program;
-            md_pid_filter_build(&abi,&program);
-            _Static_assert(MD_PID_FILTER_INSTRUCTIONS<=MD_FD_FILTER_INSTRUCTIONS,"task filter capacity");
+        if (owner->process_filter) {
+            struct md_process_filter_program program;
+            if (owner->process_filter==MD_ROUTE_PID) md_pid_filter_build(&abi,&program);
+            else {
+                CHECK(owner->process_filter==MD_ROUTE_HOST_VIEW && abi.files==MD_FILES_HOST);
+                md_view_filter_build(&abi,&program);
+            }
+            _Static_assert(MD_PROCESS_FILTER_INSTRUCTIONS<=MD_FD_FILTER_INSTRUCTIONS,"task filter capacity");
             image->code.count=program.count;
             memcpy(image->code.code,program.code,program.count*sizeof(*program.code));
             error=md_task_filter_begin_program(&owner->filter,native_trace,actor->pid,boundary,
@@ -1057,7 +1061,7 @@ static const struct md_fd_order *selector_table_turn(const struct thread *t) {
 
 void selector_describe_pending(const struct thread *t) {
     const struct task_action *a=t->action;
-    if (!a || a->loan || a->pid_filter || a->capture) return;
+    if (!a || a->loan || a->process_filter || a->capture) return;
     const struct md_fd_order *turn=selector_table_turn(t);
     fprintf(stderr,"Shroot: fd coverage requester=%d class=%u fd=%d tableTurn=%s owner=%s actor=%d\n",
         t->pid,(unsigned)a->kind,a->number,
@@ -1071,8 +1075,8 @@ void task_action_start(struct thread *t) {
     CHECK(owner && !task_action_call(owner)->stage);
     if (owner->loan) { loan_start(owner); return; }
     if (quiescence_busy(NULL) || !task_continuation_available(t)) { retry_wait(t,RETRY_TASK_ACTION); return; }
-    if (owner->pid_filter) {
-        if (t->process_op.filter) { task_action_finish(owner,0); return; }
+    if (owner->process_filter) {
+        if (t->process_op.selectors&owner->process_filter) { task_action_finish(owner,0); return; }
         owner->actor=t; task_action_execution=owner;
         task_action_call_start(owner); return;
     }
@@ -1186,7 +1190,7 @@ void task_action_start(struct thread *t) {
     task_action_call_start(owner);
 }
 
-void pid_filter_begin(struct thread *t,const struct user_pt_regs *continuation,
+void process_filter_begin(struct thread *t,enum md_process_selector selector,const struct user_pt_regs *continuation,
         void (*complete)(struct thread *,long)) {
     struct task_action *owner=task_action_new(t);
     if (!owner) {
@@ -1194,7 +1198,7 @@ void pid_filter_begin(struct thread *t,const struct user_pt_regs *continuation,
         else { struct user_pt_regs returned=*continuation; return_value(t,&returned,-ENOMEM); }
         return;
     }
-    owner->pid_filter=1; owner->number=-1;
+    owner->process_filter=selector; owner->number=-1;
     owner->continuation=*continuation; owner->complete=complete;
     task_action_start(t);
 }
@@ -1598,7 +1602,7 @@ int task_action_event(pid_t pid,int status,const struct rusage *usage) {
             else t->kernel_stopped=0;
             return 1;
         }
-        if (!owner->loan && !owner->pid_filter && owner->selector_number>=0 && call->result==-ENOMEM) {
+        if (!owner->loan && !owner->process_filter && owner->selector_number>=0 && call->result==-ENOMEM) {
             struct md_buffer_span span;
             CHECK(!md_buffer_span(&owner->buffer,&span));
             struct md_task_filter_image *image=span.data;

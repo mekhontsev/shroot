@@ -59,7 +59,8 @@ static int valid_flags(const struct clone_args *args) {
         && (!(flags&(CLONE_THREAD|CLONE_PARENT)) || !args->exit_signal)
         && (!!args->stack==!!args->stack_size);
 }
-long md_clone3_prepare(unsigned long address,unsigned long size,int legacy) {
+long md_clone3_prepare(unsigned long address,unsigned long size,unsigned policy) {
+    int legacy=policy&MD_DISPATCH_LEGACY_BIRTH;
     if (size>md_page_size) return -E2BIG;
     if (size<CLONE_ARGS_SIZE_VER0) return -EINVAL;
     long memory=md_adapter_buffer_take();
@@ -80,7 +81,11 @@ long md_clone3_prepare(unsigned long address,unsigned long size,int legacy) {
     if (!result && legacy && args->stack_size>UINTPTR_MAX-args->stack) result=-EINVAL;
     if (!result && (args->flags&CLONE_PIDFD) && (args->flags&CLONE_PARENT_SETTID)
             && args->pidfd==args->parent_tid) result=-EINVAL;
-    if (!result && (args->flags&CLONE_NEWPID)) result=md_pid_filter_install();
+    if (!result && (policy&MD_DISPATCH_PLAIN_HOST) && md_clone_needs_view(args->flags))
+        result=md_guest_task_control(MD_ROUTE_HOST_VIEW);
+    if (!result && (policy&MD_DISPATCH_NATIVE_BIRTH)) {
+        if ((args->flags&CLONE_INTO_CGROUP) || args->set_tid_size) result=-EOPNOTSUPP;
+    } else if (!result && (args->flags&CLONE_NEWPID)) result=md_guest_task_control(MD_ROUTE_PID);
     if (!result && (args->flags&CLONE_INTO_CGROUP)) {
         result=md_fd_control(MD_FD_USE,0,0,0);
         if (!result) {

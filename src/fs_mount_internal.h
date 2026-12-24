@@ -268,16 +268,18 @@ struct md_view_object *md_view_recorded(struct md_fs_mounts *,const struct stat 
 int md_view_backing_contains(struct md_filesystem *,const struct md_view_mount *,int root,int object);
 int md_view_identity(struct md_filesystem *, int fd, struct md_view_object **);
 int md_view_path(struct md_filesystem *, int fd, struct md_view_mount *, char *, size_t);
-int md_view_dentry_path(struct md_filesystem *,int,struct md_view_mount *,uint64_t,int,char *,size_t);
+/* NULL requests a reachable path. A display request may have no recorded
+ * open, e.g. when the caller supplied just a directory descriptor. */
+struct md_view_dentry { uint64_t id; int native_birth; };
+int md_view_dentry_path(struct md_filesystem *,int,struct md_view_mount *,const struct md_view_dentry *,char *,size_t);
 /* One path-rendering operation may resolve several objects against this root.
  * It retains no descriptors or locks and must not outlive that operation. */
 struct md_view_path_root { struct md_view_mount *boundary; int scoped; char path[PATH_MAX]; };
 int md_view_path_root(struct md_filesystem *,struct md_view_path_root *);
 int md_view_native_link(struct md_filesystem *,const struct md_fs_anchor *,const struct stat *,const char *,char *,size_t);
 int md_view_path_at(struct md_filesystem *,const struct md_view_path_root *,int,
-    struct md_view_mount *,uint64_t,int,char *,size_t);
+    struct md_view_mount *,const struct md_view_dentry *,char *,size_t);
 int md_view_location_path(struct md_filesystem *,const struct md_view_location *,char *,size_t);
-int md_view_backing_path(struct md_filesystem *, int fd, const struct md_view_mount *, char *, size_t);
 /* Worker-only publication of an already prepared filesystem. The caller owns
  * mount authorization; failure keeps the source and destination unchanged. */
 int md_view_attach_source(struct md_filesystem *, const struct md_mount_source *,

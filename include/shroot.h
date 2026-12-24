@@ -61,6 +61,14 @@ int shroot_job_close(shroot_job *);
  * guest or supervisor. argv[0] is a path (no PATH lookup). Signals and
  * cancellation target this process only. Requires client API 1.3. */
 int shroot_native_launch(shroot_context *, const char *const argv[], const struct shroot_io *, shroot_job **);
+/* Like exec --host: follow process creation and exec on host files.
+ * Ordinary IO and host policy stay native. The job PID identifies the
+ * supervisor. Use shroot_tree_launch for nesting. Requires client API 1.4. */
+int shroot_native_tree_launch(shroot_context *, const char *const argv[], const struct shroot_io *, shroot_job **);
+/* Like exec --host=full: supervise a program and its descendants on the host
+ * filesystem, without a store. The job PID identifies the supervisor, not
+ * the program. This is not a sandbox. Requires client API 1.3. */
+int shroot_tree_launch(shroot_context *, const char *const argv[], const struct shroot_io *, shroot_job **);
 
 enum shroot_archive_kind { SHROOT_ROOTFS, SHROOT_BACKUP };
 struct shroot_oci_import {

@@ -14,6 +14,10 @@ int md_interception_routes_init(struct md_interception_routes *r,const struct md
     cache(&r->base_allow,r->base.count,r->base.code);
     cache(&r->signal_allow,r->signals.count,r->signals.code);
     cache(&r->pid_allow,r->pid.count,r->pid.code);
+    if (abi->files==MD_FILES_HOST) {
+        md_view_filter_build(abi,&r->host_view);
+        cache(&r->host_view_allow,r->host_view.count,r->host_view.code);
+    }
     struct md_fd_filter_gates gates=md_fd_filter_runtime_gates(abi);
     for (unsigned k=0;k<MD_FD_SELECTOR_KINDS;++k) {
         int error=md_fd_filter_build(k,-1,&gates,&r->fd[k].all);
@@ -83,6 +87,10 @@ int md_interception_routes_eval(const struct md_interception_routes *r,const str
     }
     if (!error && (flags&MD_ROUTE_PID)) {
         error=evaluate(&r->pid_allow,r->pid.count,r->pid.code,call,&next);
+        if (!error) decision=md_seccomp_policy_merge(decision,next);
+    }
+    if (!error && (flags&MD_ROUTE_HOST_VIEW) && r->host_view.count) {
+        error=evaluate(&r->host_view_allow,r->host_view.count,r->host_view.code,call,&next);
         if (!error) decision=md_seccomp_policy_merge(decision,next);
     }
     if (!error && (flags&MD_ROUTE_SIGNALS)) {

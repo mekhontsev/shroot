@@ -71,7 +71,8 @@ int md_task_call_collect(struct md_task_call *,int status);
  * Neither collection nor restoration repeats the completed native effect. */
 int md_task_call_finish(struct md_task_call *);
 /* The owner has completed the original entry (for example a USER_NOTIF reply).
- * Restore at its skipped exit without evaluating a newer seccomp policy.
+ * Reuse its matching native exit or restore at a skipped exit without
+ * evaluating a newer seccomp policy.
  * Completion publishes boundary==EXIT; the owner supplies the final result.
  * Call before handing the borrowed syscall's exit to event(). */
 int md_task_call_retire_entry(struct md_task_call *);

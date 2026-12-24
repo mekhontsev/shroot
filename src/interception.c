@@ -184,15 +184,17 @@ static int host_signal_install(int inherited) {
     return (int)RAW3(seccomp,SECCOMP_SET_MODE_FILTER,0,&program);
 }
 int md_interception_install(int inherited,int observe_code_writes) {
-    abi.host_policy=md_app_uid_active;
     abi.observe_code_writes=observe_code_writes;
-    abi.filesystem_endpoint=!!md_files.endpoint[0];
+    abi.files=md_files.endpoint[0] ? MD_FILES_NAMESPACE
+        : md_files.host_files==MD_HOST_NATIVE ? MD_FILES_NATIVE
+        : md_files.host_files ? MD_FILES_HOST : MD_FILES_DIRECTORY;
+    abi.host_policy=abi.files!=MD_FILES_NATIVE && md_host_logical_sigsys();
     long result=0;
     int listener = -1, capabilities=0;
     if (!inherited) {
         /* No possible FD is UINT_MAX. Distinguish a missing flag from a
          * missing syscall; a denied probe enables neither substitution. */
-        long mark=RAW3(close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_CLOEXEC);
+        long mark=abi.files==MD_FILES_NATIVE ? 0 : RAW3(close_range,UINT_MAX,UINT_MAX,CLOSE_RANGE_CLOEXEC);
         abi.range_fallback=mark==-EINVAL ? MD_INTERCEPTION_RANGE_MARK
             : mark==-ENOSYS ? MD_INTERCEPTION_RANGE_ALL : 0;
         struct md_interception_program code;
@@ -231,13 +233,15 @@ int md_interception_install(int inherited,int observe_code_writes) {
             abi.range_fallback=capabilities&(MD_INTERCEPTION_RANGE_MARK|MD_INTERCEPTION_RANGE_ALL);
             abi.observe_code_writes=!!(capabilities&MD_INTERCEPTION_CODE_WRITES);
         }
-        result=md_cooperative_routes_init(&abi);
-        if (!(capabilities&MD_INTERCEPTION_COOPERATIVE)) md_cooperative_revoke();
+        /* Registration can be rearmed; an absent channel cannot. */
+        if (capabilities&MD_INTERCEPTION_COOPERATIVE) result=md_cooperative_routes_init(&abi);
+        if (!(capabilities&MD_INTERCEPTION_COOPERATIVE)
+                || (capabilities&MD_INTERCEPTION_REGISTRATION_REVOKED)) md_cooperative_revoke();
     }
-    if (!result) md_fd_client_enable(!!abi.range_fallback);
+    if (!result && abi.files!=MD_FILES_NATIVE) md_fd_client_enable(!!abi.range_fallback);
     if (listener >= 0) RAW1(close, listener);
     if (!result) result=md_adapter_buffer_install();
     if (!result && (capabilities&MD_INTERCEPTION_HOST_POLICY)) result=host_signal_install(inherited);
-    else if (!result) (void)md_adapter_readonly_install(); /* Optional immutable input for FD selectors. */
+    else if (!result && abi.files!=MD_FILES_NATIVE) (void)md_adapter_readonly_install();
     return result ? (int)result : capabilities;
 }

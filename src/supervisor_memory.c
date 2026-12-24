@@ -805,8 +805,8 @@ void mapping_start(struct thread *t) {
             if (fd<0) error=fd;
             else owner->request.source=fd;
         }
-        if (!error && owner->file && !owner->noexec) (void)md_memory_mapping_backing(owner->memory,&owner->change,
-            owner->request.source,owner->request.offset);
+        if (!error && owner->file && !owner->noexec && md_guest_file_mappings(abi.files))
+            (void)md_memory_mapping_backing(owner->memory,&owner->change,owner->request.source,owner->request.offset);
     }
     if (error) mapping_complete(owner,(struct md_task_helper_result){.value=error,.descriptor=-1});
     else mapping_admitted(t);
@@ -1087,14 +1087,15 @@ void memory_start(struct thread *t) {
             tracked|=md_memory_mapping_observe(t->memory,call->args[4],call->args[2]);
         int deferred=(change.source && md_svc_registry_deferred(machine,call->args[0],change.source))
             || (change.target && md_svc_registry_deferred(machine,call->args[4],change.target));
-        int observe=repair || deferred || (nr!=SYS_mprotect && (file || overlap || tracked));
+        int guest_file=file && md_guest_file_mappings(abi.files);
+        int observe=repair || deferred || (nr!=SYS_mprotect && (guest_file || noexec || overlap || tracked));
         SUPERVISOR_TRACE("PROBE memory-plan pid=%d nr=%ld address=%#llx size=%llu protection=%#llx flags=%#llx file=%d tracked=%d repair=%d sole=%d\n",
             t->pid,nr,call->args[0],call->args[1],call->args[2],call->args[3],file,tracked,repair,
             md_memory_sole_owner(t->memory));
         if (!error && observe && nr!=SYS_mprotect) error=md_memory_mapping_prepare(t->memory,&t->memory_op.change,
             nr==SYS_mmap ? MD_MAPPING_MAP : nr==SYS_munmap ? MD_MAPPING_UNMAP : MD_MAPPING_REMAP,
             call->args[0],call->args[1],nr==SYS_mremap ? call->args[2] : 0,(unsigned)call->args[3],noexec);
-        if (!error && file && !noexec && (call->args[3]&MAP_TYPE)==MAP_PRIVATE
+        if (!error && guest_file && !noexec && (call->args[3]&MAP_TYPE)==MAP_PRIVATE
                 && md_memory_private_access(t->memory)) {
             int number=(int)call->args[4],captured=0;
             /* The running file-table turn authenticates this immutable pin.

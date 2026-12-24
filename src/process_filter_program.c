@@ -1,5 +1,7 @@
 #include "interception_sites.h"
-#include "pid_filter_program.h"
+#include "process_filter_program.h"
+#include "identity_call.h"
+#include "syscall_catalog.h"
 #include <stddef.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
@@ -7,7 +9,7 @@
 #include <sys/prctl.h>
 #include <sys/ioctl.h>
 
-void md_pid_filter_build(const struct md_interception_abi *abi,struct md_pid_filter_program *out) {
+void md_pid_filter_build(const struct md_interception_abi *abi,struct md_process_filter_program *out) {
     /* All selected calls share one return-site matcher. Leave unrelated
      * numbers eligible for the kernel's syscall-number-only allow cache. */
     enum { service=UINT8_MAX };
@@ -43,11 +45,50 @@ void md_pid_filter_build(const struct md_interception_abi *abi,struct md_pid_fil
 #undef PROCESS
 #undef MATCH
     enum { count=sizeof(code)/sizeof(*code) };
-    _Static_assert(count<UINT8_MAX && count+MD_SERVICE_RETURN_MAX<=MD_PID_FILTER_INSTRUCTIONS,
+    _Static_assert(count<UINT8_MAX && count+MD_SERVICE_RETURN_MAX<=MD_PROCESS_FILTER_INSTRUCTIONS,
         "PID filter capacity");
     for (unsigned i=0;i<count;++i) {
         out->code[i]=code[i];
         if (code[i].jt==service) out->code[i].jt=count-i-1;
     }
     out->count=count+md_service_return_program(abi,SECCOMP_RET_TRACE|MD_INTERCEPT_PROCESS,out->code+count);
+}
+
+/* The base program owns runtime checkpoints and all service sites. Only
+ * ordinary calls change route when a host view can acquire virtual state. */
+void md_view_filter_build(const struct md_interception_abi *abi,struct md_process_filter_program *out) {
+#define SELECT(name) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##name,0,0),
+    const struct sock_filter select[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        MD_FILE_ENTRY_CALLS(SELECT)
+        MD_IDENTITY_READS(SELECT)
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)
+    };
+#undef SELECT
+#define MARKER(field,symbol) {abi->field+4,-1,SECCOMP_RET_ALLOW},
+    const struct md_interception_site services[]={
+        MD_CHECKPOINT_SITES(MARKER)
+        {abi->raw_gate,-1,SECCOMP_RET_ALLOW},{abi->watch_return,-1,SECCOMP_RET_ALLOW},
+        {abi->task_return,-1,SECCOMP_RET_ALLOW},{abi->task_abort_return,-1,SECCOMP_RET_ALLOW},
+        {abi->native_return,-1,SECCOMP_RET_ALLOW},{abi->adapter_native_return,-1,SECCOMP_RET_ALLOW}
+    };
+#undef MARKER
+#define ID(name) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##name,0,1), \
+    BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|MD_INTERCEPT_IDENTITY),
+    const struct sock_filter route[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        MD_IDENTITY_READS(ID)
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH)
+    };
+#undef ID
+    enum { count=sizeof(select)/sizeof(*select), sites=sizeof(services)/sizeof(*services),
+        tail=sizeof(route)/sizeof(*route) };
+    _Static_assert(count+sites*5+tail<=MD_PROCESS_FILTER_INSTRUCTIONS,"host view filter capacity");
+    for (unsigned i=0;i<count;++i) {
+        out->code[i]=select[i];
+        if (i && i+1<count) out->code[i].jt=count-i-1;
+    }
+    unsigned used=count+md_interception_sites(services,sites,out->code+count);
+    for (unsigned i=0;i<tail;++i) out->code[used++]=route[i];
+    out->count=used;
 }

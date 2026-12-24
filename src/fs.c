@@ -30,6 +30,7 @@ static int entry_name(const char *p) {
 int md_fs_resolve(const struct md_fs *fs, int dirfd, const char *path, int mode, char *out) {
     if (!path) return -EFAULT;
     if (!*path) return -ENOENT;
+    if (fs->host_files) return md_copy(out,PATH_MAX,path);
     int follow=mode&~MD_PATH_AT;
     // Host procfs/devfs have kernel-defined magic links, not guest symlinks.
     if (md_host_path(path)) {

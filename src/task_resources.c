@@ -53,7 +53,8 @@ int md_resources_release(struct md_task_resources *r) {
 }
 int md_resources_fork(const struct md_task_resources *r, unsigned long flags,
         struct md_cgroup_member *reservation,struct md_task_resources *out) {
-    *out = (struct md_task_resources){.fs=md_domain_fork(r->fs, !!(flags & CLONE_FS))};
+    *out = (struct md_task_resources){.host_namespaces=r->host_namespaces,
+        .fs=md_domain_fork(r->fs, !!(flags & CLONE_FS))};
     if (!out->fs) return -errno;
     out->access=md_process_access_fork(r->access,!!(flags&CLONE_VM));
     if ((r->access || !(flags&CLONE_VM)) && !out->access) return discard(out,-errno);
@@ -211,10 +212,12 @@ int md_resources_unshare_finish(struct md_task_resources *r,
             r->cgroup=change->next.cgroup; change->next.cgroup=old;
         }
         if (change->next.cgroup_namespace) {
+            r->host_namespaces&=~CLONE_NEWCGROUP;
             struct md_cgroup_namespace *old=r->cgroup_namespace;
             r->cgroup_namespace=change->next.cgroup_namespace; change->next.cgroup_namespace=old;
         }
         if (change->next.network) {
+            r->host_namespaces&=~CLONE_NEWNET;
             struct md_network_namespace *old=r->network;
             r->network=change->next.network; change->next.network=old;
         }
@@ -223,13 +226,16 @@ int md_resources_unshare_finish(struct md_task_resources *r,
             r->pid_children=change->next.pid_children; change->next.pid_children=old;
         }
         if (change->identity_pending) {
+            r->host_namespaces&=~CLONE_NEWUSER;
             struct md_identity old=*identity; *identity=change->identity; change->identity=old;
         }
         if (change->next.uts) {
+            r->host_namespaces&=~CLONE_NEWUTS;
             struct md_uts_namespace *old=r->uts;
             r->uts=change->next.uts; change->next.uts=old;
         }
         if (change->next.mounts) {
+            r->host_namespaces&=~CLONE_NEWNS;
             struct md_mount_namespace *old=r->mounts;
             r->mounts=change->next.mounts; change->next.mounts=old;
         }
@@ -246,6 +252,7 @@ int md_resources_unshare_finish(struct md_task_resources *r,
             r->files=change->next.files; change->next.files=old;
         }
         if (change->next.ipc) {
+            r->host_namespaces&=~CLONE_NEWIPC;
             struct md_ipc_namespace *old=r->ipc;
             r->ipc=change->next.ipc; change->next.ipc=old;
         } else if (change->next.sem_undo) {
@@ -258,6 +265,9 @@ int md_resources_unshare_finish(struct md_task_resources *r,
     *change = (struct md_resource_change){0};
     return invalid ? -EINVAL : error;
 }
+static int setns_authority(const struct md_identity *id,const struct md_user_namespace *owner) {
+    return md_identity_capable(id,CAP_SYS_ADMIN) && md_identity_capable_in(id,owner,CAP_SYS_ADMIN);
+}
 static int setns_add(const struct md_task_resources *r, const struct md_identity *id,
         const struct md_namespace_reference *target, struct md_resource_change *change) {
     if (target->kind==MD_NAMESPACE_USER) {
@@ -266,7 +276,7 @@ static int setns_add(const struct md_task_resources *r, const struct md_identity
         return md_identity_join_user_namespace(&change->identity,target->value.user);
     }
     const struct md_user_namespace *owner=md_namespace_reference_owner(target);
-    if (!md_identity_capable(id,CAP_SYS_ADMIN) || !md_identity_capable_in(id,owner,CAP_SYS_ADMIN)) return -EPERM;
+    if (!setns_authority(id,owner)) return -EPERM;
     switch (target->kind) {
     case MD_NAMESPACE_CGROUP:
         change->next.cgroup_namespace=md_cgroup_namespace_retain(target->value.cgroup); break;
@@ -308,16 +318,25 @@ int md_resources_setns_process_prepare(const struct md_task_resources *r, const 
     *change=(struct md_resource_change){0};
     int error=md_resources_setns_process_flags(types);
     if (error) return error;
-    /* Retain one candidate before publication. In particular, later admission
-     * uses the selected user namespace without changing the caller on failure. */
-    static const enum md_namespace_kind kinds[]={MD_NAMESPACE_USER,MD_NAMESPACE_MOUNT,
+    if (!target) return -ENOENT;
+    /* Credentials identify the target user namespace even when proc exposes
+     * the kernel's initial membership. Admit all other joins as that candidate. */
+    if (types&CLONE_NEWUSER) {
+        struct md_namespace_reference ref={.kind=MD_NAMESPACE_USER,.value.user=user};
+        error=setns_add(r,id,&ref,change);
+        if (error) return abort_change(change,error);
+    }
+    const struct md_identity *candidate=change->identity_pending ? &change->identity : id;
+    static const enum md_namespace_kind kinds[]={MD_NAMESPACE_MOUNT,
         MD_NAMESPACE_UTS,MD_NAMESPACE_IPC,MD_NAMESPACE_PID,MD_NAMESPACE_CGROUP,MD_NAMESPACE_NETWORK};
     for (unsigned i=0;i<sizeof(kinds)/sizeof(*kinds);++i) {
         struct md_namespace_reference ref={.kind=kinds[i]};
         if (!(types&md_namespace_reference_type(&ref))) continue;
-        ref=md_namespace_reference_capture(kinds[i],target,user);
-        error=setns_add(r,change->identity_pending ? &change->identity : id,&ref,change);
-        md_namespace_reference_release(&ref);
+        error=md_namespace_borrow(kinds[i],target,user,&ref);
+        if (error==-EXDEV) {
+            /* Never split one transaction into a host and a guest join. */
+            error=setns_authority(candidate,NULL) ? -EOPNOTSUPP : -EPERM;
+        } else if (!error) error=setns_add(r,candidate,&ref,change);
         if (error) return abort_change(change,error);
     }
     return 0;

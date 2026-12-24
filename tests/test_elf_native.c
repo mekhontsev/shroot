@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "elf_entry.h"
+#include "elf_auxv.h"
 #include "path_number.h"
 #include "raw.h"
 #include <errno.h>
@@ -20,9 +21,12 @@ void md_boot(uintptr_t *stack) {
     md_decimal(pid,RAW0(getpid));
     md_decimal(uid,RAW0(getuid));
     md_decimal(mode,RAW1(prctl,PR_GET_SECCOMP));
-    md_decimal(count,launch.auxc);
+    size_t expected=launch.auxc;
+    for (size_t i=0;i<launch.auxc;++i)
+        if (launch.auxv[i].a_type==AT_EXECFD || launch.auxv[i].a_type==MD_AT_COOPERATIVE) --expected;
+    md_decimal(count,expected);
     if (launch.argc!=1) {
-        if (launch.argc!=6 || !md_equal(launch.argv[0],"native entry") || *launch.argv[1]
+        if (launch.auxc!=expected || launch.argc!=6 || !md_equal(launch.argv[0],"native entry") || *launch.argv[1]
                 || !md_equal(launch.argv[2],pid) || !md_equal(launch.argv[3],uid)
                 || !md_equal(launch.argv[4],mode) || !md_equal(launch.argv[5],count)
                 || launch.argv[6] || launch.envc!=1 || !md_equal(launch.env[0],"KEY=a b")
@@ -48,7 +52,7 @@ void md_boot(uintptr_t *stack) {
     if (!error) error = md_elf_prepare(&launch,&program,-1,&entry);
     if (error) md_die("prepare own executable",error);
     if (RAW1(close,fd) || entry.program!=entry.entry || entry.entry==(uintptr_t)_start
-            || entry.auxc!=launch.auxc || entry.auxv[entry.auxc].a_type!=AT_NULL)
+            || entry.auxc!=expected || entry.auxv[entry.auxc].a_type!=AT_NULL)
         md_die("native image identity",-EINVAL);
     md_elf_enter_native(entry.entry,entry.stack);
 }

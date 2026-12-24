@@ -59,7 +59,8 @@ int mdi_store_open_projection(struct md_inode_store *,struct md_inode_store **);
 enum mdi_query { MDI_NODE, MDI_FD, MDI_LOOKUP, MDI_DIRECTORY_NAME, MDI_READDIR,
     MDI_BEGIN_WRITE, MDI_COMMIT, MDI_ROLLBACK, MDI_EVENT, MDI_EVENT_TRIM,
     MDI_EVENT_END, MDI_EVENT_SCAN, MDI_EVENT_BIRTH, MDI_EVENT_NAMES, MDI_BACKING_OBJECT, MDI_FILE_PATH, MDI_ACL,
-    MDI_OVERLAY_LINK, MDI_OVERLAY_NATIVE_NAME, MDI_DATA_VERSION, MDI_ADD_NAME, MDI_DELETE_NAME, MDI_REPARENT,
+    MDI_OVERLAY_LINK, MDI_OVERLAY_NATIVE_NAME, MDI_DATA_VERSION, MDI_ADD_NAME, MDI_DELETE_NAME,
+    MDI_RETAIN_DIRECTORY_NAME, MDI_REPARENT,
     MDI_EMPTY, MDI_CREATE_OBJECT, MDI_IMPORT_SHARED, MDI_BIND_BODY, MDI_METADATA,
     MDI_RESERVE_FIRST, MDI_RESERVE_ADD, MDI_RESERVE_TAKE,
     MDI_DENTRY_CAPTURE, MDI_DENTRY_PATH, MDI_DENTRY_BIRTH,
@@ -383,6 +384,7 @@ int mdi_parent_writable(struct md_inode_store *, const struct mdi_node *);
 int mdi_ancestor(struct md_inode_store *, const char *ancestor, const char *child);
 int mdi_add_name(struct md_inode_store *, const char *parent, const char *name, const char *object);
 int mdi_delete_name(struct md_inode_store *, const char *parent, const char *name);
+int mdi_unlink_name(struct md_inode_store *,const struct mdi_location *);
 int mdi_reparent(struct md_inode_store *, const struct mdi_node *, const char *parent);
 int mdi_empty(struct md_inode_store *, const struct mdi_node *);
 struct mdi_birth_attributes {

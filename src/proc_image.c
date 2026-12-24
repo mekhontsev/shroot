@@ -76,6 +76,7 @@ long md_proc_image_capture(int process,enum md_proc_kind kind,int flags) {
 long md_proc_image_open(const struct md_fs *fs, enum md_proc_kind kind, int flags) {
     const struct md_process_image *image = fs->image;
     if (!image || !image->auxv_bytes) return -ENOTSUP;
+    if (fs->host_files) return md_proc_image_capture(md_native_tid(),kind,flags);
     if (flags & O_DIRECTORY) return -ENOTDIR;
     if ((flags & MD_O_ACCMODE) != O_RDONLY || (flags & O_TRUNC)) return -EACCES;
     if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) return -EEXIST;

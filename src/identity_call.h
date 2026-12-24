@@ -4,12 +4,13 @@
 #include <errno.h>
 #include <sys/syscall.h>
 
-#define MD_IDENTITY_CALLS(X) \
-    X(getuid) X(geteuid) X(getgid) X(getegid) \
+#define MD_IDENTITY_READS(X) X(getuid) X(geteuid) X(getgid) X(getegid)
+#define MD_IDENTITY_CONTROL(X) \
     X(getresuid) X(getresgid) X(setresuid) X(setresgid) \
     X(setuid) X(setgid) X(setreuid) X(setregid) \
     X(setfsuid) X(setfsgid) X(setgroups) X(getgroups) \
     X(capget) X(capset)
+#define MD_IDENTITY_CALLS(X) MD_IDENTITY_READS(X) MD_IDENTITY_CONTROL(X)
 
 static inline int md_identity_scalar_update(long number) {
     switch (number) {
@@ -28,7 +29,9 @@ static inline int md_identity_call(long number) {
 /* Scalar credential reads share namespace translation across entry transports.
  * Mutations and pointer-bearing queries retain their existing completion owner. */
 static inline int md_identity_scalar_call(long number) {
-    return number==SYS_getuid || number==SYS_geteuid || number==SYS_getgid || number==SYS_getegid;
+#define CASE(name) case SYS_##name:
+    switch (number) { MD_IDENTITY_READS(CASE) return 1; default: return 0; }
+#undef CASE
 }
 static inline long md_identity_scalar_result(const struct md_identity *identity,long number) {
     switch (number) {

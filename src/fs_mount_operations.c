@@ -232,7 +232,8 @@ static int anchor_path(struct md_filesystem *fs,const struct md_fs_anchor *origi
             return n<0 || (size_t)n>=capacity ? -ERANGE : 0;
         }
     }
-    int error=md_view_dentry_path(fs,fd,origin->mount,origin->dentry,origin->native_leaf,data,capacity);
+    struct md_view_dentry entry={origin->dentry,origin->native_leaf};
+    int error=md_view_dentry_path(fs,fd,origin->mount,&entry,data,capacity);
     if (!error && origin->child) {
         char *path=data;
         size_t length=strlen(path);
@@ -305,12 +306,8 @@ static int descriptor(struct md_filesystem *fs, const struct md_fs_request *q,
             && (r=execute_access(p->mount,q->directory[0],q->mode,p->identity.st_mode))) {
         out->error=r; return 1;
     }
-    if (md_view_inode(p->mount) && q->operation!=MD_FS_OBJECT_ID) {
-        if (q->operation==MD_FS_PATH) {
-            out->error=!output || !output->data ? -EINVAL
-                : md_view_path(fs,q->directory[0],p->mount,output->data,output->capacity);
-            if (!out->error) out->size=strlen(output->data)+1;
-        } else inode(fs,owner.mounts,p->mount,q,out,output);
+    if (md_view_inode(p->mount) && q->operation!=MD_FS_OBJECT_ID && q->operation!=MD_FS_PATH) {
+        inode(fs,owner.mounts,p->mount,q,out,output);
         return 1;
     }
     size_t capacity = output ? output->capacity : 0;
@@ -372,7 +369,9 @@ static int descriptor(struct md_filesystem *fs, const struct md_fs_request *q,
         if (!data || !capacity) r = -ERANGE;
         else if (owner.mounts!=fs->mounts) r=-ENOENT;
         else {
-            r = md_view_path(fs, q->directory[0], p->mount, data, capacity);
+            const struct md_view_dentry entry={0};
+            r=md_view_dentry_path(fs,q->directory[0],p->mount,
+                q->mode==MD_FS_PATH_DISPLAY ? &entry : NULL,data,capacity);
             if (!r) out->size = strlen(data)+1;
         }
         break;

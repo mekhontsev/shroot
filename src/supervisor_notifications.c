@@ -25,7 +25,6 @@
 #include "notification_result.h"
 #include "private_memory.h"
 #include "proc_file.h"
-#include "proc_paths.h"
 #include "process_image_view.h"
 #include "resource_order.h"
 #include "signal_delivery.h"
@@ -33,6 +32,7 @@
 #include "signal_view.h"
 #include "supervisor_actors.h"
 #include "supervisor_debug.h"
+#include "supervisor_domain.h"
 #include "supervisor_execution.h"
 #include "supervisor_fs.h"
 #include "supervisor_internal.h"
@@ -404,6 +404,9 @@ void handle_notification(const struct seccomp_notif *request) {
         else image_request(t, &q);
         return;
     }
+    if (t->phase==IDLE && q.data.instruction_pointer!=RAW_GATE && host_file_request(t,&q.data)) {
+        continue_or_delegate(t,&q); return;
+    }
     if (q.data.nr==SYS_getdents64 && t->phase==IDLE && q.data.instruction_pointer!=RAW_GATE) {
         struct md_proc_file *file=proc_file_capture(t,(int)q.data.args[0]);
         if (file) { CHECK(!t->proc.file); t->proc.file=file; delegate_begin(t,&q); return; }
@@ -448,15 +451,11 @@ void handle_notification(const struct seccomp_notif *request) {
         export_begin(t, &q); return;
     }
     if (t->phase==IDLE && q.data.instruction_pointer!=RAW_GATE) {
-        if (t->endpoint[0]) { delegate_begin(t,&q); return; }
+        if (t->endpoint[0] || (abi.files==MD_FILES_HOST && !md_domain_restricted(t->resources.fs))) {
+            delegate_begin(t,&q); return;
+        }
         struct md_fd_object *object=md_fd_origins_object(t->resources.files,(int)q.data.args[0],NULL);
-        /* Native FD identity alone cannot recover a logical path or provider.
-         * Discovery only chooses the adapter; it captures authority under the
-         * table turn, including descriptors received after fork. */
-        int tracked=object!=NULL; md_fd_object_release(object);
-        if (tracked) { delegate_begin(t,&q); return; }
-        struct md_proc_file *file=proc_file_capture(t,(int)q.data.args[0]);
-        if (file) { CHECK(!t->proc.file); t->proc.file=file; delegate_begin(t,&q); return; }
+        if (object) { md_fd_object_release(object); delegate_begin(t,&q); return; }
     }
     int fd = duplicate_fd(q.pid, (int)q.data.args[0]);
     if (md_task_descriptor_needs_export(fd) || fd == -ESRCH) {

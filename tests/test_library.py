@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import shutil
 import sqlite3
 import subprocess
 import tarfile
@@ -26,11 +27,17 @@ class CliHelpTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="shroot-probe-") as directory:
             helper = Path(directory) / "libshroot_guest_supervisor.so"
             helper.symlink_to((BUILD / "client-fixture/libshroot_guest_image.so").resolve(strict=True))
-            run = subprocess.run([BUILD / "shroot", "--runtime", directory, "--probe"],
-                                 capture_output=True, text=True)
-            self.assertEqual(42, run.returncode, run.stderr)
-            self.assertEqual([str(Path(directory) / "libshroot_guest_bootstrap.so"), "--probe"],
-                             run.stdout.splitlines())
+            cli = [BUILD / "shroot", "--runtime", directory, "--probe"]
+            missing = subprocess.run(cli, capture_output=True, text=True)
+            self.assertEqual(125, missing.returncode, missing)
+            bootstrap = Path(directory) / "libshroot_guest_bootstrap.so"
+            bootstrap.symlink_to(helper)
+            # A host runtime can probe without the image worker.
+            local = shutil.copy(BUILD / "shroot", directory)
+            for command in (cli, [local, "--probe"]):
+                run = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(42, run.returncode, run.stderr)
+                self.assertEqual([str(bootstrap), "--probe"], run.stdout.splitlines())
 
     def test_launch_help_without_runtime_or_library(self):
         with tempfile.TemporaryDirectory(prefix="shroot-help-") as directory:
@@ -194,6 +201,7 @@ class LibraryTest(FixtureWatchdog, unittest.TestCase):
         self.call("exec", "first", "--env", "LIBSHROOT_TEST=retained ' value", "--",
                   "/bin/client-guest", "spaces ' ; $(false)")
         self.call("exec", "first", "--", "/bin/client-guest", "exit42", code=42)
+        self.call("exec", "first", "/bin/client-guest", "exit42", code=42)
         self.call("resolver", "first", "nameserver 192.0.2.1\n", "--replace")
         backup = self.root / "backup.tar.zst"
         self.call("backup", "first", backup)

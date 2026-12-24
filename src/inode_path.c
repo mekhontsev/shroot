@@ -242,7 +242,7 @@ int mdi_ancestor(struct md_inode_store *s, const char *ancestor, const char *chi
 }
 
 static int path_name(struct md_inode_store *s, const struct mdi_node *node, struct mdi_path_name *name) {
-    int directory=node->kind==S_IFDIR;
+    int directory=node->kind==S_IFDIR && node->attached;
     struct mdi_cache_key key={.query=directory ? MDI_DIRECTORY_NAME : MDI_FILE_PATH,
         .id=node->id,.name=directory ? node->parent : NULL};
     if (mdi_cache_name_get(s,&key,name)) return 0;
@@ -252,7 +252,7 @@ static int path_name(struct md_inode_store *s, const struct mdi_node *node, stru
     if (!r && directory) r=mdi_bind_id(q,2,node->id);
     if (!r) {
         int rc=mdi_step(s,q);
-        if (rc!=SQLITE_ROW) r=rc==SQLITE_DONE ? (directory ? -ENOENT : -ENOTSUP) : mdi_sql_failure(rc);
+        if (rc!=SQLITE_ROW) r=rc==SQLITE_DONE ? (node->kind==S_IFDIR ? -ENOENT : -ENOTSUP) : mdi_sql_failure(rc);
         else {
             if (directory) memcpy(name->parent,node->parent,33);
             else r=mdi_read_id(q,0,name->parent);
@@ -264,13 +264,13 @@ static int path_name(struct md_inode_store *s, const struct mdi_node *node, stru
     if (!r) mdi_cache_name_put(s,&key,name);
     return r;
 }
-static int directory_path(struct md_inode_store *s, struct mdi_node node, char *out, size_t size) {
+static int directory_path(struct md_inode_store *s,struct mdi_node node,int retained,char *out,size_t size) {
     int r = node.kind == S_IFDIR ? 0 : -ENOTDIR;
     char path[PATH_MAX];
     char *p=path+sizeof(path)-1;
     *p=0;
     if (!r && node.native) {
-        if (!node.attached) return -ENOENT;
+        if (!node.attached && !retained) return -ENOENT;
         /* Names below the catalogue anchor are already in guest order. */
         size_t n=strlen(node.backing+32);
         p-=n;
@@ -278,7 +278,7 @@ static int directory_path(struct md_inode_store *s, struct mdi_node node, char *
         r=mdi_leaf_anchor(s,node.backing,&node);
     }
     while (!r && strcmp(node.id, mdi_root(s))) {
-        if (!strcmp(node.id, s->lifetime->scope)) return -ENOENT;
+        if ((!node.attached && !retained) || !strcmp(node.id,s->lifetime->scope)) return -ENOENT;
         struct mdi_path_name name;
         r=path_name(s,&node,&name);
         if (!r) {
@@ -369,21 +369,28 @@ int mdi_dentry_move(struct md_inode_store *s,uint64_t id,const char *parent,cons
     if (!r && sqlite3_changes(s->db)!=1) r=-ESTALE;
     sqlite3_finalize(q); return r;
 }
+static int deleted_path(char *out,size_t length,size_t size) {
+    if (length+sizeof(" (deleted)")>size) return -ERANGE;
+    memcpy(out+length," (deleted)",sizeof(" (deleted)"));
+    return 0;
+}
 static int path_below(struct md_inode_store *s,const struct mdi_node *parent,const char *suffix,
         int deleted,char *out,size_t size) {
-    int r=directory_path(s,*parent,out,size);
+    int r=directory_path(s,*parent,deleted,out,size);
     if (r) return r;
     size_t n=strlen(out),length=strlen(suffix);
     if (n==1) n=0;
-    if (n+1+length+(deleted ? sizeof(" (deleted)") : 1)>size) return -ERANGE;
+    if (n+1+length>=size) return -ERANGE;
     out[n++]='/';
-    memcpy(out+n,suffix,length);
-    if (deleted) memcpy(out+n+length," (deleted)",sizeof(" (deleted)"));
-    else out[n+length]=0;
-    return 0;
+    memcpy(out+n,suffix,length+1);
+    return deleted ? deleted_path(out,n+length,size) : 0;
 }
 static int dentry_path(struct md_inode_store *s,const struct mdi_node *node,uint64_t id,
         int native_birth,char *out,size_t size) {
+    if (node->kind==S_IFDIR && !node->attached) {
+        int r=directory_path(s,*node,1,out,size);
+        return r ? r : deleted_path(out,strlen(out),size);
+    }
     if (node->native || node->kind==S_IFDIR || (!id && !native_birth))
         return mdi_node_path(s,node,out,size);
     enum mdi_query slot=id ? MDI_DENTRY_PATH : MDI_DENTRY_BIRTH;
@@ -408,9 +415,9 @@ static int dentry_path(struct md_inode_store *s,const struct mdi_node *node,uint
     return r ? r : path_below(s,&loc.parent,loc.name,deleted,out,size);
 }
 int md_inode_dentry_path(struct md_inode_store *s,int fd,uint64_t id,int native_birth,char *out,size_t size) {
+    if (fd==MD_INODE_ROOT && !id && !native_birth) return md_inode_path(s,fd,out,size);
     if (!out) return -EFAULT;
     if (!size) return -ERANGE;
-    if (!id && !native_birth) return md_inode_path(s,fd,out,size);
     int r=mdi_begin(s,0);
     if (r) return r;
     struct mdi_node node;
@@ -450,7 +457,7 @@ int mdi_observe_regular(struct md_inode_store *s,const struct stat *physical,con
     return r;
 }
 int mdi_node_path(struct md_inode_store *s, const struct mdi_node *node, char *out, size_t size) {
-    if (node->kind==S_IFDIR) return directory_path(s,*node,out,size);
+    if (node->kind==S_IFDIR) return directory_path(s,*node,0,out,size);
     struct mdi_node parent;
     if (node->native) {
         int r=mdi_leaf_anchor(s,node->backing,&parent);
@@ -476,6 +483,6 @@ int md_inode_realpath(struct md_inode_store *s, int base, const char *path, char
 int mdi_location_path(struct md_inode_store *s, const struct mdi_location *location, char *out, size_t size) {
     if (!out) return -EFAULT;
     if (!size) return -ERANGE;
-    if (location->node.kind == S_IFDIR) return directory_path(s, location->node, out, size);
+    if (location->node.kind == S_IFDIR) return directory_path(s,location->node,0,out,size);
     return path_below(s,&location->parent,location->name,0,out,size);
 }

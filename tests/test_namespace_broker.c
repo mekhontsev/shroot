@@ -1152,7 +1152,7 @@ static struct {
     struct md_namespace_broker *broker;
     struct md_fs_worker *worker;
     struct md_entry_channel channel;
-    int listener,received,control,native,retained;
+    int listener,received,control,native,retained,handoff;
     pid_t owner;
 } registration;
 static void registration_control(pid_t pid,struct md_entry_channel *c) {
@@ -1166,10 +1166,22 @@ static void registration_control(pid_t pid,struct md_entry_channel *c) {
         uint64_t args[6]={7,0,1,registration.native==2 ? (uint64_t)-1 : 0};
         md_broker_entry_effect(c,SYS_epoll_pwait,args,registration.native==2);
         assert(c->native_interruptible==(registration.native==2));
-        assert(atomic_load(&c->control_awake)==(registration.native==1));
+        assert(atomic_load(&c->control_awake)==(registration.native==1 ? MD_ENTRY_SCANNING : MD_ENTRY_UNWATCHED));
         return;
     }
     md_broker_entry_reply(registration.broker,c,MD_ENTRY_COMPLETED,0);
+    if (registration.handoff) {
+        /* The caller can publish and park before this callback retires.
+         * No notification or resume will rescue its next request. */
+        registration.handoff=0;
+        assert(c->receipt==c->sequence && atomic_load(&c->state)==MD_ENTRY_RESPONSE);
+        ++c->sequence;
+        int unannounced=!md_entry_publish_request(c,MD_ENTRY_REQUEST);
+        unsigned expected;
+        assert(unannounced);
+        assert(md_entry_prepare_reply_wait(c,0,&unannounced,&expected)==MD_REPLY_FUTEX);
+        assert(expected==MD_ENTRY_REQUEST);
+    }
 }
 static void registration_delegate(const struct seccomp_notif *request) {
     assert(request->data.nr==SYS_gettid && !registration.received++);
@@ -1347,11 +1359,16 @@ static void registration_retirement(const char *store,int control) {
         assert(!md_broker_entry_progress(registration.broker));
         registration.retained=0;
         md_broker_entry_reply(registration.broker,c,MD_ENTRY_COMPLETED,0);
+        registration.handoff=1;
+        uint64_t final=c->sequence+2;
         ++c->sequence;
         assert(md_entry_publish_request(c,MD_ENTRY_REQUEST));
         md_broker_resumed(registration.broker,c->owner);
         assert(md_broker_entry_progress(registration.broker));
-        assert(atomic_load(&c->state)==MD_ENTRY_RESPONSE && c->receipt==c->sequence);
+        /* A burst may hit its fairness bound between the two requests. */
+        if (atomic_load(&c->state)==MD_ENTRY_REQUEST) assert(md_broker_entry_progress(registration.broker));
+        assert(atomic_load(&c->state)==MD_ENTRY_RESPONSE && c->receipt==final);
+        assert(!md_broker_entry_progress(registration.broker));
     }
     assert(write(sockets[0],"c",1)==1); int status;
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));

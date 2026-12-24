@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_filter_program.h"
-#include "pid_filter_program.h"
+#include "process_filter_program.h"
 #include "interception.h"
 #include "interception_route.h"
 #include <assert.h>
@@ -41,12 +41,113 @@ static void robust_routing(struct md_interception_routes *routes,struct md_inter
     puts("PASS robust routes: managed registration and query share an owner independently of host traps");
 }
 
+static void file_mapping_routes(struct md_interception_routes *routes,struct md_interception_abi abi) {
+    const enum md_file_scope scopes[]={MD_FILES_DIRECTORY,MD_FILES_NAMESPACE,MD_FILES_HOST};
+    struct md_fd_selector_view view={.active=1U<<MD_FD_SELECTOR_PROC};
+    view.bits[MD_FD_SELECTOR_PROC][0]=1U<<7;
+    for (unsigned i=0;i<sizeof(scopes)/sizeof(*scopes);++i) {
+        abi.files=scopes[i];
+        assert(!md_interception_routes_init(routes,&abi));
+        struct seccomp_data call={.arch=AUDIT_ARCH_AARCH64,.nr=SYS_mmap,
+            .instruction_pointer=0x4010000004,.args={0,4096,PROT_READ,MAP_PRIVATE,8,0}};
+        uint32_t result;
+        assert(!md_interception_routes_eval(routes,&view,0,&call,&result));
+        assert(result==(abi.files==MD_FILES_HOST ? SECCOMP_RET_ALLOW : SECCOMP_RET_TRACE|MD_INTERCEPT_MEMORY));
+        call.args[3]|=MAP_FIXED;
+        assert(!md_interception_routes_eval(routes,&view,0,&call,&result));
+        assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_MEMORY));
+        call.args[3]=MAP_SHARED; call.args[4]=7;
+        assert(!md_interception_routes_eval(routes,&view,0,&call,&result));
+        assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_PROC));
+        call.args[3]|=MAP_ANONYMOUS;
+        assert(!md_interception_routes_eval(routes,&view,0,&call,&result) && result==SECCOMP_RET_ALLOW);
+    }
+}
+
+static void host_view_routes(struct md_interception_routes *routes,struct md_interception_abi abi) {
+    const struct md_fd_selector_view empty={0};
+    const int names[]={SYS_mkdirat,SYS_unlinkat,SYS_mknodat,SYS_symlinkat,
+        SYS_renameat,SYS_renameat2,SYS_lsetxattr,SYS_lremovexattr};
+    const int ids[]={SYS_getuid,SYS_getgid,SYS_geteuid,SYS_getegid};
+    const enum md_file_scope scopes[]={MD_FILES_HOST,MD_FILES_DIRECTORY,MD_FILES_NAMESPACE};
+    for (unsigned i=0;i<sizeof(scopes)/sizeof(*scopes);++i) {
+        abi.files=scopes[i];
+        assert(!md_interception_routes_init(routes,&abi));
+        struct seccomp_data call={.arch=AUDIT_ARCH_AARCH64,.instruction_pointer=0x4010000004};
+        uint32_t result;
+        for (unsigned k=0;k<sizeof(names)/sizeof(*names);++k) {
+            call.nr=names[k];
+            assert(!md_interception_routes_eval(routes,&empty,0,&call,&result));
+            assert(result==(abi.files==MD_FILES_HOST ? SECCOMP_RET_ALLOW : SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH));
+            assert(!md_interception_routes_eval(routes,&empty,MD_ROUTE_HOST_VIEW|MD_ROUTE_PID,&call,&result));
+            assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH));
+        }
+        for (unsigned k=0;k<sizeof(ids)/sizeof(*ids);++k) {
+            call.nr=ids[k];
+            assert(!md_interception_routes_eval(routes,&empty,0,&call,&result));
+            assert(result==(abi.files==MD_FILES_HOST ? SECCOMP_RET_ALLOW : SECCOMP_RET_TRACE|MD_INTERCEPT_IDENTITY));
+            assert(!md_interception_routes_eval(routes,&empty,MD_ROUTE_HOST_VIEW|MD_ROUTE_PID,&call,&result));
+            assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_IDENTITY));
+        }
+        call.instruction_pointer=abi.svc_return+4;
+        assert(!md_interception_routes_eval(routes,&empty,MD_ROUTE_HOST_VIEW,&call,&result));
+        assert(result==(SECCOMP_RET_TRACE|MD_INTERCEPT_CHECKPOINT));
+        call.instruction_pointer=abi.raw_gate;
+        assert(!md_interception_routes_eval(routes,&empty,MD_ROUTE_HOST_VIEW,&call,&result));
+        assert(result==SECCOMP_RET_ALLOW);
+        call.instruction_pointer=0x4010000004;
+        call.nr=SYS_openat;
+        assert(!md_interception_routes_eval(routes,&empty,0,&call,&result) && result==SECCOMP_RET_USER_NOTIF);
+        call.nr=SYS_linkat; call.args[4]=AT_SYMLINK_FOLLOW;
+        assert(!md_interception_routes_eval(routes,&empty,0,&call,&result)
+            && result==(SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH));
+    }
+}
+static void native_routes(struct md_interception_abi abi) {
+    abi.files=MD_FILES_NATIVE;
+    abi.host_policy=0;
+    struct md_interception_program code;
+    md_interception_program_build(&abi,&code);
+    struct sock_fprog program={code.count,code.code};
+    struct seccomp_data call={.arch=AUDIT_ARCH_AARCH64,.instruction_pointer=0x4010000004};
+    uint32_t result;
+    for (int nr=0;nr<512;++nr) {
+        call.nr=nr;
+        unsigned expected=nr==SYS_execve || nr==SYS_execveat ? SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH
+            : nr==SYS_clone || nr==SYS_clone3 ? SECCOMP_RET_TRACE|MD_INTERCEPT_FD : SECCOMP_RET_ALLOW;
+        assert(!md_seccomp_program_eval(&program,&call,&result) && result==expected);
+    }
+    const int direct[]={SYS_openat,SYS_fstat,SYS_newfstatat,SYS_statx,SYS_getuid,SYS_read,
+        SYS_write,SYS_getdents64,SYS_futex,SYS_rt_sigaction,SYS_seccomp,SYS_mmap};
+    for (unsigned i=0;i<sizeof(direct)/sizeof(*direct);++i) {
+        assert(!md_seccomp_program_constant(&program,direct[i],call.arch,&result));
+        assert(result==SECCOMP_RET_ALLOW);
+    }
+    call.nr=SYS_prctl;
+    call.args[0]=MD_GUEST_BUFFER;
+    assert(!md_seccomp_program_eval(&program,&call,&result) && result==SECCOMP_RET_ALLOW);
+    call.instruction_pointer=abi.raw_gate;
+    assert(!md_seccomp_program_eval(&program,&call,&result) && result==SECCOMP_RET_USER_NOTIF);
+    call.nr=SYS_execve;
+    assert(!md_seccomp_program_eval(&program,&call,&result) && result==(SECCOMP_RET_TRACE|MD_INTERCEPT_EXEC));
+    call.instruction_pointer=abi.task_return;
+    call.nr=SYS_close;
+    assert(!md_seccomp_program_eval(&program,&call,&result) && result==(SECCOMP_RET_TRACE|MD_INTERCEPT_TASK));
+    call.instruction_pointer=abi.ready+4;
+    call.nr=SYS_gettid;
+    assert(!md_seccomp_program_eval(&program,&call,&result) && result==(SECCOMP_RET_TRACE|MD_INTERCEPT_CHECKPOINT));
+    call.arch=0;
+    assert(!md_seccomp_program_eval(&program,&call,&result) && result==SECCOMP_RET_KILL_PROCESS);
+}
 static void routing_contract(void) {
     static struct md_interception_routes routes;
     struct md_interception_abi abi={.raw_gate=0x2010000000,.watch_return=0x2010000010,
         .task_return=0x2010000020,.native_return=0x2010000030,.adapter_native_return=0x2010000040,.ready=0x2010000100,
-        .buffer_admit=0x2010000200,.svc_return=0x2010000300,.host_policy=1,.filesystem_endpoint=1};
+        .buffer_admit=0x2010000200,.svc_return=0x2010000300,.host_policy=1,.files=MD_FILES_NAMESPACE};
     robust_routing(&routes,abi);
+    file_mapping_routes(&routes,abi);
+    host_view_routes(&routes,abi);
+    native_routes(abi);
     assert(!md_interception_routes_init(&routes,&abi));
     const int checkpoints[]={SYS_gettid,SYS_getpid,SYS_getuid,SYS_geteuid,SYS_getgid,SYS_getegid,SYS_getppid};
     struct sock_fprog base={routes.base.count,routes.base.code};
@@ -88,7 +189,7 @@ static void routing_contract(void) {
         .instruction_pointer=0x4010000004};
     const unsigned driver=_IOWR('z',19,uint64_t);
     struct md_interception_abi directory=abi;
-    directory.filesystem_endpoint=0;
+    directory.files=MD_FILES_DIRECTORY;
     struct md_interception_program plain;
     md_interception_program_build(&directory,&plain);
     struct sock_fprog directory_filter={plain.count,plain.code};
@@ -260,7 +361,7 @@ static void service_filters(void) {
         const uintptr_t *s=sites[layout];
         struct md_interception_abi abi={.raw_gate=s[0],.task_return=s[1],.native_return=s[2],
             .adapter_native_return=s[3],.host_policy=1};
-        struct md_pid_filter_program pid;
+        struct md_process_filter_program pid;
         struct md_interception_program signals;
         md_pid_filter_build(&abi,&pid);
         md_signal_program_build(&abi,&signals);
@@ -291,12 +392,12 @@ static void service_filters(void) {
     }
 }
 static void pid_filter(void) {
-    struct md_pid_filter_program p;
+    struct md_process_filter_program p;
     const uintptr_t gate=UINT64_C(0x2012345678),task=UINT64_C(0x3012345698),native=UINT64_C(0x40123456a8);
     const uintptr_t adapter=UINT64_C(0x50123456b8);
     struct md_interception_abi abi={.raw_gate=gate,.task_return=task,.native_return=native,.adapter_native_return=adapter};
     md_pid_filter_build(&abi,&p);
-    assert(p.count && p.count<=MD_PID_FILTER_INSTRUCTIONS);
+    assert(p.count && p.count<=MD_PROCESS_FILTER_INSTRUCTIONS);
     const uintptr_t sites[]={gate,gate+4,gate+(UINT64_C(1)<<32),0,
         task,task+4,task-(UINT64_C(1)<<32),native,native+4,native+(UINT64_C(1)<<32),
         adapter,adapter+4,adapter-(UINT64_C(1)<<32)};

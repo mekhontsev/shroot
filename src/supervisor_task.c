@@ -1184,7 +1184,7 @@ static int publish_birth(struct thread *t,pid_t child,unsigned event) {
      * not publish the parent's pending clone exit as a child stop. */
     c->debug.call_active=0;
     inherit_trace_options(c,t);
-    c->process_op.filter=t->process_op.filter;
+    c->process_op.selectors=t->process_op.selectors;
     int prior=t->seccomp.admission_policy_valid && !(t->process_op.cloning&CLONE_THREAD);
     c->seccomp.guest_filter_count=prior ? t->seccomp.admission_guest_filter_count : t->seccomp.guest_filter_count;
     md_seccomp_policy_replace(&c->seccomp.policy,prior ? t->seccomp.admission_policy : t->seccomp.policy);
@@ -1439,7 +1439,7 @@ static void adopt_executing_thread(struct thread *t,struct thread *former) {
     inherit_trace_options(t,former);
     t->debug.call_active=former->debug.call_active;
     t->debug.step_call=former->debug.step_call;
-    t->process_op.filter=former->process_op.filter;
+    t->process_op.selectors=former->process_op.selectors;
     t->seccomp.guest_filter_count=former->seccomp.guest_filter_count;
     md_seccomp_policy_replace(&t->seccomp.policy,NULL);
     t->seccomp.policy=former->seccomp.policy; former->seccomp.policy=NULL;

@@ -184,8 +184,9 @@ semantics even when the host device cannot be opened.
 `test_device_bind.py BUILD STORE` runs the bind fixture in an installed guest
 without guest Python.
 
-`guest_proc_fifo_names` checks named FIFO proc links through rename, unlink,
-name reuse, FD duplication and pinned links in a minimal store. The installed
+`guest_proc_fifo_names` checks named FIFO and directory proc links through
+rename, removal and name reuse in a minimal store. It covers duplicated and
+pinned links, and distinguishes deleted directory names from `getcwd`. The installed
 guest check `test_proc_inspection.py BUILD STORE` additionally covers process
 and descriptor enumeration, scoped proc opens, active and protected children,
 and `O_NOATIME` ownership. Guest assertions are in

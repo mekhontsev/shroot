@@ -3,6 +3,7 @@
 #include "kernel_profile.h"
 #endif
 #include "bootstrap_arguments.h"
+#include "client_protocol.h"
 #include "cgroup.h"
 #include "launch_resources.h"
 #include "elf_admission.h"
@@ -761,15 +762,15 @@ static void supervisor_sigsys(int signal,siginfo_t *info,void *context) {
     if (RAW3(tgkill,RAW0(getpid),RAW0(gettid),signal)<0) RAW1(exit_group,125);
 }
 
-static struct md_launch_entry entry_admission(int mode,int machine_requested) {
+static struct md_launch_entry entry_admission(int mode,int machine_requested,int channels) {
     int observed=mode==SECCOMP_MODE_DISABLED || mode==SECCOMP_MODE_FILTER;
     /* Base preserves existing SVC sites. An explicit ABI request replaces
      * no instruction; guest filters still need their own policy admission. */
     return (struct md_launch_entry){
         .kernel_filtered=mode!=SECCOMP_MODE_DISABLED,
         .original_site=!observed || (!machine_requested && mode==SECCOMP_MODE_FILTER),
-        .cooperative=observed,
-        .machine=observed && machine_requested
+        .cooperative=channels && observed,
+        .machine=channels && observed && machine_requested
     };
 }
 
@@ -785,6 +786,14 @@ static int buffer_copy_fd(pid_t actor,const struct md_fd_order *turn,int number)
 }
 
 int main(int argc, char **argv) {
+    if (argc>1 && !strcmp(argv[1],SHROOT_CLIENT_OPTION)) {
+        /* The library grants admission before we create any descendants.
+         * As for native launch, completion is the job's exit status. */
+        if (argc<7 || strcmp(argv[2],"0") || !md_host_mode(argv[4])
+                || md_client_admit(0) || close(SHROOT_CLIENT_FD)) return 125;
+        argv[2]=argv[0];
+        argv+=2; argc-=2;
+    }
     /* A private service descriptor may later occupy a closed standard slot. */
     int inherited_flags[3];
     for (int fd=0;fd<3;++fd) {
@@ -938,7 +947,9 @@ int main(int argc, char **argv) {
      * environment. This does not grant native effects or capture its filter. */
     int mode = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
     int query_errno = mode<0 ? errno : 0;
-    launch_entry=entry_admission(mode,machine_entry_requested);
+    /* Only a launch with a worker provisions shared entry channels. The
+     * initial filter and every replacement image use this same decision. */
+    launch_entry=entry_admission(mode,machine_entry_requested,store!=NULL);
     int report_entry=statistics || diagnostics;
 #ifdef MD_KERNEL_TESTING
     const char *entry_report=getenv("SHROOT_TEST_REPORT_ENTRY");
@@ -951,6 +962,7 @@ int main(int argc, char **argv) {
             !entry_option ? "default" : machine_entry_requested ? "lazy" : "base",
             machine_entry_admitted() ? "lazy" : "base",
             !machine_entry_requested ? "base-requested" :
+                !store ? "no-entry-channel" :
                 !machine_entry_admitted() ? "unobserved-launch-policy" : "launch-admitted",
             inherited_no_new_privs,mode,query_errno);
     CHECK(argument < argc);
@@ -958,8 +970,20 @@ int main(int argc, char **argv) {
     if (store || argument+2!=argc || strcmp(argv[argument+1],"--probe")) {
         REQUIRE_STATUS(md_bootstrap_arguments(&plan,argv+argument+1,0,NULL));
         CHECK(plan.namespaced==!!store && (!store || !strcmp(plan.root,endpoint)));
+        if (!plan.root && (virtual_identity || selected_hostname || admitted_path
+                || attachment_count || gamepad_endpoint || usb_provider || network_profile.stack_selected
+                || md_network_profile_arguments(&network_profile,NULL))) {
+            fputs("Shroot: host files cannot be combined with guest configuration\n",stderr);
+            return 125;
+        }
     }
     CHECK(!image_layout_prepare(argv[argument]));
+    if (!plan.root && plan.command) {
+        REQUIRE_STATUS(md_task_capabilities(getpid(),&launch_identity.caps));
+        int bits=prctl(PR_GET_SECUREBITS,0,0,0,0);
+        CHECK(bits>=0);
+        launch_identity.caps.securebits=(unsigned)bits;
+    }
     struct md_process_signals inherited;
     CHECK(md_process_signals_open(&inherited) >= 0);
     signal_fd = inherited.fd;
@@ -988,7 +1012,7 @@ int main(int argc, char **argv) {
             _exit(125);
         CHECK(!fcntl(channel[1],F_SETFD,0));
         char **boot=argv+argument;
-        if (store && machine_entry_admitted()) {
+        if (machine_entry_admitted()) {
             /* The initial filter precedes READY. Reuse a consumed supervisor
              * argument in this child; never consult the guest env on exec. */
             boot[-1]=boot[0]; boot[0]="--observe-code-writes"; --boot;
@@ -1066,6 +1090,7 @@ int main(int argc, char **argv) {
     } else {
         direct_root=plan.root;
         CHECK(!md_resources_init(&initial->resources,NULL));
+        if (!plan.root) initial->resources.host_namespaces=md_resources_namespace_flags(~0UL);
     }
     /* The launcher's standard streams are already shared with the stopped
      * child. Pin only their identity, so later dumpability/filter changes do

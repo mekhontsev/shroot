@@ -485,9 +485,12 @@ an enrollment hint: the broker validates the live task, channel, sequence and
 stop state before execution. Unsupported endpoints, restricted service gates
 and send failures (including queue exhaustion) retain the notification wake.
 File requests still wake their worker directly; hot exchanges need no wake syscall.
-If a caller skipped the wake because the owner was active and the request is
-still unclaimed when the caller would sleep, it confirms enrollment once through
-the listener. An interrupted notification is retried without resubmitting the operation.
+Both queued and actively scanned channels can suppress the initial wake.
+Before sleeping on an unclaimed request, the caller checks the designated
+owner again. Only an active scan guarantees a final check of that channel
+before the owner can sleep. Otherwise the caller confirms enrollment once
+through the listener. An interrupted notification is retried without
+resubmitting the operation.
 Each owner watches only channels enrolled by an exact wake or retained pending
 request. Registration does not enroll an idle channel. The existing atomic
 park/request handshake removes inactive channels; retirement and resume enroll
@@ -1195,8 +1198,8 @@ after its immediate work (or resource-queue admission), avoiding a redundant
 client wake/park. This is local feedback, not CPU-affinity or scheduler policy.
 When an FD request is already visible, an idle worker yields to its listener
 instead of spending the remaining spin budget waiting for another memory request.
-The worker clears its awake publication at the actual poll boundary; the
-supervisor clears its control publication when leaving its bounded burst.
+The worker withdraws its scan at the actual poll boundary; the supervisor
+withdraws its scan when releasing a channel or leaving its bounded burst.
 The shared request/native-result check and producer's wake check form a
 sequentially consistent handshake: work observed during parking forces a
 nonblocking poll, which still services other sources before the next burst.

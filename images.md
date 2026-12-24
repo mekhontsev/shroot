@@ -24,9 +24,9 @@ shroot inspect /host/instance
 shroot format
 shroot import-version
 shroot prepare /host/instance
-shroot run /host/instance -- /bin/sh
-shroot run /host/instance --user 1000:1000 -- /bin/sh
-shroot run /host/instance --bind /host/project /mnt -- /bin/sh
+shroot run /host/instance /bin/sh
+shroot run /host/instance --user 1000:1000 /bin/sh
+shroot run /host/instance --bind /host/project /mnt /bin/sh
 shroot import /host/layout /host/image2 --preserve-ownership --layers /host/layers
 shroot rootfs /host/rootfs.tar.gz /host/rootfs-image
 shroot backup /host/instance /host/backup.tar.zst
@@ -63,10 +63,12 @@ temporary-file/atomic-rename protocol; an error after publication does not
 authorize deleting the committed store. Older managers reject format 2 instead
 of silently selecting a different path. No working-store switch is exposed yet.
 
-`run` combines Entrypoint and Cmd; arguments after `--` replace Cmd.
+Launch options end at the first positional argument or an explicit `--`.
+`run` combines Entrypoint and Cmd; supplied arguments replace Cmd. Use
+`shroot run /host/instance -- -v` to pass a leading option to Entrypoint.
 `exec` requires an explicit command and ignores Entrypoint/Cmd. `login` uses the
-selected account's home directory and login shell, or the explicit command after
-`--`. HOME, SHELL, USER and LOGNAME derive from `/etc/passwd`; a missing numeric
+selected account's home directory and login shell, or an explicit command.
+HOME, SHELL, USER and LOGNAME derive from `/etc/passwd`; a missing numeric
 account falls back to `/` and `/bin/sh` without creating an account. Image Env
 overrides account defaults for run/exec, while login selects account defaults;
 explicit `--env` values override both. Both use the same

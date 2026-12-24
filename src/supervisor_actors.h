@@ -2,6 +2,7 @@
 #define MD_SUPERVISOR_ACTORS_H
 
 #include "supervisor_thread.h"
+#include "interception.h"
 #include "fd_channel.h"
 #include "task_filter.h"
 #include "namespace_broker.h"
@@ -15,7 +16,7 @@ struct task_action {
     enum md_task_call_boundary boundary;
     int selector_number;
     unsigned selector_instructions,selector_width;
-    int pid_filter;
+    enum md_process_selector process_filter;
     int number;
     struct thread *requester, *actor;
     struct md_fd_selector *group;
@@ -86,7 +87,7 @@ int task_action_borrowable(struct thread *p,struct thread *requester);
 struct task_action *task_remote_action(const struct thread *target);
 void task_action_start(struct thread *t);
 void selector_describe_pending(const struct thread *t);
-void pid_filter_begin(struct thread *t,const struct user_pt_regs *continuation,
+void process_filter_begin(struct thread *t,enum md_process_selector selector,const struct user_pt_regs *continuation,
         void (*complete)(struct thread *,long));
 /* At an owned return, drain deferred table coverage before continuing.
  * Zero: ready. Otherwise retry owns the continuation or cleanup has begun. */

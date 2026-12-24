@@ -110,7 +110,8 @@ static void explore(const struct exchange *x) {
             if (__builtin_popcount(schedule)!=3) continue;
             ++orders;
             atomic_store(&channel.state,x->from);
-            atomic_store(&channel.awake,1); atomic_store(&channel.control_awake,1);
+            atomic_store(&channel.awake,MD_ENTRY_SCANNING);
+            atomic_store(&channel.control_awake,MD_ENTRY_SCANNING);
             atomic_store(&channel.sleeping,0);
             channel.call.reserved=x->owner==MD_ENTRY_SUPERVISOR_OWNER ? MD_ENTRY_BUFFER_CONTROL : MD_ENTRY_SYSCALL;
             step=0; queued=0; asleep=0;
@@ -128,6 +129,31 @@ static void explore(const struct exchange *x) {
         assert(drop_wake ? lost>0 : lost==0);
     }
 }
+/* The first wake was suppressed by an active scan. Race its withdrawal
+ * against the caller registering for a reply. No extra wake is delivered:
+ * the owner's final check alone must keep the request runnable. */
+static void explore_scan_exit(const struct exchange *x) {
+    unsigned confirmed=0,delegated=0;
+    for (schedule=0;schedule<(1u<<STEPS);++schedule) {
+        if (__builtin_popcount(schedule)!=3) continue;
+        atomic_store(&channel.state,MD_ENTRY_REQUEST);
+        atomic_store(&channel.sleeping,0);
+        atomic_store(md_entry_owner_awake(&channel,x->owner),MD_ENTRY_SCANNING);
+        channel.call.reserved=x->owner==MD_ENTRY_WORKER_OWNER ? MD_ENTRY_SYSCALL : MD_ENTRY_BUFFER_CONTROL;
+        step=0; queued=0; asleep=0;
+        pthread_t peer;
+        assert(!pthread_create(&peer,NULL,waiter,(void *)x));
+        unsigned expected;
+        int unannounced=1;
+        enum md_reply_park park=md_entry_prepare_reply_wait(&channel,0,&unannounced,&expected);
+        assert(!pthread_join(peer,NULL));
+        assert(step==STEPS && !asleep && !unannounced && expected==MD_ENTRY_REQUEST);
+        confirmed+=park==MD_REPLY_ENROLL;
+        delegated+=park==MD_REPLY_FUTEX;
+    }
+    /* Only the schedule with all three caller steps first sees a live scan. */
+    assert(confirmed==19 && delegated==1);
+}
 void exchange_lifecycle_model(void);
 int main(void) {
     sender=pthread_self();
@@ -139,7 +165,10 @@ int main(void) {
         {"native offer",0,MD_ENTRY_REQUEST,MD_ENTRY_NATIVE,1,0},
         {"native completion",0,MD_ENTRY_NATIVE,MD_ENTRY_RESPONSE,1,1},
     };
-    for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) explore(&cases[i]);
+    for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
+        explore(&cases[i]);
+        if (!cases[i].reply) explore_scan_exit(&cases[i]);
+    }
     puts("PASS exchange model: all 20 schedules per handoff; dropping an obligatory wake strands the waiter");
     exchange_lifecycle_model();
     return 0;

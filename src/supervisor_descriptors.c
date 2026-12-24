@@ -1147,9 +1147,9 @@ int fd_native_classify(struct thread *t,const struct seccomp_data *call,unsigned
             : cookie!=MD_INTERCEPT_PROC && cookie!=MD_INTERCEPT_WATCH) return 0;
     struct md_fd_order turn={0};
     if (!try_file_turn(t,&turn)) return 0;
-    /* The sole table owner cannot replace the slot before its continuation. No
-     * turn is held across blocking IO, and an absent annotation is no proof.
-     * Read actual syscall arguments, never trust an application's TRACE data. */
+    /* The sole table owner cannot replace the slot before its continuation.
+     * No turn is held across blocking IO. Read actual syscall arguments,
+     * never trust an application's TRACE data. */
     /* Poll already classifies under this turn before native fallback. If no
      * object can provide readiness, the same decision needs no guest vector.
      * The kernel retains pointer, limit, timeout and signal-mask validation. */
@@ -1165,9 +1165,13 @@ int fd_native_classify(struct thread *t,const struct seccomp_data *call,unsigned
         md_fd_object_release(object);
     } else if (poll) native=md_fd_origins_native_poll(&turn);
     else {
-        struct md_fd_native slot;
+        struct md_fd_native slot={0};
         int fd=(int)call->args[0];
-        native=md_fd_origins_native_io(&turn,t->pid,fd,&slot);
+        /* A selector survives close. With no filesystem worker there is
+         * no anonymous watch owner outside this ordered table (same rule
+         * as proc_lookup_start). Do not probe or cache a reused host FD. */
+        native=!filesystem && md_descriptor_io_call(nr) ? md_fd_origins_table_io(&turn,fd,&slot)
+            : md_fd_origins_native_io(&turn,t->pid,fd,&slot);
         if (slot.origin && entry_pending(t) && !md_fd_origins_has_loans(turn.table))
             md_broker_entry_native_slot(broker,t->pid,t->entry.control,fd,&slot);
     }
@@ -2008,11 +2012,13 @@ static void pidfd_result(struct thread *t,struct md_pid_identity *identity,pid_t
             static const enum md_namespace_kind kinds[]={MD_NAMESPACE_CGROUP,MD_NAMESPACE_IPC,
                 MD_NAMESPACE_MOUNT,MD_NAMESPACE_NETWORK,MD_NAMESPACE_PID,MD_NAMESPACE_PID_CHILDREN,
                 MD_NAMESPACE_USER,MD_NAMESPACE_USER,MD_NAMESPACE_USER,MD_NAMESPACE_UTS};
-            struct md_namespace_reference ref=md_namespace_reference_capture(kinds[command-0xff01],
-                &target->resources,target->identity.user_namespace);
-            t->proc.file=md_proc_file_open_namespace(&ref,&t->identity,O_RDONLY|O_CLOEXEC);
-            md_namespace_reference_release(&ref);
-            if (!t->proc.file) error=-errno;
+            struct md_namespace_reference ref;
+            error=md_namespace_borrow(kinds[command-0xff01],&target->resources,target->identity.user_namespace,&ref);
+            if (error==-EXDEV) error=MD_CALL_NATIVE;
+            if (!error) {
+                t->proc.file=md_proc_file_open_namespace(&ref,&t->identity,O_RDONLY|O_CLOEXEC);
+                if (!t->proc.file) error=-errno;
+            }
         }
     } else if (!error) {
         int signal=(int)t->execution.request.args[1],code=frame->info.si_code;

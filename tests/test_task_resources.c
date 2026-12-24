@@ -5,6 +5,7 @@
 #include "test_registry_peer.h"
 #include "task_status.h"
 #include "process_owner.h"
+#include "proc_namespace.h"
 #include "mqueue_view.h"
 #include "test_fd_accounting.h"
 #include <assert.h>
@@ -137,6 +138,57 @@ static void namespace_process_limit(void) {
     md_identity_release(&current); md_identity_release(&creator);
     assert(!md_resources_release(&r));
 }
+static void namespace_views(void) {
+    struct md_task_resources r,child;
+    struct md_namespace_reference ref;
+    r=(struct md_task_resources){0};
+    const int absent[]={MD_NAMESPACE_MOUNT,MD_NAMESPACE_UTS,MD_NAMESPACE_IPC,MD_NAMESPACE_NETWORK,MD_NAMESPACE_CGROUP};
+    for (unsigned i=0;i<sizeof(absent)/sizeof(*absent);++i)
+        assert(md_namespace_borrow(absent[i],&r,NULL,&ref)==-ENOENT);
+    assert(!md_resources_init(&r,NULL));
+    r.host_namespaces=md_resources_namespace_flags(~0UL);
+    struct md_identity root=md_identity_new(0,0);
+    for (int kind=MD_NAMESPACE_USER;kind<=MD_NAMESPACE_CGROUP;++kind)
+        assert(md_namespace_borrow(kind,&r,NULL,&ref)==-EXDEV);
+    assert(!md_resources_fork(&r,0,NULL,&child));
+    assert(child.host_namespaces==r.host_namespaces);
+    struct md_resource_change change;
+    assert(md_resources_setns_process_prepare(&r,&root,&child,NULL,CLONE_NEWUSER,&change)==-EINVAL);
+    assert(!change.identity_pending);
+    struct md_identity user=md_identity_new(1000,1000);
+    assert(md_resources_setns_process_prepare(&r,&user,&child,NULL,CLONE_NEWNET,&change)==-EPERM);
+    md_identity_release(&user);
+    assert(md_resources_setns_process_prepare(&r,&root,&child,NULL,CLONE_NEWNET,&change)==-EOPNOTSUPP);
+    assert(!md_resources_unshare_prepare(&r,CLONE_NEWUTS,&root,&change));
+    assert(!md_resources_unshare_finish(&r,&root,&change,-EINTR));
+    assert(md_namespace_native(MD_NAMESPACE_UTS,&r));
+    assert(!md_resources_unshare_prepare(&r,CLONE_NEWUTS,&root,&change));
+    assert(!md_resources_unshare_finish(&r,&root,&change,0));
+    assert(!md_namespace_borrow(MD_NAMESPACE_UTS,&r,NULL,&ref));
+    struct md_control_file file=md_namespace_file_new(&ref);
+    assert(file.ops);
+    struct stat before,after;
+    assert(!file.ops->stat(file.context,&before));
+    assert(md_resources_setns_process_prepare(&child,&root,&r,NULL,CLONE_NEWUTS|CLONE_NEWIPC,
+        &change)==-EOPNOTSUPP);
+    assert(!change.next.uts && child.uts!=r.uts);
+    assert(md_namespace_native(MD_NAMESPACE_UTS,&child));
+    assert(md_namespace_native(MD_NAMESPACE_CGROUP,&r));
+    assert(!md_resources_unshare_prepare(&r,CLONE_NEWUTS,&root,&change));
+    assert(!md_resources_unshare_finish(&r,&root,&change,0));
+    assert(!md_namespace_borrow(MD_NAMESPACE_UTS,&r,NULL,&ref));
+    md_namespace_reference_stat(&ref,&after);
+    assert(before.st_ino!=after.st_ino);
+    assert(!file.ops->stat(file.context,&after) && before.st_ino==after.st_ino);
+    md_control_file_release(file);
+    assert(!md_resources_unshare_prepare(&r,CLONE_NEWPID,&root,&change));
+    assert(!md_resources_unshare_finish(&r,&root,&change,0));
+    assert(md_namespace_native(MD_NAMESPACE_PID,&r));
+    assert(!md_namespace_native(MD_NAMESPACE_PID_CHILDREN,&r));
+    assert(md_namespace_borrow(MD_NAMESPACE_PID_CHILDREN,&r,NULL,&ref)==-ENOENT);
+    assert(!md_resources_release(&r) && !md_resources_release(&child));
+    md_identity_release(&root);
+}
 static void process_access(void) {
     assert(md_resources_setns_process_flags(0)==-EINVAL);
     assert(md_resources_setns_process_flags(CLONE_FILES)==-EINVAL);
@@ -181,6 +233,7 @@ static void process_access(void) {
     assert(!md_task_registry_publish(registry,123,123,&next,&parent));
     assert(!md_process_dumpable(snapshot.access));
     struct md_resource_change change;
+    assert(md_resources_setns_process_prepare(&parent,&root,&child,NULL,CLONE_NEWNS,&change)==-ENOENT);
     assert(!md_resources_exec_prepare(&parent,NULL,&change));
     assert(change.next.access!=parent.access && md_process_dumpable(change.next.access)==1);
     assert(!md_resources_unshare_finish(&parent,NULL,&change,-ENOEXEC));
@@ -198,6 +251,19 @@ static void process_access(void) {
 }
 static void status_signal_handler(int signal) { (void)signal; }
 static void signal_dispositions(void) {
+    struct md_capabilities caps;
+    assert(!md_task_capabilities((int)syscall(SYS_gettid),&caps));
+    struct __user_cap_header_struct header={_LINUX_CAPABILITY_VERSION_3,0};
+    struct __user_cap_data_struct data[2]={0};
+    assert(!syscall(SYS_capget,&header,data));
+    assert(caps.effective==((uint64_t)data[1].effective<<32|data[0].effective));
+    assert(caps.permitted==((uint64_t)data[1].permitted<<32|data[0].permitted));
+    assert(caps.inheritable==((uint64_t)data[1].inheritable<<32|data[0].inheritable));
+    for (unsigned cap=0;cap<=MD_CAP_LAST;++cap) {
+        long value=prctl(PR_CAPBSET_READ,(unsigned long)cap,0,0,0);
+        assert(value>=0 ? value==!!(caps.bounding&(UINT64_C(1)<<cap))
+            : errno==EINVAL && !(caps.bounding&(UINT64_C(1)<<cap)));
+    }
     struct sigaction handled={.sa_handler=status_signal_handler},ignored={.sa_handler=SIG_IGN},saved[2];
     sigemptyset(&handled.sa_mask); sigemptyset(&ignored.sa_mask);
     assert(!sigaction(SIGUSR1,&handled,&saved[0]) && !sigaction(SIGUSR2,&ignored,&saved[1]));
@@ -768,6 +834,7 @@ static void ownership(void) {
     unsigned before = md_test_open_fds();
     retained_proc_query();
     namespace_process_limit();
+    namespace_views();
     process_access();
     file_table_snapshot();
     live_umask_snapshot();

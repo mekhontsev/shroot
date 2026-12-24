@@ -11,22 +11,49 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-struct md_namespace_reference md_namespace_reference_capture(enum md_namespace_kind kind,
-        const struct md_task_resources *r, struct md_user_namespace *user) {
+int md_namespace_native(enum md_namespace_kind kind,const struct md_task_resources *r) {
+    if (kind<MD_NAMESPACE_USER || kind>MD_NAMESPACE_CGROUP) return 0;
     struct md_namespace_reference ref={.kind=kind};
-    switch (kind) {
-    case MD_NAMESPACE_USER: ref.value.user=md_user_namespace_retain(user); break;
-    case MD_NAMESPACE_MOUNT: ref.value.mount=md_mount_namespace_retain(r->mounts); break;
-    case MD_NAMESPACE_UTS: ref.value.uts=md_uts_namespace_retain(r->uts); break;
-    case MD_NAMESPACE_IPC: ref.value.ipc=md_ipc_namespace_retain(r->ipc); break;
-    case MD_NAMESPACE_PID: ref.value.pid=md_pid_namespace_retain(md_pid_identity_namespace(r->pid)); break;
-    case MD_NAMESPACE_PID_CHILDREN: ref.value.pid=md_pid_namespace_retain(r->pid_children); ref.kind=MD_NAMESPACE_PID; break;
-    case MD_NAMESPACE_NETWORK: ref.value.network=md_network_namespace_retain(r->network); break;
-    case MD_NAMESPACE_CGROUP: ref.value.cgroup=md_cgroup_namespace_retain(r->cgroup_namespace); break;
-    }
-    return ref;
+    if (!r || !(r->host_namespaces&md_namespace_reference_type(&ref))) return 0;
+    if (kind==MD_NAMESPACE_PID) return !md_pid_identity_namespace(r->pid);
+    if (kind==MD_NAMESPACE_PID_CHILDREN) return !r->pid_children;
+    return 1;
 }
-struct md_namespace_reference md_namespace_reference_copy(const struct md_namespace_reference *ref) {
+int md_namespace_borrow(enum md_namespace_kind kind, const struct md_task_resources *r,
+        struct md_user_namespace *user,struct md_namespace_reference *out) {
+    if (!r) return -ENOENT;
+    if (kind<MD_NAMESPACE_USER || kind>MD_NAMESPACE_CGROUP) return -EINVAL;
+    if (md_namespace_native(kind,r)) return -EXDEV;
+    struct md_namespace_reference ref={.kind=kind};
+    /* NULL denotes the initial user/PID namespace, not an initial mount
+     * namespace. Only a filesystem provider owns a logical mount tree. */
+    switch (kind) {
+    case MD_NAMESPACE_USER: ref.value.user=user; break;
+    case MD_NAMESPACE_MOUNT:
+        if (!r->mounts) return -ENOENT;
+        ref.value.mount=r->mounts; break;
+    case MD_NAMESPACE_UTS:
+        if (!r->uts) return -ENOENT;
+        ref.value.uts=r->uts; break;
+    case MD_NAMESPACE_IPC:
+        if (!r->ipc) return -ENOENT;
+        ref.value.ipc=r->ipc; break;
+    case MD_NAMESPACE_PID: ref.value.pid=md_pid_identity_namespace(r->pid); break;
+    case MD_NAMESPACE_PID_CHILDREN:
+        if (!md_pid_namespace_initialized(r->pid_children)) return -ENOENT;
+        ref.value.pid=r->pid_children; ref.kind=MD_NAMESPACE_PID; break;
+    case MD_NAMESPACE_NETWORK:
+        if (!r->network) return -ENOENT;
+        ref.value.network=r->network; break;
+    case MD_NAMESPACE_CGROUP:
+        if (!r->cgroup_namespace) return -ENOENT;
+        ref.value.cgroup=r->cgroup_namespace; break;
+    default: return -EINVAL;
+    }
+    *out=ref;
+    return 0;
+}
+static struct md_namespace_reference namespace_copy(const struct md_namespace_reference *ref) {
     struct md_namespace_reference next=*ref;
     switch (ref->kind) {
     case MD_NAMESPACE_USER: md_user_namespace_retain(next.value.user); break;
@@ -139,7 +166,7 @@ static void *file_at(void *context,struct md_fs_anchor *origin) {
     if (!f) return NULL;
     f->carrier=fcntl(old->carrier,F_DUPFD_CLOEXEC,3);
     if (f->carrier<0) { int error=errno; free(f); errno=error; return NULL; }
-    atomic_init(&f->references,1); f->namespace=md_namespace_reference_copy(&old->namespace);
+    atomic_init(&f->references,1); f->namespace=namespace_copy(&old->namespace);
     f->origin=md_fs_anchor_retain(origin); return f;
 }
 static const struct md_control_file_ops file_ops={
@@ -155,6 +182,6 @@ struct md_control_file md_namespace_file_new(const struct md_namespace_reference
         int error=-f->carrier;
         free(f); errno=error; return (struct md_control_file){0};
     }
-    atomic_init(&f->references,1); f->namespace=md_namespace_reference_copy(ref);
+    atomic_init(&f->references,1); f->namespace=namespace_copy(ref);
     return (struct md_control_file){&file_ops,f};
 }

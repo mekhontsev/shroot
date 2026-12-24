@@ -16,6 +16,7 @@
  * initialized bytes; the common allocator owns no filesystem or IPC policy. */
 union md_adapter_frame {
     union md_identity_transfer identity;
+    uint32_t owner_groups[MD_IDENTITY_GROUPS_MAX];
     struct md_process_query process;
     union md_process_wait waited;
     siginfo_t signal;

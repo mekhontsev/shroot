@@ -10,6 +10,8 @@ long md_task_maps_open(int tid);
 long md_task_umask_fd(int fd);
 long md_task_umask(int tid);
 long md_task_signal_dispositions(int tid, uint64_t *caught, uint64_t *ignored);
+struct md_capabilities;
+long md_task_capabilities(int tid,struct md_capabilities *);
 /* One observation, not a held stop: 1 if asleep without any of the specified
  * thread-directed signals pending, 0 otherwise, negative if unknown. */
 int md_task_sleep_unless_pending(int tid,uint64_t mask);

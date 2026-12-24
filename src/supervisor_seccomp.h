@@ -69,7 +69,7 @@ int guest_notification_native_wait(const struct thread *);
 void guest_notification_continue_native(struct thread *);
 void guest_notification_return(struct thread *,struct task_action *);
 unsigned long guest_notification_route(struct thread *t,const struct seccomp_data *call);
-uint32_t host_policy_interception(const struct seccomp_data *call);
+uint32_t host_policy_interception(const struct thread *t,const struct seccomp_data *call);
 int host_policy_signal(struct thread *t,struct md_task_signal_stop *stop);
 int filter_revoke_entry(struct thread *t,const struct seccomp_data *call);
 int filter_entry_eligible(const struct thread *t);

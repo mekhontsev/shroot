@@ -143,6 +143,7 @@ static void dentry_names(void) {
     int b=md_inode_prepare_open(s,-1,"dir/b",O_PATH|O_NOFOLLOW,0,0,&alias);
     CHECK(b>=0 && alias.dentry);
     char text[PATH_MAX];
+    CHECK(!md_inode_dentry_path(s,MD_INODE_ROOT,0,0,text,sizeof(text)) && !strcmp(text,"/"));
     CHECK(!md_inode_dentry_path(s,a,first.dentry,first.native_leaf,text,sizeof(text)) && !strcmp(text,"/dir/a"));
     CHECK(!md_inode_dentry_path(s,b,alias.dentry,alias.native_leaf,text,sizeof(text)) && !strcmp(text,"/dir/b"));
     struct md_inode_store *peer=store("dentry-names",0);
@@ -452,6 +453,12 @@ static unsigned check_detached(struct md_inode_store *s,const struct held_inode 
         CHECK(!md_inode_fstat(s,held[i].fd,&st));
         CHECK(!st.st_nlink && st.st_dev==original->st_dev && st.st_ino==original->st_ino);
         CHECK((st.st_mode&S_IFMT)==held[i].kind);
+        if (held[i].kind==S_IFDIR) {
+            char path[PATH_MAX];
+            CHECK(md_inode_path(s,held[i].fd,path,sizeof(path))==-ENOENT);
+            CHECK(!md_inode_dentry_path(s,held[i].fd,0,0,path,sizeof(path)));
+            CHECK(!strcmp(path,"/home/p/dir (deleted)"));
+        }
         if (st.st_uid!=original->st_uid || st.st_gid!=original->st_gid) {
             fprintf(stderr,"%s after %s: owner %u:%u, expected %u:%u\n",held[i].name,
                 step,st.st_uid,st.st_gid,original->st_uid,original->st_gid);
@@ -573,6 +580,9 @@ static void hierarchy(void) {
     CHECK(md_inode_rename(s, right, "moved", left, "empty", 0) == 0);
     expected_path(s, sub, "/left/empty");
     char value[PATH_MAX]; CHECK(md_inode_path(s, empty, value, sizeof(value)) == -ENOENT);
+    const char deleted[]="/left/empty (deleted)";
+    CHECK(md_inode_dentry_path(s,empty,0,0,value,sizeof(deleted)-1)==-ERANGE);
+    CHECK(!md_inode_dentry_path(s,empty,0,0,value,sizeof(deleted)) && !strcmp(value,deleted));
     CHECK(md_inode_fstat(s, empty, &st) == 0 && st.st_nlink == 0);
     CHECK(md_inode_create(s, empty, "lost", 0600) == -ENOENT);
     CHECK(md_inode_stat(s, empty, ".", 0, &st) == 0 && st.st_nlink == 0);

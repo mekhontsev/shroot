@@ -20,9 +20,9 @@ completion remain separate from application-specific readiness.
 
 There is no resident management daemon or library-created background thread.
 The private completion channel is used at operation admission and completion,
-not for guest syscalls or data IO. The image worker and native launcher share
-this protocol. Supervisor, bootstrap and cooperative-entry dispatch retain
-their own execution contracts.
+not for guest syscalls or data IO. The image worker, native launcher and
+host-tree supervisor share this admission protocol. Bootstrap and
+cooperative-entry dispatch retain their own execution contracts.
 
 The host's actual credentials remain authoritative. Library calls never select
 another Android UID, invoke `su`, modify SELinux policy or implicitly attach a
@@ -46,12 +46,42 @@ channel before entering the program. A missing program sets `result.error`
 to `-ENOENT`; a program that exits with 127 instead has `result.error == 0`.
 Signals and cancellation target that one process, not its descendants.
 
-`shroot exec --native PROGRAM [ARG...]` uses the same launcher directly,
-preserving the CLI PID, signal mask and inherited non-close-on-exec
-descriptors. Both paths use the
-[ELF loader](architecture.md#runtime-model), not a second kernel exec of
-the target. In particular, `/proc/self/exe` still identifies the launcher.
-There is no guest path translation, script handling or child interception.
+This is the single-image [ELF loader](architecture.md#runtime-model).
+It does not handle scripts or intercept child launches. The kernel's
+`/proc/self/exe` still identifies the launcher.
+
+### Supervised Host Programs
+
+Both modes use the same loader and supervise descendants:
+
+- `shroot_native_tree_launch(context, argv, io, &job)` (client API 1.4),
+  or `shroot exec --host PROGRAM [ARG...]`, follows process creation and
+  exec. File IO, credentials and signal handling remain native.
+  Host proc files describe the bootstrap, not the loaded ELF.
+- `shroot_tree_launch(context, argv, io, &job)` (client API 1.3), or
+  `shroot exec --host=full PROGRAM [ARG...]`, also tracks guest descriptors,
+  process images and policy. Use this mode for nested Shroot.
+
+The runtime directory needs `libshroot_guest_supervisor.so` and
+`libshroot_guest_bootstrap.so`, not the image worker or the native launcher.
+By default the program path is also `argv[0]`. A shell that has already
+resolved a name can use `--argv0 NAME -- PATH [ARG...]` after either mode
+to preserve the invocation name independently of the executable path.
+The C API takes the path in `argv[0]` as for native execution.
+The initial working directory, files and authority are the host's. No
+distribution, catalog, filesystem service or guest root identity is created.
+
+The CLI becomes the supervisor. For a library job, `shroot_job_pid()` is
+the supervisor PID. The job admits the supervisor before it starts the
+program and closes its private channel before any descendants are created.
+Cancellation targets that supervised execution. After admission, use the
+supervisor's exit status: for example, a missing program exits with 127
+rather than a separate `result.error`. A program can also return 127 itself.
+
+This is supervised execution, not a sandbox. Both modes use Base entry.
+An inner runtime under `--host=full` selects its entry mode independently.
+For temporary file requirements and namespace behavior, see
+[interception](interception.md).
 
 ## Build And Link
 

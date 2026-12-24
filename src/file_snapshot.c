@@ -6,6 +6,8 @@
 #include "inode_store.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 int md_file_snapshot_flags(unsigned flags) {
@@ -28,13 +30,25 @@ int md_file_snapshot_begin(struct md_file_snapshot *s, struct md_inode_store *st
     s->fd=fd; s->flags=flags;
     return 0;
 }
-int md_file_snapshot_begin_direct(struct md_file_snapshot *s,const char *directory,unsigned flags) {
+static int host_snapshot_temporary(void) {
+    /* Only the supervisor's environment is authoritative across guest exec.
+     * Try another location for path failures, not resource or IO errors. */
+    static const char *const names[]={"TMPDIR","XDG_RUNTIME_DIR","XDG_CACHE_HOME"};
+    for (unsigned i=0;i<sizeof(names)/sizeof(*names);++i) {
+        const char *path=getenv(names[i]);
+        if (!path || *path!='/') continue;
+        int fd=(int)md_host_temporary(AT_FDCWD,path,0600);
+        if (fd>=0 || (fd!=-ENOENT && fd!=-ENOTDIR && fd!=-EACCES && fd!=-EROFS
+                && fd!=-ELOOP && fd!=-ENAMETOOLONG)) return fd;
+    }
+    return (int)md_host_temporary(AT_FDCWD,P_tmpdir,0600);
+}
+int md_file_snapshot_begin_direct(struct md_file_snapshot *s,const char *root,unsigned flags) {
     if (s->fd>=0) return -EBUSY;
-    if (!directory) return -EINVAL;
     int error=md_file_snapshot_flags(flags);
     if (error) return error;
     /* Android may deny reopening memfds; use the same backing as self proc. */
-    int fd=(int)md_host_temporary(AT_FDCWD,directory,0600);
+    int fd=root ? (int)md_host_temporary(AT_FDCWD,root,0600) : host_snapshot_temporary();
     if (fd<0) return fd;
     s->fd=fd; s->flags=flags;
     return 0;

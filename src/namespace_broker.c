@@ -256,7 +256,7 @@ enum { WAKE_WORKER=1, WAKE_CONTROL=2 };
 /* Only a channel whose parked handshake was claimed can suppress a wake.
  * Both owners use the same intrusive watch set; no guest pointer is queued. */
 static void channel_watch(struct task *t,enum md_entry_owner owner) {
-    atomic_store_explicit(md_entry_owner_awake(t->channel,owner),1,memory_order_seq_cst);
+    atomic_store_explicit(md_entry_owner_awake(t->channel,owner),MD_ENTRY_QUEUED,memory_order_seq_cst);
     if (t->watched[owner]) return;
     struct channel_watch *w=&t->owner->watching[owner];
     t->watch_next[owner]=w->first;
@@ -332,7 +332,7 @@ void md_broker_entry_reply(struct md_namespace_broker *b,struct md_entry_channel
     channel_reply(b,c,c->sequence,outcome,result);
 }
 void md_broker_entry_wait(struct md_entry_channel *c) {
-    atomic_store_explicit(&c->control_awake,0,memory_order_seq_cst);
+    atomic_store_explicit(&c->control_awake,MD_ENTRY_UNWATCHED,memory_order_seq_cst);
     if (md_entry_publish_response(c,MD_ENTRY_PARKED))
         syscall(SYS_futex,&c->state,FUTEX_WAKE,1,NULL,NULL,0);
 }
@@ -346,7 +346,7 @@ void md_broker_entry_effect(struct md_entry_channel *c,long number,const uint64_
      * exchange. Publish park intent before letting the caller run, so even
      * an immediate completion owns a wake. Short effects keep batching. */
     if (interruptible)
-        atomic_store_explicit(&c->control_awake,0,memory_order_seq_cst);
+        atomic_store_explicit(&c->control_awake,MD_ENTRY_UNWATCHED,memory_order_seq_cst);
     if (md_entry_publish_response(c,MD_ENTRY_NATIVE))
         syscall(SYS_futex,&c->state,FUTEX_WAKE,1,NULL,NULL,0);
 }
@@ -1291,8 +1291,8 @@ int md_broker_cooperative_bind(struct md_namespace_broker *b,pid_t pid,struct md
          * Publish current eligibility with the channel instead of waiting for
          * an unrelated future stop to enable its first request. */
         atomic_init(&channel->enabled,!!(t->eligible&MD_BROKER_COOPERATIVE));
-        atomic_init(&channel->awake,0); atomic_init(&channel->sleeping,0);
-        atomic_init(&channel->control_awake,0);
+        atomic_init(&channel->awake,MD_ENTRY_UNWATCHED); atomic_init(&channel->sleeping,0);
+        atomic_init(&channel->control_awake,MD_ENTRY_UNWATCHED);
         atomic_init(&channel->policy,0);
         atomic_init(&channel->copying,0);
         atomic_init(&channel->descriptor.descriptor,0);
@@ -1722,6 +1722,24 @@ static int cooperative_wake_reply(struct md_namespace_broker *b,const struct sec
 static int channel_available(const struct task *t) {
     return !t->operation && !t->control_active && !t->stopped;
 }
+/* Under the broker lock a scan either retains ready work or hands it to
+ * the operation's retirement / task's resume. Both recheck pending_target
+ * under this lock before the channel becomes available again. */
+static int channel_finish_scan(struct task *t,enum md_entry_owner owner) {
+    unsigned ready=md_entry_prepare_wait(t->channel,owner);
+    if ((ready&MD_ENTRY_PENDING_CALL) && channel_available(t)) return 1;
+    if ((ready&MD_ENTRY_PENDING_NATIVE) && t->operation && t->operation->native_plan==NATIVE_OFFERED) return 1;
+    channel_unwatch(t,owner);
+    return 0;
+}
+static int finish_scan(struct md_namespace_broker *b,enum md_entry_owner owner) {
+    int pending=0;
+    for (struct task *t=b->watching[owner].first,*next;t;t=next) {
+        next=t->watch_next[owner];
+        pending|=channel_finish_scan(t,owner);
+    }
+    return pending;
+}
 static int control_request_pending(const struct task *t) {
     return atomic_load_explicit(&t->channel->state,memory_order_acquire)==MD_ENTRY_REQUEST
         && md_entry_control_request(t->channel->call.reserved);
@@ -1759,11 +1777,7 @@ static size_t control_snapshot(struct md_namespace_broker *b) {
             /* A retained operation cannot advance through this owner. Use
              * the ordinary park handshake now, so retirement publishes a
              * wake instead of this snapshot repeatedly finding busy work. */
-            unsigned pending=md_entry_prepare_wait(t->channel,MD_ENTRY_SUPERVISOR_OWNER);
-            if (!channel_available(t) || !(pending&MD_ENTRY_PENDING_CALL)) {
-                channel_unwatch(t,MD_ENTRY_SUPERVISOR_OWNER);
-                continue;
-            }
+            if (!channel_finish_scan(t,MD_ENTRY_SUPERVISOR_OWNER)) continue;
         }
         b->control_snapshot.channels[used++]=t->channel;
     }
@@ -1786,7 +1800,7 @@ __attribute__((noinline)) static int control_burst(struct md_namespace_broker *b
     for (struct task *t=watch->first;t;t=t->watch_next[MD_ENTRY_SUPERVISOR_OWNER]) {
         unsigned state=atomic_load_explicit(&t->channel->state,memory_order_acquire);
         if (state!=MD_ENTRY_NATIVE && state!=MD_ENTRY_PARKED)
-            atomic_store_explicit(&t->channel->control_awake,1,memory_order_seq_cst);
+            md_entry_begin_scan(t->channel,MD_ENTRY_SUPERVISOR_OWNER);
     }
     pthread_mutex_unlock(&b->lock);
     uint64_t start=cooperative_clock(),idle=start;
@@ -1851,14 +1865,8 @@ __attribute__((noinline)) static int control_burst(struct md_namespace_broker *b
         if (!idle || idle-start>=EXECUTION_BURST_NS) break;
     }
     pthread_mutex_lock(&b->lock);
-    unsigned pending=0;
-    for (struct task *t=watch->first,*next;t;t=next) {
-        next=t->watch_next[MD_ENTRY_SUPERVISOR_OWNER];
-        unsigned ready=md_entry_prepare_wait(t->channel,MD_ENTRY_SUPERVISOR_OWNER);
-        if (channel_available(t) && (ready&MD_ENTRY_PENDING_CALL)) pending=1;
-        else channel_unwatch(t,MD_ENTRY_SUPERVISOR_OWNER);
-    }
-    if (pending) atomic_store_explicit(&b->control_pending,1,memory_order_release);
+    if (finish_scan(b,MD_ENTRY_SUPERVISOR_OWNER))
+        atomic_store_explicit(&b->control_pending,1,memory_order_release);
     pthread_mutex_unlock(&b->lock);
     /* A callback may enqueue work behind a resource owner whose progress ran
      * before this burst. Revisit those owners before sleeping, even when this
@@ -1879,7 +1887,7 @@ static int cooperative_progress(struct md_namespace_broker *b,struct md_filesyst
     if (!b->cooperative_count) { pthread_mutex_unlock(&b->lock); return cooperative_wake_reply(b,wake); }
     struct channel_watch *watch=&b->watching[MD_ENTRY_WORKER_OWNER];
     for (struct task *t=watch->first;t;t=t->watch_next[MD_ENTRY_WORKER_OWNER])
-        atomic_store_explicit(&t->channel->awake,1,memory_order_seq_cst);
+        md_entry_begin_scan(t->channel,MD_ENTRY_WORKER_OWNER);
     pthread_mutex_unlock(&b->lock);
     uint64_t start=cooperative_clock(), idle=start;
     const uint64_t burst_budget=EXECUTION_BURST_NS;
@@ -2036,15 +2044,7 @@ static int prepare_wait(void *context) {
     struct md_namespace_broker *b=context;
     if (!atomic_load_explicit(&b->cooperative_count,memory_order_acquire)) return 0;
     pthread_mutex_lock(&b->lock);
-    int pending=0;
-    for (struct task *t=b->watching[MD_ENTRY_WORKER_OWNER].first,*next;t;t=next) {
-        next=t->watch_next[MD_ENTRY_WORKER_OWNER];
-        unsigned ready=md_entry_prepare_wait(t->channel,MD_ENTRY_WORKER_OWNER);
-        int active=(channel_available(t) && (ready&MD_ENTRY_PENDING_CALL))
-            || (t->operation && t->operation->native_plan==NATIVE_OFFERED && (ready&MD_ENTRY_PENDING_NATIVE));
-        if (active) pending=1;
-        else channel_unwatch(t,MD_ENTRY_WORKER_OWNER);
-    }
+    int pending=finish_scan(b,MD_ENTRY_WORKER_OWNER);
     pthread_mutex_unlock(&b->lock);
     return pending;
 }

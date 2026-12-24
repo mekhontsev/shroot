@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/close_range.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -65,9 +66,13 @@ int main(int argc,char **argv) {
     pid_t pid=getpid(),tid=(pid_t)syscall(SYS_gettid);
     if (getenv("MD_BENCH_PID_NAMESPACE")) assert(pid==1 && tid==1);
     assert(files || range || blocks==1);
-    char directory[]="/tmp/md-readiness-XXXXXX";
+    char directory[PATH_MAX];
     int dir=-1;
     if (files || bytes || fifo) {
+        const char *tmp=getenv("TMPDIR");
+        int length=snprintf(directory,sizeof(directory),"%s/md-readiness-XXXXXX",
+            tmp && *tmp ? tmp : "/tmp");
+        assert(length>0 && (size_t)length<sizeof(directory));
         assert(mkdtemp(directory));
         dir=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC); assert(dir>=0);
         if (fifo) assert(!mkfifoat(dir,"file",0600));

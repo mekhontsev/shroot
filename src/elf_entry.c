@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "elf_entry.h"
+#include "elf_auxv.h"
 #include "arguments.h"
 #include "raw.h"
 #include <errno.h>
@@ -46,9 +47,9 @@ static uintptr_t *copy_vector(uintptr_t *p, char *dest, char *const *values, siz
 }
 
 static int inherited_auxiliary(const struct md_elf_launch *in,uintptr_t type) {
-    /* AT_EXECFD is a one-image handoff. For other caller-owned keys,
-     * remove every inherited copy: libc may return the first occurrence. */
-    if (type==AT_EXECFD) return 0;
+    /* Image-local handoffs expire even when there is no replacement.
+     * Remove every inherited copy: libc may return the first occurrence. */
+    if (type==AT_EXECFD || type==MD_AT_COOPERATIVE) return 0;
     for (size_t i=0;i<in->extra_count;++i)
         if (in->extra[i].a_type==type) return 0;
     return 1;

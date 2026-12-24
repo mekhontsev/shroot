@@ -18,6 +18,7 @@ void proc_snapshot_complete(struct thread *t,struct md_fs_buffer_request *reques
 void proc_image_request(struct thread *t,const struct seccomp_notif *q);
 struct md_proc_file *proc_file_capture(struct thread *t, int fd);
 struct proc_owner proc_owner(pid_t pid);
+int proc_native_view(pid_t process,enum md_proc_kind kind);
 int control_file_query(struct md_fd_object *object,unsigned operation,struct md_control_file *out);
 int control_file_capture(pid_t actor,const char *path,struct md_fd_object **out);
 int executable_capture(pid_t actor,struct md_program *image);

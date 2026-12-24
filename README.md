@@ -78,7 +78,7 @@ Type `exit` to return to the host shell. To run a single command instead of
 opening a login shell:
 
 ```sh
-shroot exec debian -- cat /etc/os-release
+shroot exec debian cat /etc/os-release
 ```
 
 Use `shroot login --help` for launch options, or see the
@@ -121,15 +121,22 @@ runs in the host console and uses the same Shroot library.
 To run a **trusted ARM64 ELF** on the host without installing a distribution:
 
 ```sh
-shroot exec --native ./probe --verbose
+shroot exec --host ./probe --verbose
+shroot exec --host=full ./tool
 ```
 
-Pass an executable path, not a command to search for in `PATH`. Use
-`shroot exec --native -- PROGRAM [ARG...]` for a path beginning with a dash.
+Both modes load the program and follow its descendants without an image
+or filesystem worker. Start with `--host`: Shroot follows process creation
+and executable replacement, leaving ordinary file operations to the host.
+Use `--host=full` for a program that starts Shroot itself or needs the loaded
+image to appear in `/proc/self/exe`. Both require the supervisor's kernel
+features. Neither changes how the calling shell runs other commands.
+
+Pass an executable path, not a command to search for in `PATH`. Insert
+`--` before a path beginning with a dash.
 The file must have execute permission. A dynamically linked program needs
 its interpreter and libraries on the host. This is not a guest or sandbox:
 the program uses your real credentials, files and kernel restrictions.
-There is no supervisor, and child launches follow normal host rules.
 See [native execution](embedding.md#native-execution) for process semantics.
 
 ## How Shroot Compares To PRoot-Like Tools

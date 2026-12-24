@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "elf.h"
 #include "elf_entry.h"
+#include "elf_auxv.h"
 #include "arguments.h"
 #include "raw.h"
 #include <assert.h>
@@ -95,7 +96,10 @@ static void interpreter_entry(const char *path,int transfer_fd) {
     Elf64_auxv_t aux[] = {{.a_type=AT_PHDR},{.a_type=AT_PHNUM},{.a_type=AT_ENTRY},
         {.a_type=key,.a_un.a_val=11},{.a_type=AT_EXECFD,.a_un.a_val=12},
         {.a_type=AT_BASE},{.a_type=AT_EXECFN},{.a_type=AT_PAGESZ,.a_un.a_val=md_page_size},
-        {.a_type=key,.a_un.a_val=13}};
+        {.a_type=key,.a_un.a_val=13},
+        /* The new image has no cooperative channel at all. */
+        {.a_type=MD_AT_COOPERATIVE,.a_un.a_val=14},
+        {.a_type=MD_AT_COOPERATIVE,.a_un.a_val=15}};
     Elf64_auxv_t extra[] = {{.a_type=key,.a_un.a_val=41},{.a_type=AT_EXECFD,.a_un.a_val=42}};
     struct md_elf_launch launch = {.argv=args,.argc=2,.execfn="/original",
         .auxv=aux,.auxc=sizeof(aux)/sizeof(*aux),.extra=extra,.extra_count=1+transfer_fd};

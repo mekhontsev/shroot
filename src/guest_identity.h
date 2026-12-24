@@ -58,6 +58,7 @@ int md_identity_capable_in(const struct md_identity *, const struct md_user_name
 int md_identity_file_capable(const struct md_identity *, uint32_t uid, uint32_t gid, unsigned);
 /* Stored IDs are canonical. Only syscall/ABI boundaries translate them. */
 uint32_t md_identity_visible_id(const struct md_identity *, int group, uint32_t);
+void md_identity_visible_groups(const struct md_identity *,uint32_t *,const uint32_t *,unsigned);
 uint32_t md_identity_root(const struct md_identity *);
 int md_identity_enter_user_namespace(struct md_identity *,uint64_t creator_nproc);
 int md_identity_join_user_namespace(struct md_identity *, struct md_user_namespace *);

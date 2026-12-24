@@ -34,6 +34,17 @@ static inline int md_fs_empty_path_operand(long nr,unsigned arg4) {
     default: return 0;
     }
 }
+/* These calls address the directory FD itself when the pathname is "".
+ * A missing pointer (notably futimens) is a separate ABI, not a string. */
+static inline int md_fs_empty_descriptor(long nr,unsigned arg2,unsigned arg3,unsigned arg4) {
+    switch (nr) {
+    case SYS_readlinkat: return 1;
+    case SYS_statx: return !!(arg2&AT_EMPTY_PATH);
+    case SYS_fchownat: return !!(arg4&AT_EMPTY_PATH);
+    case SYS_newfstatat: case SYS_faccessat2: case SYS_fchmodat2: return !!(arg3&AT_EMPTY_PATH);
+    default: return 0;
+    }
+}
 static inline int md_fs_stat_flags(long nr,unsigned arg2,unsigned arg3) {
     unsigned flags=arg3;
     if (nr==SYS_statx) {

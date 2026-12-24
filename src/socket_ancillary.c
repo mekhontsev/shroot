@@ -5,6 +5,8 @@
 #include "socket_control.h"
 #include "socket_payload.h"
 #include "socket_namespace.h"
+#include "socket_identity.h"
+#include "owner_ids.h"
 #include "pid_calls.h"
 #include "ipc_credentials.h"
 #include "watch_calls.h"
@@ -42,6 +44,39 @@ static void *buffer(size_t size, void *local, size_t capacity) {
     return p < 0 ? NULL : (void *)p;
 }
 static void release(void *p, void *local, size_t size) { if (p && p != local) RAW2(munmap,p,size); }
+void md_socket_control_close(struct md_socket_control *control) {
+    release(control->data,control->local,control->bytes);
+}
+/* Native messages retain their original control layout and descriptor
+ * numbers. Translate only explicit claims; the kernel checks the sender. */
+long md_socket_control_open(struct md_socket_control *control,struct md_msghdr *message) {
+    control->bytes=message->msg_controllen;
+    if (control->bytes>INT_MAX) return -ENOBUFS;
+    control->data=buffer(control->bytes,control->local,sizeof(control->local));
+    if (!control->data) return -ENOMEM;
+    long error=md_read_memory(control->data,message->msg_control,control->bytes);
+    message->msg_control=control->data;
+    if (!error) for (struct md_cmsghdr *h=MD_CMSG_FIRSTHDR(message);h;h=next_header(message,h)) {
+        if (h->cmsg_level!=SOL_SOCKET || h->cmsg_type!=SCM_CREDENTIALS) continue;
+        size_t offset=(char *)h-(char *)control->data;
+        if (h->cmsg_len!=MD_CMSG_LEN(sizeof(struct ucred)) || h->cmsg_len>control->bytes-offset) {
+            error=-EINVAL; break;
+        }
+        struct ucred cred;
+        memcpy(&cred,MD_CMSG_DATA(h),sizeof(cred));
+        if (cred.uid==UINT32_MAX || cred.gid==UINT32_MAX) { error=-EINVAL; break; }
+        error=md_owner_ids(MD_OWNER_CANONICAL,&cred.uid,&cred.gid);
+        if (error) break;
+        if (cred.pid>0) {
+            long pid=md_pid_native(cred.pid);
+            if (pid<0) { error=pid; break; }
+            cred.pid=(pid_t)pid;
+        }
+        memcpy(MD_CMSG_DATA(h),&cred,sizeof(cred));
+    }
+    if (error) md_socket_control_close(control);
+    return error;
+}
 long md_socket_capture_inputs(long state, struct md_fd_capture_frame *f, const int *numbers, unsigned count) {
     static const struct md_descriptor_capture_protocol p={MD_FS_BUFFER_IPC_ADMIT,MD_FS_BUFFER_IPC_CAPTURE_READY,
         MD_FS_BUFFER_IPC_CAPTURE_SENT,MD_FS_BUFFER_IPC_CAPTURE_OBSERVED,MD_IPC_TASK_IO,NULL};
@@ -256,7 +291,8 @@ static void append(struct md_rights_output *output, int type, int level, const v
     size_t step = MD_CMSG_SPACE(copied);
     output->used+=step < room ? step : room;
 }
-static long publish_control(struct md_msghdr m, unsigned receive_flags, struct md_rights_output *output) {
+static long publish_control(const struct md_fs *fs,struct md_msghdr m,unsigned receive_flags,
+        struct md_rights_output *output) {
     struct ucred claimed={0}; int have_claim=0, sender=-1;
     int indices[MD_FD_RECEIPT_MAX]; struct md_received_message plan; unsigned entries=0;
     plan.count=0;
@@ -266,9 +302,16 @@ static long publish_control(struct md_msghdr m, unsigned receive_flags, struct m
         if (count>MD_FD_RECEIPT_MAX-entries) return -EPROTO;
         memcpy(indices+entries,MD_CMSG_DATA(h),count*sizeof(int)); entries+=count;
     }
-    if (entries) {
+    if (entries && fs->endpoint[0]) {
         long error=md_fs_buffer_inspect(indices,entries,&plan,output);
         if (error) return error;
+    } else if (entries) {
+        /* Native peers exchange kernel rights only, never worker tokens. */
+        for (unsigned i=0;i<entries;++i) {
+            plan.first[i]=i;
+            plan.entries[i]=(struct md_received_info){.index=indices[i]};
+        }
+        plan.first[entries]=entries;
     }
     /* Identify capabilities before rebuilding headers: the kernel can coalesce
      * ordinary descriptors and the identity descriptor into one SCM_RIGHTS. */
@@ -282,9 +325,8 @@ static long publish_control(struct md_msghdr m, unsigned receive_flags, struct m
         if (h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_CREDENTIALS && n==sizeof(claimed)) {
             if (!have_claim) {
                 memcpy(&claimed,data,sizeof(claimed));
-                long pid=md_pid_visible(claimed.pid);
-                if (pid<0 && claimed.pid>=0) return pid;
-                claimed.pid=(pid_t)pid;
+                long result=md_socket_visible_peer(fs,&claimed);
+                if (result) return result;
             }
             data=&claimed;
         }
@@ -324,7 +366,8 @@ static long publish_control(struct md_msghdr m, unsigned receive_flags, struct m
             }
             if (!count) continue;
             output->flags=receive_flags;
-            long result=md_fs_buffer_publish(MD_RECEIVED_APPLICATION,indices,selectors,count,output);
+            long result=md_fs_buffer_publish(fs->endpoint[0] ? MD_RECEIVED_APPLICATION : MD_RECEIVED_KERNEL,
+                indices,selectors,count,output);
             if (result<0) return result;
             continue;
         }
@@ -336,7 +379,7 @@ static long publish(const struct md_fs *fs, const struct md_msghdr *original,
         struct md_msghdr m, void *destination, unsigned receive_flags, void **lease) {
     struct md_rights_output output={.control=original->msg_control,
         .capacity=original->msg_control ? original->msg_controllen : 0,.out_flags=&m.msg_flags,.frame=*lease};
-    long copied=m.msg_controllen ? publish_control(m,receive_flags,&output) : 0;
+    long copied=m.msg_controllen ? publish_control(fs,m,receive_flags,&output) : 0;
     *lease=output.frame;
     if (copied) return copied;
     struct md_msghdr *target=destination;
@@ -628,7 +671,7 @@ long md_socket_ancillary_receive(const struct md_fs *fs,const unsigned long *a,u
 }
 long md_socket_ancillary_batch(const struct md_fs *fs, const unsigned long *a,unsigned long input_buffer) {
     unsigned count=(unsigned)a[2];
-    if (!count || !fs->endpoint[0]) return md_raw(SYS_recvmmsg,a[0],a[1],a[2],a[3],a[4],0);
+    if (!count || (!fs->endpoint[0] && !fs->project_ids)) return md_socket_invoke(SYS_recvmmsg,a);
     if (count > MD_IPC_IO_BATCH) count=MD_IPC_IO_BATCH;
     size_t size=count*(sizeof(struct batch_item)+sizeof(struct md_mmsghdr));
     _Alignas(struct md_mmsghdr) char local[INLINE_RECEIVE_BATCH*(sizeof(struct batch_item)+sizeof(struct md_mmsghdr))];

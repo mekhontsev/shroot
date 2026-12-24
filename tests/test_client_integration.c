@@ -235,56 +235,69 @@ static void catalog_lifetime(shroot_context *context,const char *archive,const c
     shroot_library_close(lib);
     puts("PASS catalog writers coexist with named store operations; store leases and replacement stay independent");
 }
-static void native_launch(shroot_context *context,const char *program) {
+typedef int (*host_launcher)(shroot_context *,const char *const *,const struct shroot_io *,shroot_job **);
+static void host_launch(shroot_context *context,const char *program,host_launcher launch) {
+    int tree=launch!=shroot_native_launch;
     const char *args[]={program,"native-check",program,"--help","","spaces ' ; $(false)",NULL};
     char *env[]={"NATIVE_CHECK=host",NULL};
     int output[2];
     assert(!pipe2(output,O_CLOEXEC));
     struct shroot_io io={-1,output[1],STDERR_FILENO,env};
     shroot_job *job=NULL;
-    assert(!shroot_native_launch(context,args,&io,&job));
+    assert(!launch(context,args,&io,&job));
     pid_t pid=shroot_job_pid(job);
     close(output[1]);
-    struct shroot_result result=wait_job(job,"native");
+    struct shroot_result result=wait_job(job,tree ? "tree" : "native");
     assert(!result.error && !result.signal && result.exit_code==42);
-    char expected[64],actual[64];
-    int n=snprintf(expected,sizeof(expected),"%ld %ld\n",(long)pid,(long)getuid());
-    assert(read(output[0],actual,sizeof(actual))==n && !memcmp(expected,actual,n));
+    char expected[64],actual[64]={0};
+    ssize_t bytes=read(output[0],actual,sizeof(actual)-1);
+    long process=strtol(actual,NULL,10);
+    assert(process>0 && (tree ? process!=pid : process==pid));
+    int n=snprintf(expected,sizeof(expected),"%ld %ld\n",process,(long)getuid());
+    assert(bytes==n && !memcmp(expected,actual,n));
     close(output[0]);
     assert(fcntl(123,F_GETFD)>=0);
-    assert(shroot_native_launch(context,NULL,NULL,&job)==-EINVAL && !job);
+    assert(launch(context,NULL,NULL,&job)==-EINVAL && !job);
     args[0]="/no-such-shroot-test-program";
     io.output=io.error=-1;
-    assert(!shroot_native_launch(context,args,&io,&job));
-    result=wait_job(job,"native missing");
-    assert(result.error==-ENOENT && !result.signal && result.exit_code==127);
+    assert(!launch(context,args,&io,&job));
+    result=wait_job(job,tree ? "tree missing" : "native missing");
+    assert(result.error==(tree ? 0 : -ENOENT) && !result.signal && result.exit_code==127);
 }
-static void native_only(const char *runtime,const char *directory,const char *program) {
-    char target[PATH_MAX],link[PATH_MAX];
-    const char *name="libshroot_guest_native.so";
-    assert(snprintf(target,sizeof(target),"%s/%s",runtime,name)<(int)sizeof(target));
-    assert(snprintf(link,sizeof(link),"%s/%s",directory,name)<(int)sizeof(link));
-    assert(!symlink(target,link));
+static void host_only(const char *runtime,const char *directory,const char *program,host_launcher launch) {
+    int tree=launch!=shroot_native_launch;
+    char target[PATH_MAX],links[2][PATH_MAX];
+    const char *names[]={tree ? "libshroot_guest_supervisor.so" : "libshroot_guest_native.so",
+        "libshroot_guest_bootstrap.so"};
     shroot_context *context=NULL;
+    for (int i=0;i<=tree;++i) {
+        assert(snprintf(target,sizeof(target),"%s/%s",runtime,names[i])<(int)sizeof(target));
+        assert(snprintf(links[i],sizeof(links[i]),"%s/%s",directory,names[i])<(int)sizeof(links[i]));
+        assert(!symlink(target,links[i]));
+        if (tree && !i) assert(shroot_context_open(directory,&context)==-ENOENT && !context);
+    }
     assert(!shroot_context_open(directory,&context));
     shroot_job *job=NULL;
     assert(shroot_storage_format(context,NULL,&job)==-ENOENT && !job);
-    const char *args[]={program,"native-hold",NULL};
+    const char *args[]={program,tree ? "fork-exec" : "native-hold",tree ? "native-hold" : NULL,NULL};
     int ready[2];
     assert(!pipe2(ready,O_CLOEXEC));
     struct shroot_io io={-1,ready[1],STDERR_FILENO,NULL};
-    assert(!shroot_native_launch(context,args,&io,&job));
+    assert((tree ? shroot_native_launch : shroot_tree_launch)(context,args,&io,&job)==-ENOENT && !job);
+    assert(!launch(context,args,&io,&job));
     close(ready[1]);
     shroot_context_close(context);
     struct pollfd fd={ready[0],POLLIN,0};
-    await_readable(&fd,job,"native-hold");
+    await_readable(&fd,job,tree ? "tree-hold" : "native-hold");
     char mark;
     assert(read(ready[0],&mark,1)==1 && mark=='+');
-    close(ready[0]);
     assert(!shroot_job_cancel(job));
-    struct shroot_result result=wait_job(job,"native cancellation");
-    assert(!result.error && result.signal==SIGTERM && result.exit_code==-1);
-    assert(!unlink(link));
+    struct shroot_result result=wait_job(job,tree ? "tree cancellation" : "native cancellation");
+    assert(!result.error && result.signal==(tree ? 0 : SIGTERM) && result.exit_code==(tree ? 128+SIGTERM : -1));
+    /* Neither the launcher nor a surviving descendant may retain the pipe. */
+    assert(!fcntl(ready[0],F_SETFL,O_NONBLOCK) && read(ready[0],&mark,1)==0);
+    close(ready[0]);
+    for (int i=0;i<=tree;++i) assert(!unlink(links[i]));
 }
 int main(int argc, char **argv) {
     assert(argc == 5);
@@ -301,8 +314,11 @@ int main(int argc, char **argv) {
     mode_t old_mask = umask(0077);
     int leaked = open("/dev/null", O_RDONLY); assert(leaked >= 0);
     assert(dup2(leaked, 123) == 123); close(leaked);
-    native_launch(context,argv[4]);
-    native_only(argv[1],argv[3],argv[4]);
+    const host_launcher launchers[]={shroot_native_launch,shroot_native_tree_launch,shroot_tree_launch};
+    for (unsigned i=0;i<sizeof(launchers)/sizeof(*launchers);++i) {
+        host_launch(context,argv[4],launchers[i]);
+        host_only(argv[1],argv[3],argv[4],launchers[i]);
+    }
     shroot_job *job = NULL, *other = NULL;
     assert(!shroot_import_archive(context, SHROOT_ROOTFS, argv[2], image, NULL, &job)); success(job);
     shroot_store *source = NULL, *a = NULL, *b = NULL, *copy = NULL;

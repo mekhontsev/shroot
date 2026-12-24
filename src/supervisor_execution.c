@@ -23,6 +23,7 @@
 #include "guest_debugger.h"
 #include "guest_domain.h"
 #include "guest_execution.h"
+#include "owner_ids.h"
 #include "guest_identity.h"
 #include "interception.h"
 #include "interception_buffers.h"
@@ -351,7 +352,7 @@ void cooperative_buffer_release(struct thread *t) {
 
 void cooperative_routes_publish(struct thread *t) {
     if (!t->entry.buffer.pool) return;
-    unsigned flags=(t->process_op.filter ? MD_ROUTE_PID : 0)|(t->signals.host ? MD_ROUTE_SIGNALS : 0);
+    unsigned flags=t->process_op.selectors|(t->signals.host ? MD_ROUTE_SIGNALS : 0);
     if (!task_checkpoint_restricted(t)) flags|=MD_ROUTE_ADMITTED_KERNEL;
     if (t->signals.native_query) flags|=MD_ROUTE_NATIVE_SIGNAL_QUERY;
     uint64_t revision=md_fd_selector_revision(t->descriptors.selector);
@@ -811,7 +812,7 @@ static enum execution_continuation execution_complete(struct thread *t,long *res
     long value=*result;
     if (t->process_op.child_notice_target) t->process_op.child_notice_target=0;
     task_wait_complete(t,value);
-    if (t->execution.request.nr==SYS_chroot && !value) {
+    if (t->execution.request.nr==SYS_chroot && !value && !t->process_op.preflight) {
         root_changes++;
         SUPERVISOR_TRACE("PROBE root-change pid=%d result=0\n",t->pid);
     }
@@ -1437,6 +1438,12 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
     case MD_BUFFER_EPOLL_CAPTURE_OBSERVED:
     case MD_BUFFER_READINESS_WAIT:
         readiness_buffer_control(t,control,r); return;
+    /* Only token preparation and inspection need the store. Capturing a
+     * native socket and delivering its kernel rights do not. */
+    case MD_FS_BUFFER_SEND_PREPARE:
+    case MD_FS_BUFFER_RECEIVED_INSPECT:
+        if (!buffer_service) break;
+        __attribute__((fallthrough));
     case MD_FS_BUFFER_IPC_IO_PREPARE:
     case MD_FS_BUFFER_IPC_IO_COPY:
     case MD_FS_BUFFER_IPC_IO_SELECT:
@@ -1444,14 +1451,10 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
     case MD_FS_BUFFER_IPC_CAPTURE_SENT:
     case MD_FS_BUFFER_IPC_CAPTURE_OBSERVED:
     case MD_FS_BUFFER_IPC_RECEIVE:
-    case MD_FS_BUFFER_SEND_PREPARE:
     case MD_FS_BUFFER_SEND_COMMIT:
     case MD_FS_BUFFER_TASK_RECEIVE:
     case MD_FS_BUFFER_RECEIVED_DROP:
-    case MD_FS_BUFFER_RECEIVED_INSPECT:
     case MD_FS_BUFFER_RECEIVED_RIGHTS:
-        if (!buffer_service) break;
-        __attribute__((fallthrough));
     case MD_BUFFER_IPC_PREPARE:
     case MD_BUFFER_SHM_STAT:
     case MD_BUFFER_NETWORK_DATA:
@@ -1486,8 +1489,6 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
     case MD_BUFFER_CONTROL_CAPTURE_READY:
     case MD_BUFFER_CONTROL_CAPTURE_SENT:
     case MD_BUFFER_CONTROL_CAPTURE_OBSERVED:
-        if (!buffer_service) break;
-        __attribute__((fallthrough));
     case MD_BUFFER_FD_RANGE:
     case MD_BUFFER_FD_CAPACITY:
     case MD_BUFFER_DESCRIPTOR_META:
@@ -1510,6 +1511,8 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
         task_buffer_control(t,control); return;
     case MD_BUFFER_UTS:
         domain_buffer_control(t,control); return;
+    case MD_BUFFER_OWNER_IDS:
+    case MD_BUFFER_OWNER_GROUPS:
     case MD_BUFFER_IDENTITY_QUERY:
     case MD_BUFFER_IDENTITY:
         identity_buffer_control(t,control); return;
@@ -1519,6 +1522,12 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
 }
 
 static int resource_call(struct thread *t,const struct seccomp_data *call,struct user_pt_regs *r,unsigned long *cookie) {
+    if (abi.files==MD_FILES_HOST && host_view_change(t,call)) {
+        if (entry_context(t,MD_CONTEXT_POLICY)) return 1;
+        t->process_op.preflight=MD_ROUTE_HOST_VIEW;
+        execution_begin(t,call,r,"host-view-filter-mask");
+        return 1;
+    }
     /* All admitted ingresses retain the same resource-owner order. Owned
      * limits translate their target before a stacked PID selector can do so. */
     if (process_limit_call(t,call,r) || process_call(t,call,r,cookie)
@@ -1926,10 +1935,21 @@ uintptr_t dispatch_input(struct thread *t,unsigned policy) {
 }
 
 unsigned dispatch_policy(struct thread *t) {
+    if (t->process_op.preflight) return MD_DISPATCH_PROCESS_FILTER;
     unsigned policy = md_domain_scoped(t->resources.fs) || md_mount_namespace_managed_paths(t->resources.mounts)
         || t->resources.landlock;
     if (filter_selectors_required(t)) policy|=MD_DISPATCH_FILTER_SELECTORS;
-    if (t->execution.request.nr==SYS_clone3 && t->process_op.legacy_birth) policy|=MD_DISPATCH_LEGACY_BIRTH;
+    if (t->identity.user_namespace && abi.files==MD_FILES_HOST) {
+        long nr=t->execution.request.nr;
+        if (md_file_owner_call(nr) || nr==SYS_getsockopt || nr==SYS_recvmsg || nr==SYS_recvmmsg
+                || nr==SYS_sendmsg || nr==SYS_sendmmsg)
+            policy|=MD_DISPATCH_NATIVE_IDS;
+    }
+    if (t->execution.request.nr==SYS_clone3) {
+        if (t->process_op.legacy_birth) policy|=MD_DISPATCH_LEGACY_BIRTH;
+        if (plain_host_view(t)) policy|=MD_DISPATCH_PLAIN_HOST;
+        if (abi.files==MD_FILES_NATIVE) policy|=MD_DISPATCH_NATIVE_BIRTH;
+    }
     if (md_network_namespace_managed(t->resources.network)) policy|=MD_DISPATCH_NETWORK_SCOPED;
     else if (t->execution.request.nr==SYS_socketpair && (int)t->execution.request.args[0]==AF_UNIX
             && t->endpoint[0] && md_fd_origins_sole_owner(t->resources.files))
@@ -1940,6 +1960,10 @@ unsigned dispatch_policy(struct thread *t) {
 static struct md_guest_execution execution_description(struct thread *t) {
     struct md_guest_execution call={.number=(long)t->execution.request.nr,.policy=dispatch_policy(t),
         .control=t->proc.file ? (int)md_proc_file_kind(t->proc.file) : -1};
+    if (call.policy&MD_DISPATCH_PROCESS_FILTER) {
+        call.control=t->process_op.preflight;
+        return call;
+    }
     if (call.policy&MD_DISPATCH_NETWORK_ADAPTER) domain_network_arguments(&t->execution.request,call.args);
     else memcpy(call.args,t->execution.request.args,sizeof(call.args));
     return call;
@@ -2198,16 +2222,33 @@ void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct 
         info.seccomp.args[0]=regs.regs[0];
     if (observed && t->resources.files && fd_native_io(t,observed)) return;
     if (fd_close_compact(t,cookie,observed)) return;
-    /* The kernel admitted this scalar read at the original SVC. Its seccomp
-     * observation already identifies the credential; only x0 changes. */
-    if (observed && !captured && !native_entry && cookie==MD_INTERCEPT_IDENTITY
+    /* These decisions need only the admitted syscall, not a second
+     * register snapshot or a task-side adapter. */
+    if ((cookie==MD_INTERCEPT_IDENTITY || (cookie==MD_INTERCEPT_DISPATCH && abi.files==MD_FILES_HOST))
+            && observed && !captured && !native_entry && observed->arch==AUDIT_ARCH_AARCH64
             && t->entered && t->phase==IDLE && !t->entry.fence_result && !entry_pending(t)
             && observed->instruction_pointer!=RAW_GATE && observed->instruction_pointer!=abi.task_return
-            && md_identity_scalar_call(observed->seccomp.nr) && !md_debugger_traced(debugger,t->pid)) {
+            && !md_debugger_traced(debugger,t->pid)) {
         long nr=observed->seccomp.nr;
-        if (statistics) ++statistics->calls[nr].trace;
-        return_scalar(t,md_identity_scalar_result(&t->identity,nr));
-        return;
+        if (cookie==MD_INTERCEPT_IDENTITY && md_identity_scalar_call(nr)) {
+            if (statistics) ++statistics->calls[nr].trace;
+            long value=md_identity_scalar_result(&t->identity,nr);
+            /* In a host tree launch_identity is the admitted native pair.
+             * Credential changes are logical; compare the requested ID on
+             * each read, rather than assuming the launch view is permanent. */
+            if (abi.files==MD_FILES_HOST && !t->identity.user_namespace
+                    && value==md_identity_scalar_result(&launch_identity,nr))
+                resume(pid,0);
+            else return_scalar(t,value);
+            return;
+        }
+        if (cookie==MD_INTERCEPT_DISPATCH) {
+            struct seccomp_data call=syscall_observation(observed);
+            if (host_file_request(t,&call)) {
+                if (statistics) ++statistics->calls[nr].trace;
+                resume(pid,0); return;
+            }
+        }
     }
     if (observed && cookie==MD_INTERCEPT_SIGNAL && t->signals.host && t->entered
             && t->phase==IDLE && observed->instruction_pointer!=RAW_GATE
@@ -2617,9 +2658,11 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
         buffer_control(t,&control,&regs); return;
     }
     if (abi.task_control && checkpoint==abi.task_control && t->ready) {
-        if (t->phase==DISPATCHING && (t->execution.request.nr==SYS_clone
-                || t->execution.request.nr==SYS_clone3 || t->execution.request.nr==SYS_unshare)) {
-            pid_filter_begin(t,&regs,NULL); return;
+        unsigned selector=regs.regs[0];
+        if (t->phase==DISPATCHING && (selector==MD_ROUTE_PID
+                || (selector==MD_ROUTE_HOST_VIEW && abi.files==MD_FILES_HOST))
+                && (selector==t->process_op.preflight || t->execution.request.nr==SYS_clone3)) {
+            process_filter_begin(t,selector,&regs,NULL); return;
         }
         return_value(t,&regs,-EPERM); return;
     }
@@ -2700,13 +2743,14 @@ void execution_checkpoint_event(struct thread *t,pid_t pid) {
         t->ready = 1;
         t->entry.registration_revoked=entry_needs_policy(t) || t->entry.blocked;
         regs.regs[0]=startup_capabilities;
-        if (!t->entry.registration_revoked) regs.regs[0]|=MD_INTERCEPTION_COOPERATIVE;
-        if (broker && machine_entry_admitted() && !t->entered && (!t->entry.registration_revoked
+        if (launch_entry.cooperative) regs.regs[0]|=MD_INTERCEPTION_COOPERATIVE;
+        if (t->entry.registration_revoked) regs.regs[0]|=MD_INTERCEPTION_REGISTRATION_REVOKED;
+        if (machine_entry_admitted() && !t->entered && (!t->entry.registration_revoked
                 || (t->seccomp.guest_filter_count && md_seccomp_policy_entry_checkpoint(t->seccomp.policy)>=0))
                 && !t->debug.options && !md_memory_exposed(t->memory))
             regs.regs[0]|=MD_INTERCEPTION_MACHINE;
         if (statistics) regs.regs[0]|=MD_INTERCEPTION_STATISTICS;
-        if (md_host_logical_sigsys()) regs.regs[0]|=MD_INTERCEPTION_HOST_POLICY;
+        if (abi.host_policy) regs.regs[0]|=MD_INTERCEPTION_HOST_POLICY;
         regs.regs[0]|=abi.range_fallback;
         if (abi.observe_code_writes) regs.regs[0]|=MD_INTERCEPTION_CODE_WRITES;
         if (!set_registers(pid, &regs)) return;

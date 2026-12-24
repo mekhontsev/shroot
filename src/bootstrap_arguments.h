@@ -6,6 +6,7 @@
 struct md_bootstrap_arguments {
     const char *cwd, *root;
     char *const *command;
+    enum md_host_mode host;
     int namespaced, observe_code_writes;
 };
 
@@ -14,6 +15,15 @@ struct md_bootstrap_arguments {
 static inline int md_bootstrap_arguments(struct md_bootstrap_arguments *plan,
         char *const args[], int inherited, int (*route)(unsigned, const char *, const char *)) {
     *plan=(struct md_bootstrap_arguments){.cwd="/"};
+    if (*args) plan->host=md_host_mode(*args);
+    if (plan->host) {
+        /* First launch and replacement both supply file, argv[0], ... .
+         * A shell can resolve PATH without changing the invocation name. */
+        if (!args[1] || !*args[1] || !args[2]) return -EINVAL;
+        plan->cwd=NULL;
+        plan->command=args+1;
+        return 0;
+    }
     if (!inherited && *args && md_equal(*args,"--observe-code-writes")) {
         plan->observe_code_writes=1;
         ++args;

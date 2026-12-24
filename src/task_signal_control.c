@@ -6,7 +6,7 @@
 static int restore(struct md_task_signal_control *c,int ready) {
     if (!c->native.stage) return ready;
     int result=md_task_call_finish(&c->native);
-    if (result==1) return ready;
+    if (result==1) { c->boundary=c->native.boundary; return ready; }
     if (!result) { c->restoring=1; c->restore_ready=ready; }
     return result;
 }

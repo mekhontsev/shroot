@@ -546,7 +546,7 @@ int debug_host_policy_pending(struct thread *t,struct ptrace_syscall_info *info)
         return 2;
     }
     if (action==SECCOMP_RET_ALLOW || action==SECCOMP_RET_LOG) {
-        decision=host_policy_interception(&call);
+        decision=host_policy_interception(t,&call);
         action=decision&SECCOMP_RET_ACTION_FULL;
     }
     if (action==SECCOMP_RET_ERRNO) {

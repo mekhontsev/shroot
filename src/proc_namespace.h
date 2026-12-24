@@ -19,10 +19,11 @@ struct md_namespace_reference {
         struct md_cgroup_namespace *cgroup;
     } value;
 };
-/* References own resources, not a pid or a proc-directory carrier. */
-struct md_namespace_reference md_namespace_reference_capture(enum md_namespace_kind,
-    const struct md_task_resources *, struct md_user_namespace *);
-struct md_namespace_reference md_namespace_reference_copy(const struct md_namespace_reference *);
+/* Borrow only during selection. A namespace file or pending join retains the
+ * selected resource independently of the task's next membership change. */
+int md_namespace_borrow(enum md_namespace_kind, const struct md_task_resources *,
+    struct md_user_namespace *, struct md_namespace_reference *);
+int md_namespace_native(enum md_namespace_kind,const struct md_task_resources *);
 void md_namespace_reference_release(struct md_namespace_reference *);
 void md_namespace_reference_stat(const struct md_namespace_reference *, struct stat *);
 unsigned long md_namespace_reference_type(const struct md_namespace_reference *);

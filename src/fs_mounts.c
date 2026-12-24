@@ -134,8 +134,8 @@ static int identify(struct md_filesystem *fs,int fd,const struct stat *st,struct
 int md_view_identity(struct md_filesystem *fs,int fd,struct md_view_object **out) {
     return identify(fs,fd,NULL,out);
 }
-int md_view_backing_path(struct md_filesystem *fs, int fd, const struct md_view_mount *mount,
-        char *out, size_t size) {
+static int backing_path(struct md_filesystem *fs,int fd,const struct md_view_mount *mount,
+        const struct md_view_dentry *entry,char *out,size_t size) {
     if (mount && mount->backing==MD_MOUNT_PROC) return md_procfs_guest_path(mount,fd,out,size);
     if (mount && mount->provider) return md_provider_tree_path(mount->provider,fd,NULL,out,size);
     if (mount && mount->devpts) {
@@ -149,7 +149,8 @@ int md_view_backing_path(struct md_filesystem *fs, int fd, const struct md_view_
     int r=md_fs_storage_enter(fs,mount,&scope);
     if (r) return r;
     scope.store->root_id=NULL;
-    r=md_inode_path(scope.store,fd,out,size);
+    r=entry ? md_inode_dentry_path(scope.store,fd,entry->id,entry->native_birth,out,size)
+        : md_inode_path(scope.store,fd,out,size);
     md_fs_storage_leave(&scope); return r;
 }
 int md_view_backing_contains(struct md_filesystem *fs,const struct md_view_mount *mount,int root,int object) {
@@ -165,19 +166,9 @@ int md_view_backing_contains(struct md_filesystem *fs,const struct md_view_mount
     if (md_view_same(&a,&b)) return 1;
     if (!S_ISDIR(a.st_mode)) return 0;
     char parent[PATH_MAX],child[PATH_MAX];
-    int r=md_view_backing_path(fs,root,mount,parent,sizeof(parent));
-    if (!r) r=md_view_backing_path(fs,object,mount,child,sizeof(child));
+    int r=backing_path(fs,root,mount,NULL,parent,sizeof(parent));
+    if (!r) r=backing_path(fs,object,mount,NULL,child,sizeof(child));
     return r ? r : beneath(child,parent);
-}
-static int backing_dentry_path(struct md_filesystem *fs,int fd,struct md_view_mount *m,
-        uint64_t dentry,int native_birth,char *out,size_t size) {
-    if ((!dentry && !native_birth) || !md_view_inode(m)) return md_view_backing_path(fs,fd,m,out,size);
-    struct md_fs_storage_scope scope;
-    int r=md_fs_storage_enter(fs,m,&scope);
-    if (r) return r;
-    scope.store->root_id=NULL;
-    r=md_inode_dentry_path(scope.store,fd,dentry,native_birth,out,size);
-    md_fs_storage_leave(&scope); return r;
 }
 struct observed_link { const struct stat *st; const char *path; };
 static int observed_inode(struct md_filesystem *fs,const struct md_fs_anchor *origin,
@@ -217,7 +208,7 @@ int md_fs_slot_stat(struct md_filesystem *fs,const struct md_fs_anchor *origin,s
     return r==-EXDEV ? MD_FS_HOST_PATH : r;
 }
 static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount *m,const struct observed_link *link,
-        const struct md_view_mount *boundary,uint64_t dentry,int native_birth,char *out, size_t size) {
+        const struct md_view_mount *boundary,const struct md_view_dentry *entry,char *out,size_t size) {
     if (!m) m=&fs->mounts->base;
     /* Prepend each backing-relative suffix once. Mount depth must not consume
      * worker stack or repeatedly copy the already-composed descendant path. */
@@ -226,7 +217,7 @@ static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount 
     suffix[begin]=0;
     for (;;) {
         if (m==&fs->mounts->base && !m->source) {
-            int r=backing_dentry_path(fs,fd,m,dentry,native_birth,path,sizeof(path));
+            int r=backing_path(fs,fd,m,entry,path,sizeof(path));
             if (r) return r;
             break;
         }
@@ -242,18 +233,21 @@ static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount 
              * dentry still supplies its name; compose it under the same root. */
             getattr=0;
         }
+        /* Only the selected descriptor can display a removed name. Mount
+         * ancestry and ordinary path reconstruction still require live links. */
+        int unreachable=getattr && !st.st_nlink && !entry && !link;
         if (m==boundary) {
-            if (getattr && !st.st_nlink) return -ENOENT;
-            int r=backing_dentry_path(fs,fd,m,dentry,native_birth,path,sizeof(path));
+            if (unreachable) return -ENOENT;
+            int r=backing_path(fs,fd,m,entry,path,sizeof(path));
             if (r) return r;
             break;
         }
         /* Mount roots use their covered dentry; file binds need no backing
          * name reconstruction and empty overmounts add no path component. */
         if (!getattr || !md_view_same(&st,&m->native)) {
-            if (getattr && !st.st_nlink) return -ENOENT;
-            int r=md_view_backing_path(fs,md_mount_fd(m->source),m,root,sizeof(root));
-            if (!r && !link) r=backing_dentry_path(fs,fd,m,dentry,native_birth,path,sizeof(path));
+            if (unreachable) return -ENOENT;
+            int r=backing_path(fs,md_mount_fd(m->source),m,NULL,root,sizeof(root));
+            if (!r && !link) r=backing_path(fs,fd,m,entry,path,sizeof(path));
             if (r) return r;
             const char *child=link ? link->path : path;
             if (!beneath(child,root)) return -EXDEV;
@@ -263,7 +257,7 @@ static int location_path(struct md_filesystem *fs, int fd, struct md_view_mount 
             begin-=length; memcpy(suffix+begin,part,length);
         }
         if (!m->parent) { strcpy(path,"/"); break; }
-        fd=md_mount_fd(m->target); m=m->parent; dentry=0; native_birth=0; link=NULL;
+        fd=md_mount_fd(m->target); m=m->parent; entry=NULL; link=NULL;
     }
     size_t prefix=!strcmp(path,"/") && suffix[begin]=='/' ? 0 : strlen(path);
     size_t length=sizeof(suffix)-1-begin;
@@ -282,17 +276,17 @@ int md_view_native_link(struct md_filesystem *fs,const struct md_fs_anchor *orig
     }
     if (!md_fs_anchor_native_slot(origin,NULL) || !origin->mount->source) return MD_FS_HOST_PATH;
     struct observed_link link={st,path};
-    int r=location_path(fs,-1,origin->mount,&link,NULL,0,0,out,size);
+    int r=location_path(fs,-1,origin->mount,&link,NULL,NULL,out,size);
     return r==-EXDEV ? MD_FS_HOST_PATH : r;
 }
 int md_view_path(struct md_filesystem *fs, int fd, struct md_view_mount *m, char *out, size_t size) {
-    return md_view_dentry_path(fs,fd,m,0,0,out,size);
+    return md_view_dentry_path(fs,fd,m,NULL,out,size);
 }
 int md_view_dentry_path(struct md_filesystem *fs,int fd,struct md_view_mount *m,
-        uint64_t dentry,int native_birth,char *out,size_t size) {
+        const struct md_view_dentry *entry,char *out,size_t size) {
     struct md_view_path_root root;
     int r=md_view_path_root(fs,&root);
-    return r ? r : md_view_path_at(fs,&root,fd,m,dentry,native_birth,out,size);
+    return r ? r : md_view_path_at(fs,&root,fd,m,entry,out,size);
 }
 int md_view_path_root(struct md_filesystem *fs,struct md_view_path_root *root) {
     root->boundary=fs->native_root ? fs->native_root->mount : NULL;
@@ -305,14 +299,14 @@ int md_view_path_root(struct md_filesystem *fs,struct md_view_path_root *root) {
     /* Source and covered dentries belong to their backing filesystem. Apply
      * the process root only after composing the complete mount-tree path. */
     fs->store->root_id=NULL;
-    int r=location_path(fs,root_fd,root->boundary,NULL,root->boundary,0,0,root->path,sizeof(root->path));
+    int r=location_path(fs,root_fd,root->boundary,NULL,root->boundary,NULL,root->path,sizeof(root->path));
     fs->store->root_id=selected;
     if (!fs->native_root) close(root_fd);
     return r;
 }
 int md_view_path_at(struct md_filesystem *fs,const struct md_view_path_root *root,int fd,
-        struct md_view_mount *m,uint64_t dentry,int native_birth,char *out,size_t size) {
-    if (!root->scoped) return location_path(fs,fd,m,NULL,NULL,dentry,native_birth,out,size);
+        struct md_view_mount *m,const struct md_view_dentry *entry,char *out,size_t size) {
+    if (!root->scoped) return location_path(fs,fd,m,NULL,NULL,entry,out,size);
     if (root->boundary) {
         struct md_view_mount *ancestor=m;
         while (ancestor && ancestor!=root->boundary) ancestor=ancestor->parent;
@@ -321,7 +315,7 @@ int md_view_path_at(struct md_filesystem *fs,const struct md_view_path_root *roo
     const char *selected=fs->store->root_id;
     fs->store->root_id=NULL;
     char path[PATH_MAX];
-    int r=location_path(fs,fd,m,NULL,root->boundary,dentry,native_birth,path,sizeof(path));
+    int r=location_path(fs,fd,m,NULL,root->boundary,entry,path,sizeof(path));
     fs->store->root_id=selected;
     if (!r && !beneath(path,root->path)) r = -ENOENT;
     if (!r) {

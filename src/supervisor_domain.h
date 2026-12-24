@@ -4,6 +4,9 @@
 #include "supervisor_thread.h"
 
 void domain_path_finish(struct thread *t, int error);
+int host_file_request(const struct thread *,const struct seccomp_data *);
+int plain_host_view(const struct thread *);
+int host_view_change(const struct thread *,const struct seccomp_data *);
 void domain_buffer_control(struct thread *t,const struct supervisor_control_request *control);
 void setns_complete(struct thread *t,int error);
 void setns_prepared(struct thread *t,long error);

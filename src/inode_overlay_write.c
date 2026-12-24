@@ -100,11 +100,9 @@ static int set_name(struct md_inode_store *s,const struct mdi_node *parent,const
         struct mdi_location loc={.parent=*parent,.node=old};
         r=mdi_sticky_as(u,&loc,s->lifetime->overlay_identity);
         if (!r) r=clear_detached_directory(s,&old);
-        if (!r) r=mdi_delete_name(u,parent->id,name);
-        if (!r) {
-            memcpy(loc.name,name,strlen(name)+1);
-            r=mdi_removed_event(u,&loc,1);
-        }
+        memcpy(loc.name,name,strlen(name)+1);
+        if (!r) r=mdi_unlink_name(u,&loc);
+        if (!r) r=mdi_removed_event(u,&loc,1);
     } else if (r==-ENOENT) r=0;
     if (!r && node) r=mdi_add_name(u,parent->id,name,node->id);
     if (!r && node) r=mdi_reparent(u,node,parent->id);

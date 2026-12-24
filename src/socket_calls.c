@@ -120,15 +120,14 @@ static long connect_socket(const struct md_fs *fs, int fd, const struct sockaddr
     }
     return result;
 }
-static long input_address(const struct md_fs *fs,const char *exe,long nr,const unsigned long *a,
+static long addressed_input(const struct md_fs *fs,const char *exe,long nr,const unsigned long *a,
         struct md_msghdr *message,size_t *requested) {
+    if (fs->host_files && !fs->managed_paths) return md_socket_invoke(nr,a);
     unsigned address_index = nr == SYS_sendto ? 4 : 1;
     unsigned length_index = address_index + 1;
     const void *pointer = (void *)a[address_index];
     unsigned length = (unsigned)a[length_index];
     if (nr == SYS_sendmsg) {
-        long r = md_read_memory(message, (void *)a[1], sizeof(*message));
-        if (r < 0) return r;
         if (fs->endpoint[0] && message->msg_controllen && message->msg_control) {
             /* A hint selects the capture shape only. The IO owner verifies
              * the retained description before interpreting any control data. */
@@ -209,6 +208,21 @@ static long input_address(const struct md_fs *fs,const char *exe,long nr,const u
     r = md_socket_invoke(nr,args);
     RAW1(close, fd);
     return r;
+}
+static long input_address(const struct md_fs *fs,const char *exe,long nr,const unsigned long *a,
+        struct md_msghdr *message,size_t *requested) {
+    if (nr!=SYS_sendmsg) return addressed_input(fs,exe,nr,a,message,requested);
+    if (fs->host_files && !fs->managed_paths && !fs->project_ids) return md_socket_invoke(nr,a);
+    long result=md_read_memory(message,(void *)a[1],sizeof(*message));
+    if (result) return result;
+    if (!fs->project_ids || !message->msg_controllen) return addressed_input(fs,exe,nr,a,message,requested);
+    struct md_socket_control control;
+    result=md_socket_control_open(&control,message);
+    if (result) return result;
+    unsigned long args[6]={a[0],(uintptr_t)message,a[2]};
+    result=addressed_input(fs,exe,nr,args,message,requested);
+    md_socket_control_close(&control);
+    return result;
 }
 static int message_remaining(const struct md_msghdr *message, unsigned sent) {
     // import_iovec limits the kernel's iterator even for a larger user vector.
@@ -321,14 +335,14 @@ static long address_call(const struct md_fs *fs, const char *exe, long nr, const
     if (nr == SYS_getsockname || nr == SYS_getpeername || nr == SYS_accept4
             || nr == SYS_recvfrom) return output_address(fs,nr,a);
     if (nr == SYS_sendmmsg) {
-        return fs->endpoint[0] ? md_socket_send_batch(fs,exe,a,0) : md_socket_invoke(nr,a);
+        return fs->endpoint[0] || fs->project_ids ? md_socket_send_batch(fs,exe,a,0) : md_socket_invoke(nr,a);
     }
     struct md_msghdr message;
     return input_address(fs,exe,nr,a,&message,NULL);
 }
 long md_socket_call(const struct md_fs *fs, const char *exe, long nr, const unsigned long *a,unsigned long prepared) {
     if (nr==SYS_recvmsg)
-        return fs->endpoint[0] ? md_socket_ancillary_receive(fs,a,prepared) : md_socket_invoke(nr,a);
+        return fs->endpoint[0] || fs->project_ids ? md_socket_ancillary_receive(fs,a,prepared) : md_socket_invoke(nr,a);
     long r=address_call(fs,exe,nr,a);
     if (!r && nr==SYS_bind && fs->endpoint[0] && domain((int)a[0])==AF_UNIX) {
         long error=md_socket_identity_call(fs,MD_IPC_BIND,(int)a[0],-1,0,NULL,0);

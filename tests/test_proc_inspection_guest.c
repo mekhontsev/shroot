@@ -31,6 +31,32 @@ static void check_link(int base,const char *link,const char *expected) {
     assert(!strcmp(name,expected));
 }
 
+static void directory_names(const char *directory,int flags) {
+    char path[PATH_MAX],moved[PATH_MAX],deleted[PATH_MAX],slot[64];
+    path_join(path,directory,"dir");
+    path_join(moved,directory,"moved");
+    assert(snprintf(deleted,sizeof(deleted),"%s (deleted)",moved)<PATH_MAX);
+    assert(!mkdir(path,0700));
+    int fd=open(path,flags|O_DIRECTORY|O_CLOEXEC);
+    assert(fd>=0);
+    snprintf(slot,sizeof(slot),"/proc/self/fd/%d",fd);
+    assert(!rename(path,moved));
+    check_link(AT_FDCWD,slot,moved);
+    int cwd=open(".",O_PATH|O_DIRECTORY|O_CLOEXEC);
+    assert(cwd>=0 && !fchdir(fd));
+    assert(!rmdir(moved));
+    char text[PATH_MAX];
+    assert(syscall(SYS_getcwd,text,sizeof(text))==-1 && errno==ENOENT);
+    assert(!fchdir(cwd) && !close(cwd));
+    check_link(AT_FDCWD,slot,deleted);
+    assert(!mkdir(moved,0700));
+    check_link(AT_FDCWD,slot,deleted);
+    struct stat old,current;
+    assert(!fstat(fd,&old) && !old.st_nlink && !stat(moved,&current) && old.st_ino!=current.st_ino);
+    assert(mkdirat(fd,"lost",0700)==-1 && errno==ENOENT);
+    assert(!close(fd) && !rmdir(moved));
+}
+
 static void fifo_names(const char *directory,int flags) {
     char fifo[PATH_MAX],other[PATH_MAX],deleted[PATH_MAX],slot[64],alias[64];
     path_join(fifo,directory,"fifo");
@@ -306,6 +332,8 @@ int test_proc_inspection_guest(const char *scratch,int names_only) {
     path_join(directory,scratch,"proc-inspection-XXXXXX");
     assert(mkdtemp(directory));
     unsigned before=md_test_open_fds();
+    directory_names(directory,O_PATH);
+    directory_names(directory,O_RDONLY);
     fifo_names(directory,O_RDWR);
     fifo_names(directory,O_RDONLY|O_NONBLOCK);
     if (!names_only) {

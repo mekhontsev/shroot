@@ -37,7 +37,7 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
     if (nr==SYS_get_robust_list || (nr==SYS_prctl && (int)a0==PR_GET_CHILD_SUBREAPER))
         return md_process_query(nr,args);
     if (nr==SYS_wait4 || nr==SYS_waitid) return md_process_wait_result(nr,args);
-    if (nr==SYS_clone3) return md_clone3_prepare(a0,a1,call->policy&MD_DISPATCH_LEGACY_BIRTH);
+    if (nr==SYS_clone3) return md_clone3_prepare(a0,a1,call->policy);
     if (nr==SYS_fcntl && ((unsigned)a1==F_GETFD || (unsigned)a1==F_GETFL) && call->prepared)
         return md_guest_ordered_flags((int)a0,(unsigned)a1,(unsigned)call->prepared);
     if (nr==SYS_close_range) {
@@ -61,7 +61,6 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
         return result || !(call->policy&MD_DISPATCH_FILTER_SELECTORS)
             ? result : md_fd_filter_prepare_sandbox();
     }
-    if (nr==SYS_unshare || nr==SYS_clone) return md_pid_filter_install();
     if (nr==SYS_setns) return md_setns(args);
     if (nr==SYS_kill && (int)a0<=0) return md_pid_signal_group((int)a0,(int)a1);
     if (nr==SYS_rt_sigqueueinfo || nr==SYS_rt_tgsigqueueinfo) return md_signal_queue_call(nr,args);
@@ -133,13 +132,15 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
  * Keep the large md_fs copy out of ordinary execution's stack frame. */
 __attribute__((noinline)) static long execute_scoped(const struct md_guest_execution *call) {
     struct md_fs fs=md_files;
-    fs.managed_paths=1;
+    fs.managed_paths=!!(call->policy&MD_DISPATCH_PATHS);
+    fs.project_ids=!!(call->policy&MD_DISPATCH_NATIVE_IDS);
     return execute_files(&fs,call);
 }
 long md_guest_execute(const struct md_guest_execution *call) {
     long nr=call->number;
     const unsigned long *args=call->args;
     unsigned policy=call->policy;
+    if (policy&MD_DISPATCH_PROCESS_FILTER) return md_guest_task_control(call->control);
     if (policy&MD_DISPATCH_DEVICE_EVENTS)
         return nr==SYS_socket ? md_network_open(args) : md_device_event_call(nr,args);
     if (policy&MD_DISPATCH_NETWORK_DATA) {
@@ -155,5 +156,5 @@ long md_guest_execute(const struct md_guest_execution *call) {
     }
     if (nr==SYS_socketpair) return md_socket_pair(&md_files,args,
         !!(policy&MD_DISPATCH_NETWORK_SCOPED),!!(policy&MD_DISPATCH_PRIVATE_PAIR));
-    return policy&MD_DISPATCH_PATHS ? execute_scoped(call) : execute_files(&md_files,call);
+    return policy&(MD_DISPATCH_PATHS|MD_DISPATCH_NATIVE_IDS) ? execute_scoped(call) : execute_files(&md_files,call);
 }

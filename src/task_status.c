@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "task_status.h"
+#include "guest_identity.h"
 #include "raw.h"
 #include "path_number.h"
 #include <errno.h>
@@ -198,7 +199,7 @@ int md_task_child_class(pid_t tid,pid_t *group,int *exit_signal) {
     }
     return 0;
 }
-static int signal_mask(const char *p,uint64_t *out) {
+static int hex_mask(const char *p,uint64_t *out) {
     uint64_t value=0; unsigned digits=0;
     for (p=spaces(p);*p;++p) {
         unsigned digit=*p>='0' && *p<='9' ? (unsigned)(*p-'0')
@@ -222,7 +223,7 @@ static int sleep_snapshot(int fd,uint64_t mask) {
             sleeping=1;
         } else if (sleeping && md_prefix(p,"SigPnd:")) {
             uint64_t pending;
-            int error=signal_mask(p+7,&pending);
+            int error=hex_mask(p+7,&pending);
             return error ? error : !(pending&mask);
         }
     }
@@ -249,28 +250,40 @@ int md_task_sleep_unless_pending(int tid,uint64_t mask) {
     if (pending<0 || *p!=' ') return -EIO;
     return !((uint64_t)pending&mask);
 }
-static int signal_masks(int fd,uint64_t *caught,uint64_t *ignored) {
+static int status_masks(int fd,const char *const names[],unsigned count,uint64_t *masks) {
     struct lines lines={0};
-    uint64_t masks[2]={0};
     unsigned found=0;
     const char *p;
     int r;
     while ((r=next_line(fd,&lines,&p))>0) {
-        unsigned index;
-        if (md_prefix(p,"SigCgt:")) index=0;
-        else if (md_prefix(p,"SigIgn:")) index=1;
-        else continue;
-        int error=signal_mask(p+7,&masks[index]);
+        unsigned index=0;
+        while (index<count && !md_prefix(p,names[index])) ++index;
+        if (index==count) continue;
+        int error=hex_mask(p+md_length(names[index]),&masks[index]);
         if (error) return error;
         found|=1U<<index;
-        if (found==3) { *caught=masks[0]; *ignored=masks[1]; return 0; }
+        if (found==(1U<<count)-1) return 0;
     }
     return r<0 ? r : -ENOTSUP;
 }
 long md_task_signal_dispositions(int tid,uint64_t *caught,uint64_t *ignored) {
     long fd=md_task_status_open(tid);
     if (fd<0) return fd;
-    int result=signal_masks((int)fd,caught,ignored);
+    static const char *const names[]={"SigCgt:","SigIgn:"};
+    uint64_t masks[2];
+    int result=status_masks((int)fd,names,2,masks);
+    if (!result) { *caught=masks[0]; *ignored=masks[1]; }
     RAW1(close,fd);
+    return result;
+}
+long md_task_capabilities(int tid,struct md_capabilities *out) {
+    long fd=md_task_status_open(tid);
+    if (fd<0) return fd;
+    static const char *const names[]={"CapPrm:","CapEff:","CapInh:","CapBnd:","CapAmb:"};
+    uint64_t masks[5];
+    int result=status_masks((int)fd,names,5,masks);
+    RAW1(close,fd);
+    if (!result) *out=(struct md_capabilities){.permitted=masks[0],.effective=masks[1],
+        .inheritable=masks[2],.bounding=masks[3],.ambient=masks[4]};
     return result;
 }

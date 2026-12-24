@@ -13,7 +13,7 @@ if(NOT SHROOT_VERSION_SUFFIX STREQUAL "")
     string(APPEND SHROOT_VERSION "${SHROOT_VERSION_SUFFIX}")
 endif()
 # Embedders request the client API version, independently of the CLI release.
-set(SHROOT_CLIENT_VERSION "1.3.0")
+set(SHROOT_CLIENT_VERSION "1.4.0")
 string(REGEX MATCH "^[0-9]+" SHROOT_CLIENT_ABI "${SHROOT_CLIENT_VERSION}")
 add_library(shroot-client OBJECT src/client.c src/client_operations.c)
 set_target_properties(shroot-client PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
@@ -248,7 +248,7 @@ set_target_properties(native PROPERTIES OUTPUT_NAME libshroot_guest_native.so)
 target_sources(native PRIVATE ${src}/descriptor_path.c ${src}/client_worker.c ${src}/fd_cleanup.c)
 
 guest_executable(bootstrap ${src}/bootstrap.c ${src}/exec.c ${src}/command.c ${src}/command_image.c
-    ${src}/interception.c ${src}/interception_entry.S ${src}/buffer_admission.S ${src}/checkpoint_entry.S ${src}/clone_call.c ${src}/fd_client.c ${src}/watch_calls.c ${src}/fd_filter.c ${src}/shm_calls.c ${src}/ipc_calls.c ${src}/pid_filter.c ${src}/pid_calls.c ${src}/terminal_calls.c
+    ${src}/interception.c ${src}/interception_entry.S ${src}/buffer_admission.S ${src}/checkpoint_entry.S ${src}/clone_call.c ${src}/fd_client.c ${src}/watch_calls.c ${src}/fd_filter.c ${src}/shm_calls.c ${src}/ipc_calls.c ${src}/pid_calls.c ${src}/terminal_calls.c
     ${src}/file_calls.c ${src}/fs.c ${src}/proc_paths.c ${src}/proc_image.c ${src}/proc_control.c ${src}/program_files.c ${src}/task_status.c
     ${src}/namespace.c ${src}/namespace_proc.c ${src}/namespace_mount.c ${src}/namespace_mount_fd.c ${src}/namespace_bpf.c ${src}/namespace_landlock.c ${src}/socket_calls.c ${src}/socket_namespace.c ${src}/socket_identity.c ${src}/socket_ancillary.c ${src}/socket_routes.c
     ${src}/task_receive.c ${src}/fs_client.c ${src}/fs_buffer_client.c ${src}/adapter_buffer.c ${src}/file_open.c ${wire})
@@ -256,7 +256,7 @@ target_sources(bootstrap PRIVATE ${src}/guest_execution.c ${src}/guest_fd_range.
 target_sources(bootstrap PRIVATE ${src}/host_open.c ${src}/fd_cleanup.c)
 target_sources(bootstrap PRIVATE ${src}/fd_filter_program.c)
 target_sources(bootstrap PRIVATE ${src}/task_atomic.S)
-target_sources(bootstrap PRIVATE ${src}/pid_filter_program.c)
+target_sources(bootstrap PRIVATE ${src}/process_filter_program.c)
 elf_startup(bootstrap)
 target_sources(bootstrap PRIVATE ${src}/arguments.c ${src}/guest_copy.c ${src}/guest_copy.S ${src}/cooperative_entry.c ${src}/cooperative_native.S
     ${src}/fd_inbox_client.c)
@@ -265,6 +265,7 @@ set_source_files_properties(${src}/cooperative_entry.c PROPERTIES COMPILE_OPTION
 target_compile_definitions(bootstrap PRIVATE MD_BOOTSTRAP_PIE)
 
 guest_executable(supervisor ${src}/supervisor.c ${src}/arguments.c ${src}/task_resources.c ${src}/launch_registry.c ${src}/process_owner.c ${src}/interception_memory.c ${src}/interception_buffers.c ${src}/guest_domain.c
+    ${src}/client_worker.c
     ${src}/mount_copy_service.c ${src}/uts_namespace.c ${src}/ipc_namespace_services.c
     ${src}/fd_selector.c ${src}/sysv_shm.c ${src}/guest_debugger.c ${src}/process_image_view.c ${src}/fd_install.c ${src}/pid_descriptor.c
     ${src}/task_helper.c ${src}/task_quiesce.c ${src}/private_memory.c ${src}/mapping_observation.c ${src}/memory_replace.c ${src}/fd_capture.c ${src}/ipc_io_host.c ${src}/ipc_io_job.c ${src}/network_io.c
@@ -293,7 +294,7 @@ target_sources(supervisor PRIVATE ${src}/poll_wait.c)
 target_sources(supervisor PRIVATE ${src}/task_copy.c ${src}/seccomp_capture.c ${src}/seccomp_policy.c ${src}/seccomp_listener.c ${src}/seccomp_notify.c)
 target_sources(supervisor PRIVATE ${src}/robust_futex.c ${src}/task_robust.c ${src}/task_child_reap.c ${src}/task_retained.c)
 target_sources(supervisor PRIVATE ${src}/task_signal_control.c ${src}/signal_operation.c ${src}/signal_actions.c ${src}/signal_view.c ${src}/signal_pending.c ${src}/signal_fd.c)
-target_sources(supervisor PRIVATE ${src}/pid_filter_program.c)
+target_sources(supervisor PRIVATE ${src}/process_filter_program.c)
 set(device_sessions ${src}/input_session.c ${src}/input_devices.c ${src}/input_uinput.c
     ${src}/device_files.c ${src}/device_provider.c ${src}/usb_session.c)
 target_sources(supervisor PRIVATE ${device_sessions})
@@ -374,8 +375,9 @@ if(SHROOT_BUILD_TESTS)
     add_test(NAME database COMMAND test_database)
     add_test(NAME database_directory_io COMMAND test_database --directory-io)
     set_tests_properties(database PROPERTIES TIMEOUT 60)
-    add_executable(client-guest tests/client_guest.c)
-    target_compile_options(client-guest PRIVATE -std=c17 -O2 -Wall -Wextra -Werror)
+    add_executable(client-guest tests/client_guest.c tests/client_host_tree.c)
+    target_link_libraries(client-guest PRIVATE Threads::Threads)
+    target_compile_options(client-guest PRIVATE -std=c17 -O2 -Wall -Wextra -Werror -UNDEBUG)
     target_link_options(client-guest PRIVATE -static -Wl,-z,noexecstack -Wl,-z,max-page-size=16384)
     add_executable(test_client_integration tests/test_client_integration.c)
     target_compile_options(test_client_integration PRIVATE -std=c17 -Wall -Wextra -Werror -UNDEBUG)
@@ -474,7 +476,7 @@ if(SHROOT_BUILD_TESTS)
     guest_executable(control_event tests/test_control_event.c
         tests/test_control_epoll.c tests/test_fd_weak.c
         tests/test_control_readiness.c ${src}/network_connection.c ${src}/fifo_readiness.c
-        tests/test_fd_filter_program.c ${src}/fd_filter_program.c ${src}/pid_filter_program.c
+        tests/test_fd_filter_program.c ${src}/fd_filter_program.c ${src}/process_filter_program.c
         ${src}/control_event.c ${src}/control_epoll.c)
     target_compile_options(control_event PRIVATE -iquote ${src} -UNDEBUG)
     target_link_libraries(control_event PRIVATE guest-parcels)

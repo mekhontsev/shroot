@@ -46,12 +46,17 @@ shroot install alpine-rootfs.tar.gz --rootfs --name alpine
 shroot install debian:stable --name debian
 shroot list
 shroot login alpine
-shroot exec alpine -- /bin/sh -c 'id; uname -a'
+shroot exec alpine /bin/sh -c 'id; uname -a'
 shroot backup alpine alpine.tar.zst
 shroot restore alpine.tar.zst --name restored
 shroot remove restored
 shroot prune
 ```
+
+For `exec`, `run` and `login`, place Shroot options before the command.
+In `shroot exec alpine --user 0:0 ls -la`, Shroot reads `--user 0:0` and
+passes `-la` to `ls`. The explicit separator in `shroot exec alpine -- ls -la`
+is optional unless the first command word starts with a dash.
 
 The backup is also a Linux ARM64 container image: `docker load -i alpine.tar.zst`.
 `restore` creates an independent writable environment from a Shroot snapshot

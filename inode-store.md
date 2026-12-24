@@ -649,6 +649,10 @@ leaves need no catalogue entry until promotion; their original name then becomes
 the first managed entry. The existing versioned cache covers entry selection.
 `file_paths` remains the fallback for descriptors without an observed open;
 ambiguous hardlink history still returns ENOTSUP there instead of guessing.
+Directories have a single parent entry. Only removal or replacement of a
+catalogued directory records its final name in `file_paths`, in the same
+transaction. Native directories use the retained kernel dentry. These names
+are for descriptor display, not lookup; collection drops them with the inode.
 
 POSIX access/default ACLs are canonical Linux xattr values in `inode_acls`, shared
 by every alias and copied with image metadata. Native leaves keep access ACLs in

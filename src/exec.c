@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "bootstrap.h"
+#include "bootstrap_arguments.h"
 #include "elf.h"
 #include "namespace.h"
 #include "proc_paths.h"
@@ -140,7 +141,7 @@ long md_guest_execat(const struct md_fs *fs, int base, const char *program, char
         next[n++] = (char *)route->destination;
     }
     if(fs->endpoint[0]) { next[n++]="--namespace"; next[n++]=(char *)fs->endpoint; }
-    else next[n++]=(char *)fs->root;
+    else next[n++]=(char *)(fs->host_files ? md_host_option(fs->host_files) : fs->root);
     next[n++]=c.path;
     r=md_arguments_reserve(&c.args,n+c.args.count+1);
     if (!r) {

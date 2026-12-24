@@ -195,15 +195,18 @@ int image_layout_event(struct thread *t,int status) {
         image_layout_resume(t); return 1;
     }
     if (event || WSTOPSIG(status)!=(SIGTRAP|0x80)) return 0;
-    struct ptrace_syscall_info info;
-    struct user_pt_regs regs;
-    if (!tracee_request(t,PTRACE_GET_SYSCALL_INFO,(void *)sizeof(info),&info,"bootstrap-placement-boundary")
-            || !registers(t->pid,&regs)) return 1;
+    struct ptrace_syscall_info info={0};
+    if (!tracee_request(t,PTRACE_GET_SYSCALL_INFO,(void *)sizeof(info),&info,"bootstrap-placement-boundary"))
+        return 1;
     if (info.op==PTRACE_SYSCALL_INFO_ENTRY) {
         if (move->entered || info.entry.nr!=SYS_gettid
                 || info.instruction_pointer!=image_layout_entry(move)+MD_BOOTSTRAP_ENTRY_BYTES) {
             image_layout_failed(t,"unexpected syscall entry"); return 1;
         }
+        /* Every step starts from the saved exec context. The entry stub
+         * changes only x8 and PC; the placement call replaces x8 itself. */
+        struct user_pt_regs regs=move->initial;
+        regs.pc=info.instruction_pointer;
         if (!image_layout_call(t,&regs)) return 1;
         move->entered=1;
         image_layout_resume(t); return 1;
@@ -215,29 +218,29 @@ int image_layout_event(struct thread *t,int status) {
     if (info.op!=PTRACE_SYSCALL_INFO_EXIT || !move->entered) {
         image_layout_failed(t,"unexpected syscall completion"); return 1;
     }
-    if (!move->step && move->initial_placement && (long)regs.regs[0]>0) {
-        move->allocation=regs.regs[0];
+    long result=info.exit.rval;
+    if (!move->step && move->initial_placement && result>0) {
+        move->allocation=result;
         move->prefix=(-move->allocation)&(bootstrap_layout.alignment-1);
         move->suffix=bootstrap_layout.alignment-md_page_size-move->prefix;
         bootstrap_layout.base=move->allocation+move->prefix;
-        move->expected=regs.regs[0];
+        move->expected=result;
     }
-    if ((long)regs.regs[0]!=move->expected) {
+    if (result!=move->expected) {
         fprintf(stderr,"Shroot: bootstrap placement step=%zu result=%ld expected=%ld source=%#lx size=%zu\n",
-            move->step,(long)regs.regs[0],move->expected,(unsigned long)move->source,bootstrap_layout.size);
+            move->step,result,move->expected,(unsigned long)move->source,bootstrap_layout.size);
         image_layout_failed(t,"mapping operation rejected"); return 1;
     }
     ++move->step;
     if (move->step==bootstrap_layout.count+1 && !move->prefix) ++move->step;
     if (move->step==bootstrap_layout.count+2 && !move->suffix) ++move->step;
+    struct user_pt_regs regs=move->initial;
     if (move->step<=bootstrap_layout.count+2) {
-        regs=move->initial;
         regs.pc=image_layout_entry(move);
         move->entered=0;
         if (set_registers(t->pid,&regs)) image_layout_resume(t);
         return 1;
     }
-    regs=move->initial;
     regs.pc=bootstrap_layout.base+bootstrap_layout.entry+MD_BOOTSTRAP_ENTRY_BYTES;
     uint64_t mask=move->mask;
     image_layout_discard(t);

@@ -100,6 +100,13 @@ uint32_t md_identity_visible_id(const struct md_identity *v, int group, uint32_t
     uint32_t mapped=md_user_namespace_from(v->user_namespace,group,id);
     return mapped==UINT32_MAX ? MD_USER_OVERFLOW_ID : mapped;
 }
+void md_identity_visible_groups(const struct md_identity *v,uint32_t *out,const uint32_t *ids,unsigned count) {
+    if (!v->user_namespace) {
+        if (out!=ids && count) memcpy(out,ids,count*sizeof(*ids));
+        return;
+    }
+    for (unsigned i=0;i<count;++i) out[i]=md_identity_visible_id(v,1,ids[i]);
+}
 uint32_t md_identity_root(const struct md_identity *v) {
     return md_user_namespace_into(v->user_namespace,0,0);
 }

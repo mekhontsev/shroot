@@ -386,7 +386,7 @@ int md_inode_unlink(struct md_inode_store *s, int dirfd, const char *path, int f
         return mdi_finish(s,r);
     }
     if (!r) r=mdi_write(s);
-    if (!r) r = mdi_delete_name(s, loc.parent.id, loc.name);
+    if (!r) r = mdi_unlink_name(s,&loc);
     if (!r) r = mdi_removed_event(s, &loc, 1);
     return mdi_commit(s, r);
 }
@@ -469,7 +469,7 @@ int md_inode_rename(struct md_inode_store *s, int sourcefd, const char *source,
     if (!r) r=mdi_dentry_capture(s,&a,&source_entry);
     if (!r && flags==RENAME_EXCHANGE) r=mdi_dentry_capture(s,&b,&target_entry);
     if (!r) r = mdi_delete_name(s, a.parent.id, a.name);
-    if (!r && b.exists) r = mdi_delete_name(s, b.parent.id, b.name);
+    if (!r && b.exists) r = flags==RENAME_EXCHANGE ? mdi_delete_name(s,b.parent.id,b.name) : mdi_unlink_name(s,&b);
     if (!r) r = mdi_add_name(s, b.parent.id, b.name, a.node.id);
     if (!r) r = mdi_reparent(s, &a.node, b.parent.id);
     if (!r && flags == RENAME_EXCHANGE) r = mdi_add_name(s, a.parent.id, a.name, b.node.id);

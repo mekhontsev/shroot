@@ -152,7 +152,8 @@ static int replace_entry(struct md_task_call *f) {
     f->active_number=f->arguments.number;
     memcpy(call.regs,f->arguments.value,sizeof(f->arguments.value));
     int error=regs(f,PTRACE_SETREGSET,&call);
-    if (!error) error=number(f,(int)f->arguments.number);
+    if (!error && (f->cancelled_entry || f->arguments.number!=f->entry_number))
+        error=number(f,(int)f->arguments.number);
     if (!error && f->arguments.value[0]!=f->original_first_argument) {
         /* ARM64 kernels differ on whether SETREGSET synchronizes orig_x0.
          * Authenticate the notification against exactly what the kernel saw. */
@@ -328,7 +329,20 @@ static int forced_seccomp(void *context,const siginfo_t *info) {
     (void)context;
     return info->si_signo==SIGSYS && info->si_code==SYS_SECCOMP;
 }
+static int finish_exit(struct md_task_call *f) {
+    if (f->retire_entry) { f->boundary=MD_TASK_CALL_EXIT; f->retire_entry=0; }
+    return finish(f,1);
+}
 static int restore_boundary(struct md_task_call *f) {
+    /* A consumed entry already has its exit when the replacement preserved
+     * both hidden ARM64 fields. x8 alone does not identify the syscall, and
+     * SETREGSET need not synchronize orig_x0. Restore all visible state. */
+    if (f->retire_entry && f->replaced_entry && !f->cancelled_entry
+            && !(f->arguments.flags&MD_TASK_CALL_INTERRUPTIBLE)
+            && f->effect==MD_EFFECT_RETURNED && f->active_number==f->entry_number
+            && f->original_first_argument==f->entry.regs[0]
+            && f->arguments.value[0]==f->original_first_argument)
+        return finish_exit(f);
     if (f->boundary==MD_TASK_CALL_USER) {
         /* EVENT_WAIT: leave the syscall boundary before restoring user registers.
          * ARM64 restores its hidden x7 after a syscall stop; the synthetic
@@ -426,8 +440,7 @@ static int task_call_event(struct md_task_call *f,int status,int collect) {
         if (f->stage==EXIT_SKIPPING) {
             if (observed.op!=PTRACE_SYSCALL_INFO_EXIT) return -EPROTO;
             error=number(f,f->restarting ? (int)f->saved.regs[8] : f->entry_number);
-            if (f->retire_entry) { f->boundary=MD_TASK_CALL_EXIT; f->retire_entry=0; }
-            return error ? error : finish(f,1);
+            return error ? error : finish_exit(f);
         }
         /* ARM64's syscall number is signed 32-bit even though x8 is a full
          * application register, including at an emulated signal checkpoint. */

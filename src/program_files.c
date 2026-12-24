@@ -42,7 +42,8 @@ static long acquire(const struct md_fs *fs, int base, const char *path, int flag
     char host[PATH_MAX];
     long fd=md_file_open_direct(fs,exe,base,path,O_RDONLY|O_CLOEXEC|O_NONBLOCK|flags,0,host);
     if (fd<0) return fd;
-    int r=md_fs_guest(fs,host,program->identity.path);
+    int r=fs->host_files ? md_host_fd_name((int)fd,program->identity.path,sizeof(program->identity.path))
+        : md_fs_guest(fs,host,program->identity.path);
     if (r==-EXDEV && md_host_anonymous_file((int)fd,NULL))
         r=md_copy(program->identity.path,sizeof(program->identity.path),host);
     if (r<0) { RAW1(close,fd); return r; }

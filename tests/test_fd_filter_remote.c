@@ -698,6 +698,56 @@ static void killed_injection(int protected,int boundary,int interruptible,int bl
     }
     md_task_call_discard(&call);
 }
+static void retired_effect(int collected,int change_first,int interruptible) {
+    pid_t pid=md_test_fork_seized(TRACE_CALLS,MD_TEST_TRACE_RUNNING);
+    if (!pid) {
+        struct sock_filter code[]={
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getpid,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_TRACE|123),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        struct sock_fprog program={sizeof(code)/sizeof(*code),code};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        assert(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,0,&program));
+        assert(syscall(SYS_getpid,123UL,456UL)==713);
+        _exit(0);
+    }
+    assert((unsigned)stop(pid)>>16==PTRACE_EVENT_SECCOMP);
+    struct user_pt_regs saved=get(pid);
+    /* The latched number, not debugger-visible x8, identifies the effect. */
+    saved.regs[8]=SYS_getppid;
+    struct iovec io={&saved,sizeof(saved)};
+    assert(!ptrace(PTRACE_SETREGSET,pid,(void *)NT_PRSTATUS,&io));
+    struct md_task_call call={0};
+    struct md_task_call_arguments args={.number=SYS_getpid,.value={change_first ? 987UL : 123UL,789},
+        .flags=interruptible ? MD_TASK_CALL_INTERRUPTIBLE : 0};
+    assert(!md_task_call_begin(&call,trace,pid,MD_TASK_CALL_SECCOMP,&saved,
+        (uintptr_t)remote_call,(uintptr_t)remote_return,&args));
+    assert(!md_task_call_retire_entry(&call));
+    int status=stop(pid);
+    int ready=collected ? md_task_call_collect(&call,status) : md_task_call_event(&call,status);
+    if (collected) {
+        assert(ready==1 && call.result==pid);
+        ready=md_task_call_finish(&call);
+    }
+    /* Only the original x0 and syscall number are latched by the kernel.
+     * Changing a later argument must not require a second entry and exit. */
+    assert(ready==(!change_first && !interruptible));
+    while (!ready) ready=md_task_call_event(&call,stop(pid));
+    assert(ready==1 && call.result==pid && call.boundary==MD_TASK_CALL_EXIT);
+    struct user_pt_regs restored=get(pid);
+    check_registers(&saved,&restored);
+    int number;
+    struct iovec nr={&number,sizeof(number)};
+    assert(!ptrace(PTRACE_GETREGSET,pid,(void *)NT_ARM_SYSTEM_CALL,&nr) && number==SYS_getpid);
+    uint64_t mask;
+    assert(!ptrace(PTRACE_GETSIGMASK,pid,(void *)sizeof(mask),&mask) && mask==call.mask);
+    saved.regs[0]=713;
+    assert(!ptrace(PTRACE_SETREGSET,pid,(void *)NT_PRSTATUS,&io));
+    assert(!ptrace(PTRACE_CONT,pid,0,0));
+    status=stop(pid);
+    assert(WIFEXITED(status) && !WEXITSTATUS(status));
+}
 static volatile sig_atomic_t notification_signal_seen;
 static void notification_signal(int signal) { notification_signal_seen=signal; }
 static void notification_injection(int protected,int interrupt,int retire,int collected) {
@@ -800,6 +850,11 @@ static void notification_injection(int protected,int interrupt,int retire,int co
 int main(void) {
     md_test_prepare_fd_export();
     unsigned before=md_test_open_fds();
+    for (int collected=0;collected<2;++collected) {
+        retired_effect(collected,0,0);
+        retired_effect(collected,1,0);
+        retired_effect(collected,0,1);
+    }
     if (getauxval(AT_HWCAP)&HWCAP_SVE) {
         vector_context(VECTOR_CONTROL);
         vector_context(VECTOR_SINGLE);

@@ -6,6 +6,9 @@
 /* One shared protocol, two execution owners. This layer publishes readiness;
  * its caller owns kernel wakeups, operation lifetime and effect cancellation. */
 enum md_entry_owner { MD_ENTRY_WORKER_OWNER, MD_ENTRY_SUPERVISOR_OWNER };
+/* A queued owner can suppress the initial wake. Only an owner already
+ * scanning this channel owes a final request check before it can park. */
+enum md_entry_watch { MD_ENTRY_UNWATCHED, MD_ENTRY_QUEUED, MD_ENTRY_SCANNING };
 /* Retry the notification, never the request it announces. A native gettid
  * result does not acknowledge receipt by the channel owner. */
 static inline long md_entry_notify_listener(long (*notify)(unsigned)) {
@@ -24,6 +27,9 @@ static inline enum md_entry_owner md_entry_request_owner(unsigned kind) {
 }
 static inline atomic_uint *md_entry_owner_awake(struct md_entry_channel *c,enum md_entry_owner owner) {
     return owner==MD_ENTRY_SUPERVISOR_OWNER ? &c->control_awake : &c->awake;
+}
+static inline void md_entry_begin_scan(struct md_entry_channel *c,enum md_entry_owner owner) {
+    atomic_store_explicit(md_entry_owner_awake(c,owner),MD_ENTRY_SCANNING,memory_order_seq_cst);
 }
 static inline int md_entry_fd_pending(unsigned state) {
     return state==MD_ENTRY_FD_REQUEST || state==MD_ENTRY_FD_RETIRING;
@@ -81,18 +87,21 @@ static inline enum md_reply_park md_entry_prepare_reply_wait(struct md_entry_cha
     atomic_store_explicit(&c->sleeping,1,memory_order_seq_cst);
     unsigned state=atomic_load_explicit(&c->state,memory_order_seq_cst);
     *expected=state;
-    /* An awake hint is not a receipt. Before parking on an unclaimed
-     * request, turn a suppressed initial wake into one confirmed enrollment. */
+    /* REQUEST precedes this observation. If the scan is still live, its
+     * revocation and final check must follow publication. A queued owner
+     * or a scan which already ended still needs one confirmed enrollment. */
     if (state==MD_ENTRY_REQUEST && *unannounced) {
         *unannounced=0;
-        return MD_REPLY_ENROLL;
+        enum md_entry_owner owner=md_entry_request_owner(c->call.reserved);
+        if (atomic_load_explicit(md_entry_owner_awake(c,owner),memory_order_seq_cst)!=MD_ENTRY_SCANNING)
+            return MD_REPLY_ENROLL;
     }
     return (state==MD_ENTRY_REQUEST || state==MD_ENTRY_RUNNING || state==MD_ENTRY_PARKED
         || (state==MD_ENTRY_NATIVE && native_sent)) ? MD_REPLY_FUTEX : MD_REPLY_READY;
 }
 enum { MD_ENTRY_PENDING_CALL=1, MD_ENTRY_PENDING_NATIVE=2 };
 static inline unsigned md_entry_prepare_wait(struct md_entry_channel *c,enum md_entry_owner owner) {
-    atomic_store_explicit(md_entry_owner_awake(c,owner),0,memory_order_seq_cst);
+    atomic_store_explicit(md_entry_owner_awake(c,owner),MD_ENTRY_UNWATCHED,memory_order_seq_cst);
     unsigned pending=atomic_load_explicit(&c->state,memory_order_seq_cst)==MD_ENTRY_REQUEST
         && md_entry_request_owner(c->call.reserved)==owner ? MD_ENTRY_PENDING_CALL : 0;
     if (owner==MD_ENTRY_WORKER_OWNER) {

@@ -55,7 +55,7 @@ static int paths_capture(struct md_filesystem *fs,const struct md_view_mount *se
             if (r) break;
             captured=1;
         }
-        char path[PATH_MAX]; r=md_view_path_at(fs,&root,md_mount_fd(m->target),m->parent,0,0,path,sizeof(path));
+        char path[PATH_MAX]; r=md_view_path_at(fs,&root,md_mount_fd(m->target),m->parent,NULL,path,sizeof(path));
         /* A retained mount may no longer have a reachable target, including
          * proc task dentries after exit, not just paths outside a chroot. */
         if (r==-ENOENT) { r=0; continue; }

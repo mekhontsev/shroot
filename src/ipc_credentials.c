@@ -653,13 +653,11 @@ static int peer_snapshot(struct md_ipc_credentials *s, const struct md_identity 
         if (pid<0) { sqlite3_reset(q); return pid; }
         visible->pid=pid;
         uint32_t *groups=(void *)(visible+1);
-        if (req->mode) memcpy(groups,saved->groups,saved->ids.group_count*sizeof(uint32_t));
+        if (req->mode) md_identity_visible_groups(viewer,groups,saved->groups,saved->ids.group_count);
         result->size=bytes;
         if (viewer->user_namespace) {
             visible->uid=md_identity_visible_id(viewer,0,visible->uid);
             visible->gid=md_identity_visible_id(viewer,1,visible->gid);
-            if (req->mode) for (unsigned i=0;i<visible->group_count;++i)
-                groups[i]=md_identity_visible_id(viewer,1,groups[i]);
         }
     }
     if (q) sqlite3_reset(q);

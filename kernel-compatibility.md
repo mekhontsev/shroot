@@ -1187,7 +1187,12 @@ caller memory from the supervisor. Retained logical identities do not block
 reuse of a reaped PID.
 `setns(pidfd, namespace_mask)` (Linux 5.8) uses this capture path and prepares
 one logical resource/credential transaction. It does not call native setns or
-require newer pidfd ioctls. `test_resources.py --case mount-namespace` covers
+require newer pidfd ioctls. In a host-file tree, user admission uses the
+target's credentials even for the initial user namespace. A selected
+kernel-owned non-user namespace rejects the entire transaction: EPERM
+without authority in its owner, EOPNOTSUPP if a native join would be needed.
+The client fixture checks rollback, retry and retained UTS descriptors.
+`test_resources.py --case mount-namespace` covers
 native and tracked pidfds, duplication, descendant authority, dead targets and
 multi-namespace rollback in Base and lazy modes. Stock RootlessKit's `nsenter`
 setup is covered by the rootless Docker probe.

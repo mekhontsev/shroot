@@ -15,7 +15,7 @@ static void print(int fd,const char *s) {
 
 static _Noreturn void fail(int client,const char *path,int error) {
     if (client) md_client_complete(error);
-    print(2,"shroot exec --native: ");
+    print(2,"shroot: native loader: ");
     print(2,path);
     print(2,": ");
     switch (-error) {

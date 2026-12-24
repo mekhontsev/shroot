@@ -348,8 +348,8 @@ struct supervisor_process_op_state {
     struct md_fs_anchor *clone_cgroup;
     pid_t vfork_child;
     int vfork_borrowed;
-    int filter;
-    int preflight;
+    unsigned selectors;
+    unsigned preflight;
     struct md_pid_identity *pid_reservation;
     struct md_process_member *reservation;
     long result;

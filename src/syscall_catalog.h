@@ -17,17 +17,23 @@
     X(statmount) X(listmount) \
     X(io_uring_setup) X(io_uring_enter) X(io_uring_register) \
     X(mq_open) X(mq_unlink) X(mq_timedsend) X(mq_timedreceive) X(mq_notify) X(mq_getsetattr)
-#define MD_FILE_TASK_CALLS(X) \
+/* These operations change directory entries without ever following the
+ * final component. linkat, in contrast, can follow a retained image. */
+#define MD_FILE_ENTRY_CALLS(X) \
+    X(mkdirat) X(unlinkat) X(symlinkat) X(renameat) X(renameat2) X(mknodat) \
+    X(lsetxattr) X(lremovexattr)
+#define MD_FILE_VIEW_CALLS(X) \
     X(pipe2) X(openat2) X(lseek) \
     X(fsync) X(fdatasync) X(syncfs) \
-    X(mkdirat) X(unlinkat) X(symlinkat) X(renameat) X(renameat2) X(linkat) \
+    X(linkat) \
     X(chdir) X(fchdir) X(getcwd) X(fchmodat) X(fchmodat2) X(fchownat) X(utimensat) \
-    X(truncate) X(mknodat) X(inotify_add_watch) X(mount) X(umount2) X(pivot_root) \
+    X(truncate) X(inotify_add_watch) X(mount) X(umount2) X(pivot_root) \
     X(fsconfig) X(fsmount) X(fspick) X(open_tree) X(open_tree_attr) X(move_mount) X(mount_setattr) X(bpf) \
     X(landlock_create_ruleset) X(landlock_add_rule) X(landlock_restrict_self) \
-    X(setxattr) X(lsetxattr) X(removexattr) X(lremovexattr) \
+    X(setxattr) X(removexattr) \
     X(fsetxattr) X(fremovexattr) X(fchmod) X(fchown) \
     X(setxattrat) X(getxattrat) X(listxattrat) X(removexattrat)
+#define MD_FILE_TASK_CALLS(X) MD_FILE_ENTRY_CALLS(X) MD_FILE_VIEW_CALLS(X)
 #define MD_FILE_CALLS(X) MD_FS_NOTIFICATION_CALLS(X) MD_FILE_TASK_CALLS(X)
 /* Native effects after the filesystem owner has selected the target and
  * checked its policy. They change neither descriptor slots nor task state. */

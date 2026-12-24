@@ -220,8 +220,11 @@ directory entry used to open the file, with ` (deleted)` after unlink even
 if another hardlink survives. Only descriptors without a recorded entry
 fall back to inode history; ambiguous history returns `ENOTSUP` rather than
 guessing a surviving name or exposing a backing-store filename. Native pipe/socket
-link text and unowned host links retain kernel behavior. Detached directory
-paths are not fabricated. A bind mount's root has an exact mountpoint path even
+link text and unowned host links retain kernel behavior. A directory FD
+retains its last name with ` (deleted)` after removal or replacement, even
+after name reuse. This display name does not make the directory reachable:
+`getcwd` still fails with `ENOENT` and new children cannot be created there.
+A bind mount's root has an exact mountpoint path even
 when its backing file has hardlink aliases; no backing name is guessed.
 
 Foreign `fdinfo/N` reads use the real proc entry opened with the caller's

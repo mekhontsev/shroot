@@ -1,10 +1,10 @@
 #ifndef MD_COOPERATIVE_ENTRY_H
 #define MD_COOPERATIVE_ENTRY_H
+#include "elf_auxv.h"
 #include <stdint.h>
 
 /* Private auxv contract, independent of the libc ABI. The caller retains its
  * original SVC instruction, including clone/signal-return stack semantics. */
-#define MD_AT_COOPERATIVE 0x4d440001UL
 #define MD_ENTRY_VERSION 13
 enum md_entry_outcome { MD_ENTRY_DECLINED, MD_ENTRY_COMPLETED, MD_ENTRY_UNKNOWN,
     MD_ENTRY_CHECK_CANCEL, MD_ENTRY_KERNEL_CALL, MD_ENTRY_NATIVE_EFFECT, MD_ENTRY_NEEDS_STOP,

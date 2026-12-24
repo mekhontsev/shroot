@@ -309,6 +309,8 @@ int main(int argc, char **argv) {
     const char *native[]={"./missing",NULL};
     shroot_job *job=NULL;
     assert(shroot_native_launch(context,native,NULL,&job)==-ENOENT && !job);
+    assert(shroot_tree_launch(context,native,NULL,&job)==-ENOENT && !job);
+    assert(shroot_native_tree_launch(context,native,NULL,&job)==-ENOENT && !job);
     assert(shroot_version() && *shroot_version());
     struct sigaction before = {.sa_handler=handler}, after;
     sigemptyset(&before.sa_mask); assert(!sigaction(SIGUSR1, &before, NULL));
