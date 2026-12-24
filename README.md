@@ -116,6 +116,22 @@ use [ShrootKit](https://github.com/mekhontsev/shrootkit). Its
 [standalone installer](https://github.com/mekhontsev/shrootkit/releases/latest/download/shrootkit)
 runs in the host console and uses the same Shroot library.
 
+### Run A Native Program
+
+To run a **trusted ARM64 ELF** on the host without installing a distribution:
+
+```sh
+shroot exec --native ./probe --verbose
+```
+
+Pass an executable path, not a command to search for in `PATH`. Use
+`shroot exec --native -- PROGRAM [ARG...]` for a path beginning with a dash.
+The file must have execute permission. A dynamically linked program needs
+its interpreter and libraries on the host. This is not a guest or sandbox:
+the program uses your real credentials, files and kernel restrictions.
+There is no supervisor, and child launches follow normal host rules.
+See [native execution](embedding.md#native-execution) for process semantics.
+
 ## How Shroot Compares To PRoot-Like Tools
 
 Like [PRoot](https://github.com/termux/proot), Shroot runs Linux programs on

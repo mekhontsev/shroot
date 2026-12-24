@@ -20,15 +20,38 @@ completion remain separate from application-specific readiness.
 
 There is no resident management daemon or library-created background thread.
 The private completion channel is used at operation admission and completion,
-not for guest syscalls or data IO. Only the image worker gains this management
-entry; supervisor, bootstrap and cooperative-entry dispatch retain their own
-execution contracts.
+not for guest syscalls or data IO. The image worker and native launcher share
+this protocol. Supervisor, bootstrap and cooperative-entry dispatch retain
+their own execution contracts.
 
 The host's actual credentials remain authoritative. Library calls never select
 another Android UID, invoke `su`, modify SELinux policy or implicitly attach a
 privileged service. Each independent Android application must own its
 runtime and private store. Logical guest credentials are not an outer security
 boundary for hostile code.
+
+## Native Execution
+
+With client API 1.3 or later, use `shroot_native_launch(context, argv, io, &job)`
+to run one trusted host program without an image, store or supervisor.
+`argv` is a NULL-terminated vector; `argv[0]` is the executable path.
+An embedder that only needs this operation can supply a runtime directory
+containing just `libshroot_guest_native.so`. A missing helper for another
+operation yields `-ENOENT`.
+
+The client starts the launcher in a separate process. It uses the ordinary
+[job contract](#completion-and-cancellation), including descriptor cleanup,
+explicit environment and pidfd ownership. The launcher closes the control
+channel before entering the program. A missing program sets `result.error`
+to `-ENOENT`; a program that exits with 127 instead has `result.error == 0`.
+Signals and cancellation target that one process, not its descendants.
+
+`shroot exec --native PROGRAM [ARG...]` uses the same launcher directly,
+preserving the CLI PID, signal mask and inherited non-close-on-exec
+descriptors. Both paths use the
+[ELF loader](architecture.md#runtime-model), not a second kernel exec of
+the target. In particular, `/proc/self/exe` still identifies the launcher.
+There is no guest path translation, script handling or child interception.
 
 ## Build And Link
 

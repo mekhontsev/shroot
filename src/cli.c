@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "cli_library.h"
+#include "client_internal.h"
 #include "command_output.h"
 #include "file_query.h"
 #include "launch_options.h"
@@ -151,7 +152,7 @@ static int submit(const struct cli_context *cli, int argc, char **argv, shroot_j
         r = cli_launch(cli, store, NULL, NULL, !strcmp(name, "run") ? SHROOT_RUN : !strcmp(name, "exec") ? SHROOT_EXEC : SHROOT_LOGIN, argc-2, argv+2, out);
     shroot_store_close(store); return r;
 }
-static int runtime_directory(char path[PATH_MAX]) {
+static int runtime_directory(char path[PATH_MAX],const char *helper) {
     ssize_t n = readlink("/proc/self/exe", path, PATH_MAX-1);
     if (n < 0) return -errno;
     if (!n || n == PATH_MAX-1) return -ENAMETOOLONG;
@@ -160,14 +161,40 @@ static int runtime_directory(char path[PATH_MAX]) {
     if (!last) return -EINVAL;
     *last = 0;
     char worker[PATH_MAX];
-    if (snprintf(worker, sizeof(worker), "%s/libshroot_guest_image.so", path) >= (int)sizeof(worker)) return -ENAMETOOLONG;
+    if (snprintf(worker, sizeof(worker), "%s/%s", path, helper) >= (int)sizeof(worker)) return -ENAMETOOLONG;
     if (!access(worker, X_OK)) return 0;
     if (strlen(path) + sizeof("/../libexec/shroot") > PATH_MAX) return -ENAMETOOLONG;
     strcat(path, "/../libexec/shroot"); return 0;
 }
+#define NATIVE_USAGE "exec --native [--] PROGRAM [ARG...]"
+static int native_command(const char *directory,int argc,char **argv,int at) {
+    int help = argc-at == 1 && !strcmp(argv[at],"--help");
+    int separator = at < argc && !strcmp(argv[at],"--");
+    if (separator) ++at;
+    if (help || at == argc || !*argv[at] || (!separator && argv[at][0] == '-')) {
+        fputs("Usage: shroot " NATIVE_USAGE "\n"
+              "Run a trusted ARM64 ELF by path as the current user. No guest or sandbox.\n",
+              help ? stdout : stderr);
+        return help ? 0 : 2;
+    }
+    char runtime[PATH_MAX], *worker=NULL;
+    int r=directory ? 0 : runtime_directory(runtime,SHROOT_NATIVE_WORKER);
+    if (!r) r=shroot_worker_path(directory ? directory : runtime,SHROOT_NATIVE_WORKER,&worker);
+    if (!r) {
+        /* Reuse the CLI prefix. No fork, job channel or signal changes. */
+        argv[at-2]=worker;
+        argv[at-1]="--";
+        execv(worker,argv+at-2);
+        r=-errno;
+        free(worker);
+    }
+    fprintf(stderr,"shroot exec --native: runtime: %s\n",strerror(-r));
+    return 125;
+}
 static void launch_usage(void) {
     puts("  run NAME|STORE [OPTIONS] [-- COMMAND...]\n"
         "  exec NAME|STORE [OPTIONS] -- COMMAND...\n"
+        "  " NATIVE_USAGE "  (host ARM64 ELF, no guest or sandbox)\n"
         "  login NAME|STORE [OPTIONS] [-- SHELL...]");
     shroot_launch_usage(stdout);
 }
@@ -233,7 +260,11 @@ static int cli_main(int argc, char **argv) {
         char path[PATH_MAX];
         if (library || !(r = cli_default_library(path))) { puts(library ? library : path); return 0; }
     }
-    if (!r && !directory) { r = runtime_directory(runtime); directory = runtime; }
+    if (!r && argc-at >= 2 && !strcmp(argv[at], "exec") && !strcmp(argv[at+1], "--native")) {
+        if (!library) return native_command(directory,argc,argv,at+2);
+        r=-EINVAL;
+    }
+    if (!r && !directory) { r = runtime_directory(runtime,SHROOT_IMAGE_WORKER); directory = runtime; }
     if (!r && argc-at == 1 && !strcmp(argv[at], "--probe")) r = probe_runtime(directory);
     struct cli_context cli = {.signal_fd = -1};
     if (!r) r = shroot_context_open(directory, &cli.runtime);

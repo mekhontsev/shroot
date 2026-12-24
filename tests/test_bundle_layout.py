@@ -21,7 +21,6 @@ Machine: AArch64
   LOAD 0x000000 0x000000 0x000000 0x010000 0x010000 R E 0x4000
 '''
 NEEDED = '  0x000001 (NEEDED) Shared library: [libc.so]\n'
-COMMANDS = ('shroot', 'shroot-native')
 
 
 class ElfLayout(unittest.TestCase):
@@ -96,7 +95,7 @@ class BundleLayout(unittest.TestCase):
         self.metadata = dict(format=1, version='1.0.0-dev', minimumKernel='5.4', system='Android',
                              architecture='aarch64', testHooks=False,
                              helpers={role: f'libshroot_guest_{role}.so' for role in HELPERS})
-        paths = [f'bin/{command}' for command in COMMANDS]
+        paths = ['bin/shroot']
         paths += ['lib/libshroot.so', 'include/shroot.h', 'lib/libshroot.a', 'share/doc/shroot/LICENSE']
         paths += [f'lib/cmake/Shroot/{name}.cmake' for name in
                   ('ShrootConfig', 'ShrootConfigVersion', 'ShrootTargets', 'ShrootTargets-release')]
@@ -120,7 +119,7 @@ class BundleLayout(unittest.TestCase):
     def test_default_production_bundle(self):
         self.audit(production=True, system='Android', version='1.0.0-dev')
         self.assertCountEqual([call.args[0].name for call in self.elf.call_args_list],
-                              [*COMMANDS, 'libshroot.so', *self.metadata['helpers'].values()])
+                              ['shroot', 'libshroot.so', *self.metadata['helpers'].values()])
         dynamic = {call.args[0].name for call in self.elf.call_args_list if call.kwargs['dynamic']}
         self.assertEqual(dynamic, {'libshroot.so', 'libshroot_guest_image.so'})
 
@@ -171,7 +170,7 @@ class BundleLayout(unittest.TestCase):
                 path.touch()
 
     def test_executables_require_owner_execute_bit(self):
-        paths = [self.prefix / 'bin' / name for name in COMMANDS]
+        paths = [self.prefix / 'bin/shroot']
         paths += [self.runtime / name for name in self.metadata['helpers'].values()]
         for path in paths:
             with self.subTest(path=path):
@@ -263,8 +262,8 @@ class ArchiveLayout(unittest.TestCase):
             audit_archive(self.archive, 'readelf')
 
     def test_reject_lost_executable_permission(self):
-        for name in COMMANDS:
-            self.create(f'bundle/bin/{name}', mode=0o644)
+        for name in ('bin/shroot', 'libexec/shroot/libshroot_guest_native.so'):
+            self.create(f'bundle/{name}', mode=0o644)
             with self.subTest(name=name), self.assertRaisesRegex(AssertionError, 'Non-executable'):
                 audit_archive(self.archive, 'readelf')
 

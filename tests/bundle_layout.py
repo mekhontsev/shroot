@@ -9,7 +9,7 @@ import subprocess
 if not __debug__:
     raise RuntimeError('Bundle checks require Python assertions; disable -O and PYTHONOPTIMIZE')
 
-HELPERS = {'image', 'run', 'supervisor', 'bootstrap', 'service'}
+HELPERS = {'image', 'run', 'supervisor', 'bootstrap', 'service', 'native'}
 HOST_LIBRARY = {
     'Android': re.compile(r'lib(c|m|dl)\.so'),
     'Linux': re.compile(r'(lib(c|m|dl|pthread|rt|gcc_s)\.so(\.\d+)*|'
@@ -78,7 +78,6 @@ def audit_bundle(prefix, readelf='readelf', *, production=False, system=None, ve
         audit_elf(path, readelf, dynamic=dynamic, executable=executable, system=metadata['system'], timeout=timeout)
 
     binary(prefix / 'bin/shroot', dynamic=False, executable=True)
-    binary(prefix / 'bin/shroot-native', dynamic=False, executable=True)
     binary(prefix / 'lib/libshroot.so', dynamic=True, executable=False)
     for role, name in metadata['helpers'].items():
         binary(runtime / name, dynamic=role == 'image', executable=True)

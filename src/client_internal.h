@@ -2,7 +2,10 @@
 #define SHROOT_CLIENT_INTERNAL_H
 #include "shroot.h"
 
-struct shroot_context { char *worker; };
+#define SHROOT_IMAGE_WORKER "libshroot_guest_image.so"
+#define SHROOT_NATIVE_WORKER "libshroot_guest_native.so"
+struct shroot_context { char *directory, *worker; };
+int shroot_worker_path(const char *directory, const char *name, char **out);
 struct shroot_store { shroot_context *context; char *path; };
 struct shroot_library { shroot_context *context; char *path; };
 struct shroot_arguments {

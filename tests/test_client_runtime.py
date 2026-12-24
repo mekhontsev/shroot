@@ -104,7 +104,8 @@ def main():
         archive = root / "rootfs.tar"
         archive_fixture(build, archive, timeout=wall(30))
         if args.case in (None, 'api'):
-            subprocess.run([str(build / "test_client_integration"), str(runtime), str(archive), str(root)],
+            subprocess.run([str(build / "test_client_integration"), str(runtime), str(archive), str(root),
+                            str(build / 'client-guest')],
                            check=True, timeout=wall(180))
             if args.case == 'api':
                 return
@@ -121,6 +122,21 @@ def main():
                                     check=True, text=True, capture_output=True, timeout=wall(30))
             assert json.loads(result.stdout)["format"] == 17
         if args.case in (None, 'cli'):
+            program = str(build / 'client-guest')
+            native = [*cli, 'exec', '--native']
+            for separator in ([], ['--']):
+                result = subprocess.run([*native, *separator, program, 'native-check', program,
+                                         '--help', '', "spaces ' ; $(false)"],
+                                        env=dict(os.environ, NATIVE_CHECK='host', SHROOT_LIBRARY='invalid-relative'),
+                                        timeout=wall(10))
+                assert result.returncode == 42, result
+            for help_args in (['--help'], ['exec', '--help'], ['exec', '--native', '--help']):
+                help_text = subprocess.check_output([*cli, *help_args], text=True, timeout=wall(10))
+                assert 'exec --native [--] PROGRAM' in help_text, help_text
+            for argv, code in (([], 2), (['--'], 2), (['--unknown'], 2),
+                               (['./missing'], 127), ([str(archive)], 126)):
+                result = subprocess.run([*native, *argv], capture_output=True, timeout=wall(10))
+                assert result.returncode == code, result
             for launch in ([*cli, "run", str(instance)],
                            [str(runtime / "libshroot_guest_run.so"), "--store", str(instance)]):
                 subprocess.run([*launch, "--", "/bin/client-guest", "umask=0027"],

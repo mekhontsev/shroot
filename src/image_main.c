@@ -24,11 +24,9 @@
 #include <unistd.h>
 #include <sys/prctl.h>
 #include <signal.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include "client_protocol.h"
 #include "command_output.h"
-#include "fd_cleanup.h"
 
 static int execute(int argc, char **argv) {
     const char *owner = getenv("SHROOT_IMAGE_OWNER_PID");
@@ -119,12 +117,6 @@ static int execute(int argc, char **argv) {
     }
     return r;
 }
-static int client_message(unsigned phase, int error) {
-    struct shroot_client_message message = {SHROOT_CLIENT_MAGIC, phase, error, 0};
-    ssize_t n;
-    do { n = send(SHROOT_CLIENT_FD, &message, sizeof(message), MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
-    return n == sizeof(message) ? 0 : n < 0 ? -errno : -EIO;
-}
 int main(int argc, char **argv) {
     int client = argc > 1 && !strcmp(argv[1], SHROOT_CLIENT_OPTION);
     int r = 0;
@@ -133,27 +125,13 @@ int main(int argc, char **argv) {
         char *end; errno = 0;
         unsigned long count = strtoul(argv[2], &end, 10);
         if (errno || !*argv[2] || *end || count > INT_MAX - SHROOT_CLIENT_OWNERS) return 1;
-        if (fcntl(SHROOT_CLIENT_FD, F_SETFD, FD_CLOEXEC)) return 1;
-        /* The client packs stdio, control and lifetime descriptors contiguously. */
-        unsigned first = SHROOT_CLIENT_OWNERS + (unsigned)count;
-        for (unsigned fd = SHROOT_CLIENT_OWNERS; fd < first; ++fd)
-            if (fcntl(fd, F_GETFD) < 0) return 1;
-        r = (int)md_close_fds_except(first, NULL, 0, MD_FD_CLEANUP_PROC);
-        if (!r) r = client_message(SHROOT_CLIENT_BEGIN, 0);
-        if (r) return 1;
-        struct shroot_client_message admission;
-        ssize_t n;
-        /* EVENT_WAIT: the submitting client retains its child pidfd first.
-         * Client disconnect cancels admission without touching the store. */
-        do { n = recv(SHROOT_CLIENT_FD, &admission, sizeof(admission), MSG_TRUNC); } while (n < 0 && errno == EINTR);
-        if (n != sizeof(admission) || admission.magic != SHROOT_CLIENT_MAGIC
-                || admission.phase != SHROOT_CLIENT_ADMIT || admission.error || admission.reserved) return 1;
+        if (md_client_admit((unsigned)count)) return 1;
         unsetenv("SHROOT_IMAGE_OWNER_PID");
         argv[2] = argv[0]; argv += 2; argc -= 2;
     }
     r = execute(argc, argv);
     if (!r) r = md_command_output();
     if (r) fprintf(stderr, "Guest image: %s (errno=%d)\n", strerror(-r), -r);
-    if (client && client_message(SHROOT_CLIENT_DONE, r)) return 1;
+    if (client && md_client_complete(r)) return 1;
     return r ? 1 : 0;
 }

@@ -253,6 +253,20 @@ static int check_read_only_token(int directory) {
 }
 
 int main(int argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"native-hold")) {
+        if (write(STDOUT_FILENO,"+",1)!=1) return 14;
+        /* EVENT_WAIT: the client cancels this program after seeing readiness. */
+        for (;;) pause();
+    }
+    if (argc>=2 && !strcmp(argv[1],"native-check")) {
+        if (argc!=6 || strcmp(argv[0],argv[2]) || strcmp(argv[3],"--help") ||
+                *argv[4] || strcmp(argv[5],"spaces ' ; $(false)")) return 10;
+        if (!getenv("NATIVE_CHECK") || strcmp(getenv("NATIVE_CHECK"),"host")) return 11;
+        if (fcntl(123,F_GETFD)!=-1 || errno!=EBADF) return 12;
+        if (fcntl(3,F_GETFD)!=-1 || errno!=EBADF) return 13;
+        printf("%ld %ld\n",(long)getpid(),(long)getuid());
+        return 42;
+    }
     if (argc == 2 && !strncmp(argv[1], "umask=", 6)) return inherited_umask(argv[1] + 6);
     if (argc==2 && !strcmp(argv[1],"private-loopback")) return private_loopback();
     if (argc==2 && !strcmp(argv[1],"offline-exec")) {

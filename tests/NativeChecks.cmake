@@ -17,8 +17,8 @@ if(SHROOT_HERD7)
     set_tests_properties(model_exchange_ordering PROPERTIES LABELS model TIMEOUT 100)
 endif()
 add_custom_target(shroot-check-fixtures DEPENDS
-    shroot-cli shroot-native test_client test_client_worker test_client_integration client-guest
-    bootstrap supervisor run service image resource_guest mount_api_guest readiness_guest cooperative_guest guest_policy signal_shadow
+    shroot-cli test_client test_client_worker test_client_integration client-guest
+    ${shroot_helpers} resource_guest mount_api_guest readiness_guest cooperative_guest guest_policy signal_shadow
     test_database test_image_registry test_host_policy
     archive-audit-fixtures)
 function(shroot_component name target)

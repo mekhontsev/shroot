@@ -13,7 +13,7 @@ if(NOT SHROOT_VERSION_SUFFIX STREQUAL "")
     string(APPEND SHROOT_VERSION "${SHROOT_VERSION_SUFFIX}")
 endif()
 # Embedders request the client API version, independently of the CLI release.
-set(SHROOT_CLIENT_VERSION "1.2.0")
+set(SHROOT_CLIENT_VERSION "1.3.0")
 string(REGEX MATCH "^[0-9]+" SHROOT_CLIENT_ABI "${SHROOT_CLIENT_VERSION}")
 add_library(shroot-client OBJECT src/client.c src/client_operations.c)
 set_target_properties(shroot-client PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
@@ -243,9 +243,9 @@ function(native_elf_executable name source)
     elf_startup(${name})
 endfunction()
 
-native_elf_executable(shroot-native ${src}/native_main.c)
-target_sources(shroot-native PRIVATE ${src}/descriptor_path.c)
-install(TARGETS shroot-native RUNTIME DESTINATION bin COMPONENT Shroot)
+native_elf_executable(native ${src}/native_main.c)
+set_target_properties(native PROPERTIES OUTPUT_NAME libshroot_guest_native.so)
+target_sources(native PRIVATE ${src}/descriptor_path.c ${src}/client_worker.c ${src}/fd_cleanup.c)
 
 guest_executable(bootstrap ${src}/bootstrap.c ${src}/exec.c ${src}/command.c ${src}/command_image.c
     ${src}/interception.c ${src}/interception_entry.S ${src}/buffer_admission.S ${src}/checkpoint_entry.S ${src}/clone_call.c ${src}/fd_client.c ${src}/watch_calls.c ${src}/fd_filter.c ${src}/shm_calls.c ${src}/ipc_calls.c ${src}/pid_filter.c ${src}/pid_calls.c ${src}/terminal_calls.c
@@ -318,7 +318,7 @@ add_library(shroot-image-http STATIC ${src}/image_http.c)
 target_compile_options(shroot-image-http PRIVATE -std=c17 -O2 -Wall -Wextra -Werror)
 target_compile_definitions(shroot-image-http PRIVATE SHROOT_VERSION="${SHROOT_VERSION}")
 target_link_libraries(shroot-image-http PRIVATE CURL::libcurl_static guest-sha256)
-guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/arguments.c ${src}/process_owner.c ${src}/image_io.c ${src}/image_json.c ${src}/launch_registry.c ${src}/image_launches.c ${src}/image_applications.c ${src}/image_files.c
+guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/client_worker.c ${src}/arguments.c ${src}/process_owner.c ${src}/image_io.c ${src}/image_json.c ${src}/launch_registry.c ${src}/image_launches.c ${src}/image_applications.c ${src}/image_files.c
     ${src}/image_presentation.c ${src}/image_tar_reader.c
     ${src}/image_import.c ${src}/image_library.c ${src}/image_library_gc.c ${src}/image_registry.c ${src}/image_oci.c ${src}/image_oci_archive.c ${src}/image_layer.c ${src}/image_pool.c ${src}/image_backup.c ${src}/image_maintenance.c ${src}/image_relocate.c
     ${src}/image_acl.c ${src}/image_publish.c ${src}/image_launch.c ${src}/image_prepare.c ${src}/image_export.c ${src}/guest_accounts.c ${src}/socket_routes.c ${inodes}
@@ -329,7 +329,8 @@ target_compile_options(image PRIVATE -iquote ${src})
 target_include_directories(image PRIVATE include ${guest_archive_SOURCE_DIR}/libarchive)
 target_link_libraries(image PRIVATE guest-database guest-sha256 archive_static liblzma shroot-image-http m)
 
-install(TARGETS bootstrap supervisor run service image RUNTIME DESTINATION libexec/shroot COMPONENT Shroot)
+set(shroot_helpers bootstrap supervisor run service image native)
+install(TARGETS ${shroot_helpers} RUNTIME DESTINATION libexec/shroot COMPONENT Shroot)
 install(DIRECTORY "${shroot_license_directory}/" DESTINATION share/doc/shroot/licenses COMPONENT Shroot)
 
 add_library(guest-host-raw STATIC ${src}/host_policy.c)
@@ -349,7 +350,7 @@ function(guest_host_fixture executable)
     target_sources(${executable} PRIVATE tests/host_fixture.c)
     target_compile_options(${executable} PRIVATE -iquote ${src} -UNDEBUG)
 endfunction()
-foreach(executable bootstrap supervisor run service image shroot-native)
+foreach(executable IN LISTS shroot_helpers)
     guest_host_policy(${executable})
 endforeach()
 

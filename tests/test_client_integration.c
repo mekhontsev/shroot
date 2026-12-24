@@ -235,8 +235,59 @@ static void catalog_lifetime(shroot_context *context,const char *archive,const c
     shroot_library_close(lib);
     puts("PASS catalog writers coexist with named store operations; store leases and replacement stay independent");
 }
+static void native_launch(shroot_context *context,const char *program) {
+    const char *args[]={program,"native-check",program,"--help","","spaces ' ; $(false)",NULL};
+    char *env[]={"NATIVE_CHECK=host",NULL};
+    int output[2];
+    assert(!pipe2(output,O_CLOEXEC));
+    struct shroot_io io={-1,output[1],STDERR_FILENO,env};
+    shroot_job *job=NULL;
+    assert(!shroot_native_launch(context,args,&io,&job));
+    pid_t pid=shroot_job_pid(job);
+    close(output[1]);
+    struct shroot_result result=wait_job(job,"native");
+    assert(!result.error && !result.signal && result.exit_code==42);
+    char expected[64],actual[64];
+    int n=snprintf(expected,sizeof(expected),"%ld %ld\n",(long)pid,(long)getuid());
+    assert(read(output[0],actual,sizeof(actual))==n && !memcmp(expected,actual,n));
+    close(output[0]);
+    assert(fcntl(123,F_GETFD)>=0);
+    assert(shroot_native_launch(context,NULL,NULL,&job)==-EINVAL && !job);
+    args[0]="/no-such-shroot-test-program";
+    io.output=io.error=-1;
+    assert(!shroot_native_launch(context,args,&io,&job));
+    result=wait_job(job,"native missing");
+    assert(result.error==-ENOENT && !result.signal && result.exit_code==127);
+}
+static void native_only(const char *runtime,const char *directory,const char *program) {
+    char target[PATH_MAX],link[PATH_MAX];
+    const char *name="libshroot_guest_native.so";
+    assert(snprintf(target,sizeof(target),"%s/%s",runtime,name)<(int)sizeof(target));
+    assert(snprintf(link,sizeof(link),"%s/%s",directory,name)<(int)sizeof(link));
+    assert(!symlink(target,link));
+    shroot_context *context=NULL;
+    assert(!shroot_context_open(directory,&context));
+    shroot_job *job=NULL;
+    assert(shroot_storage_format(context,NULL,&job)==-ENOENT && !job);
+    const char *args[]={program,"native-hold",NULL};
+    int ready[2];
+    assert(!pipe2(ready,O_CLOEXEC));
+    struct shroot_io io={-1,ready[1],STDERR_FILENO,NULL};
+    assert(!shroot_native_launch(context,args,&io,&job));
+    close(ready[1]);
+    shroot_context_close(context);
+    struct pollfd fd={ready[0],POLLIN,0};
+    await_readable(&fd,job,"native-hold");
+    char mark;
+    assert(read(ready[0],&mark,1)==1 && mark=='+');
+    close(ready[0]);
+    assert(!shroot_job_cancel(job));
+    struct shroot_result result=wait_job(job,"native cancellation");
+    assert(!result.error && result.signal==SIGTERM && result.exit_code==-1);
+    assert(!unlink(link));
+}
 int main(int argc, char **argv) {
-    assert(argc == 4);
+    assert(argc == 5);
     shroot_context *context = NULL;
     assert(!shroot_context_open(argv[1], &context));
     failed_output(context);
@@ -250,6 +301,8 @@ int main(int argc, char **argv) {
     mode_t old_mask = umask(0077);
     int leaked = open("/dev/null", O_RDONLY); assert(leaked >= 0);
     assert(dup2(leaked, 123) == 123); close(leaked);
+    native_launch(context,argv[4]);
+    native_only(argv[1],argv[3],argv[4]);
     shroot_job *job = NULL, *other = NULL;
     assert(!shroot_import_archive(context, SHROOT_ROOTFS, argv[2], image, NULL, &job)); success(job);
     shroot_store *source = NULL, *a = NULL, *b = NULL, *copy = NULL;

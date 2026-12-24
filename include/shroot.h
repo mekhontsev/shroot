@@ -57,6 +57,11 @@ int shroot_job_signal(shroot_job *, int signal);
 /* Returns -EBUSY until waited. Never silently detaches or kills a running tree. */
 int shroot_job_close(shroot_job *);
 
+/* Run a trusted ARM64 ELF in a separate host process, without a store,
+ * guest or supervisor. argv[0] is a path (no PATH lookup). Signals and
+ * cancellation target this process only. Requires client API 1.3. */
+int shroot_native_launch(shroot_context *, const char *const argv[], const struct shroot_io *, shroot_job **);
+
 enum shroot_archive_kind { SHROOT_ROOTFS, SHROOT_BACKUP };
 struct shroot_oci_import {
     const char *layout, *destination, *reference, *layers, *blobs;

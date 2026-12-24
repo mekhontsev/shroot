@@ -26,6 +26,17 @@ struct shroot_job {
 };
 
 const char *shroot_version(void) { return SHROOT_VERSION; }
+int shroot_worker_path(const char *directory, const char *name, char **out) {
+    char *path;
+    if (asprintf(&path, "%s/%s", directory, name) < 0) return -ENOMEM;
+    struct stat st;
+    int r = stat(path, &st) ? -errno : 0;
+    if (!r && (!S_ISREG(st.st_mode) || (st.st_mode & (S_ISUID | S_ISGID)))) r = -EACCES;
+    if (!r && access(path, X_OK)) r = -errno;
+    if (r) free(path);
+    else *out = path;
+    return r;
+}
 int shroot_context_open(const char *directory, shroot_context **out) {
     if (!out) return -EINVAL;
     *out = NULL;
@@ -33,18 +44,20 @@ int shroot_context_open(const char *directory, shroot_context **out) {
     char *canonical = realpath(directory, NULL);
     if (!canonical) return -errno;
     shroot_context *context = calloc(1, sizeof(*context));
-    int r = context ? 0 : -ENOMEM;
-    if (!r && asprintf(&context->worker, "%s/libshroot_guest_image.so", canonical) < 0) r = -ENOMEM;
-    free(canonical);
-    struct stat st;
-    if (!r && stat(context->worker, &st)) r = -errno;
-    if (!r && (!S_ISREG(st.st_mode) || (st.st_mode & (S_ISUID | S_ISGID)))) r = -EACCES;
-    if (!r && access(context->worker, X_OK)) r = -errno;
+    if (!context) { free(canonical); return -ENOMEM; }
+    context->directory = canonical;
+    int r = shroot_worker_path(canonical, SHROOT_IMAGE_WORKER, &context->worker);
+    if (r == -ENOENT) {
+        /* An embedder may ship just the native launcher. */
+        char *native = NULL;
+        r = shroot_worker_path(canonical, SHROOT_NATIVE_WORKER, &native);
+        free(native);
+    }
     if (r) { shroot_context_close(context); return r; }
     *out = context; return 0;
 }
 void shroot_context_close(shroot_context *context) {
-    if (context) { free(context->worker); free(context); }
+    if (context) { free(context->directory); free(context->worker); free(context); }
 }
 int shroot_store_open(shroot_context *context, const char *path, shroot_store **out) {
     if (!out) return -EINVAL;
@@ -154,9 +167,9 @@ static int map_fd(posix_spawn_file_actions_t *actions, struct spawn_fd *map, int
     }
     return -posix_spawn_file_actions_adddup2(actions, map->source, target);
 }
-int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
+static int start_worker(const char *worker, struct shroot_arguments *args,
         const struct shroot_io *io, shroot_job **out) {
-    int r = !context || !out ? -EINVAL : args->error;
+    int r = !out ? -EINVAL : args->error;
     if (out) *out = NULL;
     if (!r && args->count<=WORKER_PREFIX) r = -EINVAL;
     struct sigaction child_action;
@@ -170,7 +183,7 @@ int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
         job->process = job->channel = -1;
         job->launch = args->launch;
         snprintf(owner_count, sizeof(owner_count), "%zu", args->owner_fd_count);
-        args->values[0]=context->worker;
+        args->values[0]=worker;
         args->values[1]=SHROOT_CLIENT_OPTION;
         args->values[2]=owner_count;
     }
@@ -201,7 +214,7 @@ int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
     if (!r) r = -posix_spawnattr_setsigmask(&attributes, &mask);
     if (!r) r = -posix_spawnattr_setsigdefault(&attributes, &defaults);
     if (!r) r = -posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-    if (!r) r = -posix_spawn(&job->pid, context->worker, &actions, &attributes,
+    if (!r) r = -posix_spawn(&job->pid, worker, &actions, &attributes,
         (char *const *)args->values, io && io->environment ? io->environment : environ);
     if (actions_open) posix_spawn_file_actions_destroy(&actions);
     if (attributes_open) posix_spawnattr_destroy(&attributes);
@@ -229,6 +242,26 @@ int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
     }
     if (r) { if (channel[0] >= 0) close(channel[0]); free(job); return r; }
     job->channel = channel[0]; *out = job; return 0;
+}
+int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
+        const struct shroot_io *io, shroot_job **out) {
+    if (!context) args->error = -EINVAL;
+    else if (!context->worker && !args->error) args->error = -ENOENT;
+    return start_worker(context ? context->worker : NULL, args, io, out);
+}
+int shroot_native_launch(shroot_context *context, const char *const argv[],
+        const struct shroot_io *io, shroot_job **out) {
+    if (!out) return -EINVAL;
+    *out = NULL;
+    if (!context || !argv || !argv[0] || !*argv[0]) return -EINVAL;
+    char *worker = NULL;
+    int r = shroot_worker_path(context->directory, SHROOT_NATIVE_WORKER, &worker);
+    if (r) return r;
+    struct shroot_arguments args = {.launch=1};
+    for (size_t i=0; argv[i] && !args.error; ++i) shroot_argument(&args, argv[i]);
+    r = start_worker(worker, &args, io, out);
+    free(worker);
+    return r;
 }
 int shroot_job_fd(const shroot_job *job) { return job ? job->process : -EINVAL; }
 pid_t shroot_job_pid(const shroot_job *job) { return job ? job->pid : -1; }
