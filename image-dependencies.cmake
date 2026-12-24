@@ -71,23 +71,33 @@ FetchContent_MakeAvailable(guest_archive)
 # Linux paths are byte strings. Even in a UTF-8 locale libarchive normalizes
 # distinct PAX names to NFC. Use its binary path when the caller has not
 # requested conversion. Keep the pinned source tree (possibly shared) intact.
-function(shroot_tar_paths)
+function(shroot_tar_reader)
     set(reader archive_read_support_format_tar.c)
     set(input "${guest_archive_SOURCE_DIR}/libarchive/${reader}")
     set(output "${CMAKE_CURRENT_BINARY_DIR}/${reader}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
     file(READ "${input}" source)
+    # SCHILY names can take three bytes per Linux xattr name byte. The
+    # read-ahead must also hold the decimal size, vendor prefix and '='.
+    foreach(pattern IN ITEMS "if (!tar->pax_hdrcharset_utf8)" "name_length > 128" "max_size_name = 512;")
+        string(FIND "${source}" "${pattern}" index)
+        if(index EQUAL -1)
+            message(FATAL_ERROR "Review PAX handling in the pinned libarchive: missing ${pattern}")
+        endif()
+    endforeach()
     string(REPLACE "if (!tar->pax_hdrcharset_utf8)"
         "if (!tar->pax_hdrcharset_utf8 || !tar->opt_sconv)" adapted "${source}")
+    string(REPLACE "name_length > 128" "name_length > 3 * 255" adapted "${adapted}")
+    string(REPLACE "max_size_name = 512;" "max_size_name = 1024;" adapted "${adapted}")
     get_target_property(files archive_static SOURCES)
-    if(source STREQUAL adapted OR NOT reader IN_LIST files)
-        message(FATAL_ERROR "Review the PAX path conversion in the pinned libarchive")
+    if(NOT reader IN_LIST files)
+        message(FATAL_ERROR "Review the tar reader in the pinned libarchive")
     endif()
     file(CONFIGURE OUTPUT "${output}" CONTENT "@adapted@" @ONLY)
     list(REMOVE_ITEM files "${reader}")
     set_property(TARGET archive_static PROPERTY SOURCES ${files} "${output}")
 endfunction()
-shroot_tar_paths()
+shroot_tar_reader()
 
 configure_file(${guest_zlib_SOURCE_DIR}/LICENSE ${shroot_license_directory}/zlib.txt COPYONLY)
 configure_file(${guest_zstd_SOURCE_DIR}/LICENSE ${shroot_license_directory}/zstd.txt COPYONLY)

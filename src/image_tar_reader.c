@@ -2,12 +2,44 @@
 #include "image_tar_reader.h"
 #include "image_io.h"
 #include "image_sink.h"
+#include <archive_entry.h>
 #include <errno.h>
 #include <lzma.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+static int hex_digit(char c) {
+    if (c>='0' && c<='9') return c-'0';
+    if (c>='A' && c<='F') return c-'A'+10;
+    return -1;
+}
+
+/* Our PAX writer escapes SCHILY names, but libarchive reads them literally.
+ * Only marked backups use that spelling. Decode from the original header on
+ * every pass, never from a previously decoded (possibly literal "%20") name. */
+int md_image_tar_next_xattr(struct archive_entry *entry,int backup,struct md_tar_xattr *attr) {
+    if (archive_entry_xattr_next(entry,&attr->name,&attr->value,&attr->size)) return 0;
+    if (!backup || !strchr(attr->name,'%')) return 1;
+    size_t n=0;
+    for (const char *p=attr->name;*p;) {
+        if (n==sizeof(attr->decoded)-1) return -EINVAL;
+        unsigned char byte=*p++;
+        if (byte=='%') {
+            int high=hex_digit(*p++);
+            if (high<0) return -EINVAL;
+            int low=hex_digit(*p++);
+            if (low<0) return -EINVAL;
+            byte=high*16+low;
+            if (!byte || (byte>=33 && byte<=126 && byte!='%' && byte!='=')) return -EINVAL;
+        }
+        attr->decoded[n++]=(char)byte;
+    }
+    attr->decoded[n]=0;
+    attr->name=attr->decoded;
+    return 1;
+}
 
 struct md_image_xz {
     int fd, eof, done;

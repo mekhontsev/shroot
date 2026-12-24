@@ -6,7 +6,7 @@
 #include <errno.h>
 #include <stdlib.h>
 
-static int record(struct md_inode_store *s,const char *path,int kind,const void *acl,size_t size) {
+int md_image_acl_xattr(struct md_inode_store *s,const char *path,int kind,const void *acl,size_t size) {
     if (size > MD_ACL_MAX || !md_acl_valid(acl,size)) return -EINVAL;
     sqlite3_stmt *q=NULL;
     int r=mdi_prepare(s,"INSERT INTO temp.layer_acls VALUES(?1,?2,?3) ON CONFLICT(path,type) "
@@ -20,16 +20,6 @@ static int record(struct md_inode_store *s,const char *path,int kind,const void 
 }
 int md_image_acl_record(struct md_inode_store *s,struct archive_entry *entry,const char *path) {
     if(archive_entry_acl_count(entry,ARCHIVE_ENTRY_ACL_TYPE_NFS4)) return -ENOTSUP;
-    const char *name; const void *value; size_t length;
-    archive_entry_xattr_reset(entry);
-    while(!archive_entry_xattr_next(entry,&name,&value,&length)) {
-        int kind=md_acl_kind(name);
-        if(kind) {
-            if (archive_entry_hardlink(entry)) return -EINVAL;
-            int r=record(s,path,kind,value,length);
-            if(r) return r;
-        }
-    }
     for(unsigned kind=MD_ACL_ACCESS;kind<=MD_ACL_DEFAULT;kind++) {
         int wanted=kind==MD_ACL_ACCESS ? ARCHIVE_ENTRY_ACL_TYPE_ACCESS : ARCHIVE_ENTRY_ACL_TYPE_DEFAULT;
         int count=archive_entry_acl_reset(entry,wanted);
@@ -54,7 +44,7 @@ int md_image_acl_record(struct md_inode_store *s,struct archive_entry *entry,con
             else acl->entries[i]=(struct md_acl_entry){translated,perm,named ? (uint32_t)id : UINT32_MAX};
         }
         if(!r) md_acl_sort(acl,size);
-        if(!r) r=record(s,path,kind,acl,size);
+        if(!r) r=md_image_acl_xattr(s,path,kind,acl,size);
         free(acl);
         if(r) return r;
     }

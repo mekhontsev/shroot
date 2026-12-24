@@ -251,30 +251,68 @@ static int direct_member(struct layer_writer *w,struct archive *ar,struct archiv
     close(dir);
     return r ? r : 1;
 }
+static int restore_attributes(struct md_inode_store *s,const struct mdi_node *node,
+        struct archive_entry *entry,int backup) {
+    char native[NAME_MAX+96];
+    int have_path=0,rc;
+    struct md_tar_xattr attr;
+    archive_entry_xattr_reset(entry);
+    while ((rc=md_image_tar_next_xattr(entry,backup,&attr))>0) {
+        const void *value=attr.size ? attr.value : "";
+        if (mdi_xattr_virtual(attr.name)) {
+            int r=mdi_xattr_virtual_set(s,node,attr.name,value,attr.size);
+            if (r) return r;
+        } else if (backup && !strncmp(attr.name,"user.",5)) {
+            if (!have_path) {
+                int r=mdi_backing_path(s,node,native,sizeof(native));
+                if (r) return r;
+                have_path=1;
+            }
+            if (!lsetxattr(native,attr.name,value,attr.size,XATTR_CREATE)) continue;
+            if (errno!=EEXIST) return -errno;
+            void *existing=malloc(attr.size ? attr.size : 1);
+            if (!existing) return -ENOMEM;
+            int same=lgetxattr(native,attr.name,existing,attr.size)==(ssize_t)attr.size
+                && !memcmp(existing,value,attr.size);
+            free(existing);
+            if (!same) return -EINVAL;
+        }
+    }
+    return rc;
+}
 static int entry_file(struct layer_writer *writer, struct archive *ar, struct archive_entry *entry,
         char *path, uint64_t *bytes, int source, uint64_t index, int backup,const struct proot_tree *tree) {
     struct md_inode_store *s = writer->store;
     mode_t kind = archive_entry_filetype(entry);
     const char *link = archive_entry_hardlink(entry);
     const void *capability = NULL; size_t capability_size = 0;
-    const char *name = NULL; const void *value = NULL; size_t length = 0;
     mode_t mode = archive_entry_perm(entry);
+    int attributes=0,r;
+    struct md_tar_xattr attr;
     archive_entry_xattr_reset(entry);
-    while (!archive_entry_xattr_next(entry,&name,&value,&length)) {
-        if (md_acl_kind(name)) continue;
-        if ((backup && !strncmp(name, "user.", 5)) || mdi_xattr_virtual(name)) {
-            if (length > 65536 || strlen(name) > 255 || link) return -EINVAL;
+    while ((r=md_image_tar_next_xattr(entry,backup,&attr))>0) {
+        int acl=md_acl_kind(attr.name);
+        if (acl) {
+            if (link) return -EINVAL;
+            int error=md_image_acl_xattr(s,path,acl,attr.value,attr.size);
+            if (error) return error;
             continue;
         }
-        if (strcmp(name, MD_FILE_CAPABILITY_NAME)) {
-            fprintf(stderr,"Guest image: unsupported extended attribute %s on %s\n",name,path);
+        if ((backup && !strncmp(attr.name, "user.", 5)) || mdi_xattr_virtual(attr.name)) {
+            if (attr.size > 65536 || strlen(attr.name) > 255 || link) return -EINVAL;
+            attributes=1;
+            continue;
+        }
+        if (strcmp(attr.name, MD_FILE_CAPABILITY_NAME)) {
+            fprintf(stderr,"Guest image: unsupported extended attribute %s on %s\n",attr.name,path);
             return -ENOTSUP;
         }
-        if (!md_file_capability_valid(value,length)) return -EINVAL;
+        if (!md_file_capability_valid(attr.value,attr.size)) return -EINVAL;
         /* Tar producers may publish both SCHILY and LIBARCHIVE encodings. */
-        if (capability && (capability_size != length || memcmp(capability,value,length))) return -EINVAL;
-        capability=value; capability_size=length;
+        if (capability && (capability_size != attr.size || memcmp(capability,attr.value,attr.size))) return -EINVAL;
+        capability=attr.value; capability_size=attr.size;
     }
+    if (r) return r;
     if (archive_entry_is_encrypted(entry)) return -ENOTSUP;
     int device=kind==S_IFCHR || kind==S_IFBLK;
     if (device && !link) {
@@ -286,7 +324,7 @@ static int entry_file(struct layer_writer *writer, struct archive *ar, struct ar
     }
     if (!link && !device && kind != S_IFREG && kind != S_IFDIR && kind != S_IFLNK && kind != S_IFIFO) return -ENOTSUP;
     if (kind == S_IFIFO && archive_entry_size(entry)) return -EINVAL;
-    int r = md_image_acl_record(s,entry,path);
+    r = md_image_acl_record(s,entry,path);
     if (r) return r;
     struct mdi_location loc;
     r = mdi_walk(s, MD_INODE_ROOT, path, MDI_ENTRY, 1, &loc);
@@ -372,28 +410,7 @@ static int entry_file(struct layer_writer *writer, struct archive *ar, struct ar
     if (!r) *bytes += size;
     if (!r) r = record_metadata(writer, entry, node.id, mode);
     if (!r && capability) r = mdi_file_capability(s,&node,capability,capability_size);
-    if (!r) {
-        char native[NAME_MAX+96];
-        r = mdi_backing_path(s, &node, native, sizeof(native));
-        archive_entry_xattr_reset(entry);
-        while (!r && !archive_entry_xattr_next(entry, &name, &value, &length)) {
-            if (mdi_xattr_virtual(name)) {
-                r=mdi_xattr_virtual_set(s,&node,name,length ? value : "",length);
-                continue;
-            }
-            if (!backup || strncmp(name, "user.", 5)) continue;
-            if (lsetxattr(native, name, value, length, XATTR_CREATE)) {
-                if (errno != EEXIST) r = -errno;
-                else {
-                    void *existing = malloc(length ? length : 1);
-                    if (!existing) r = -ENOMEM;
-                    else if (lgetxattr(native, name, existing, length) != (ssize_t)length
-                            || memcmp(existing, value, length)) r = -EINVAL;
-                    free(existing);
-                }
-            }
-        }
-    }
+    if (!r && attributes) r=restore_attributes(s,&node,entry,backup);
     return r;
 }
 static int links(struct md_inode_store *s) {

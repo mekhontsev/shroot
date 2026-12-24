@@ -7,6 +7,7 @@
 #include "image_publish.h"
 #include "image_backup.h"
 #include "inode_internal.h"
+#include "inode_xattr.h"
 #include "storage_database.h"
 #include "fs_operation.h"
 #include "test_fd_capacity.h"
@@ -23,6 +24,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 
 static int count_work(void *value) { ++*(unsigned long long *)value; return 0; }
 static void entry_cap(struct archive *a,const char *name,const char *link,const char *symlink,unsigned cap) {
@@ -303,6 +305,12 @@ static void pax_member(int fd, char type, const char *path, const char *link) {
     char record[3][512]={{0}};
     int n=snprintf(record[1],512,"%zu path=%s\n",strlen(path)+9,path);
     assert(n>=10 && n<100);
+    if (type=='0') {
+        const char attr[]="SCHILY.xattr.trusted.a%20b=v\n";
+        int extra=snprintf(record[1]+n,512-n,"%zu %s",strlen(attr)+3,attr);
+        assert(extra==(int)strlen(attr)+3);
+        n+=extra;
+    }
     if (link) {
         int extra=snprintf(record[1]+n,512-n,"%zu linkpath=%s\n",strlen(link)+13,link);
         assert(extra>=10 && extra<100);
@@ -350,6 +358,12 @@ static void pax_names(const char *base) {
         assert(!md_inode_stat(s,MD_INODE_ROOT,decomposed,0,&b) && a.st_ino!=b.st_ino);
         assert(!md_inode_stat(s,MD_INODE_ROOT,"hard",0,&ref) && ref.st_ino==a.st_ino);
         assert(!md_inode_stat(s,MD_INODE_ROOT,"sym",0,&ref) && ref.st_ino==b.st_ino);
+        struct mdi_node node;
+        assert(!mdi_begin(s,0) && !mdi_walk_node(s,-1,composed,MDI_FOLLOW,&node,NULL));
+        char value;
+        assert(mdi_xattr_get(s,&node,"trusted.a%20b",&value,1)==1 && value=='v');
+        assert(mdi_xattr_get(s,&node,"trusted.a b",&value,1)==-ENODATA);
+        assert(!mdi_finish(s,0));
         md_inode_store_close(s);
     }
     close(fd);
@@ -383,6 +397,40 @@ static void backup_names(const char *base) {
     assert(read(fd,buffer,4)==4 && !memcmp(buffer,"cert",4)); close(fd);
     md_inode_store_close(s);
     puts("PASS backup retains UTF-8 and non-UTF-8 names, symlink contents and hardlink identity");
+}
+
+static void backup_xattrs(const char *base) {
+    char longest[256]="user.",store[PATH_MAX],archive[PATH_MAX];
+    memset(longest+5,0xff,250);
+    const char *names[]={"user.a b","user.a%20b","user.%3D=","user.\xc3\xa9\n",longest};
+    const char trusted[]="trusted.a b%20";
+    snprintf(store,sizeof(store),"%s/xattr",base);
+    struct md_inode_store *s;
+    for (unsigned round=0;round<=2;++round) {
+        if (round) {
+            snprintf(archive,sizeof(archive),"%s/xattr-%u.tar.zst",base,round);
+            assert(!md_image_backup(store,archive));
+            snprintf(store,sizeof(store),"%s/xattr-%u",base,round);
+            assert(!md_image_archive_import(archive,store,MD_ARCHIVE_BACKUP));
+        }
+        assert(!md_inode_store_open(store,!round,&s));
+        int fd=md_inode_open(s,-1,"/file",round ? O_RDONLY : O_CREAT|O_RDWR,0600);
+        assert(fd>=0);
+        for (unsigned i=0;i<sizeof(names)/sizeof(*names);++i) {
+            if (!round) assert(!fsetxattr(fd,names[i],&i,sizeof(i),XATTR_CREATE));
+            unsigned value;
+            assert(fgetxattr(fd,names[i],&value,sizeof(value))==sizeof(value) && value==i);
+        }
+        close(fd);
+        struct mdi_node root;
+        assert(!mdi_begin(s,!round) && !mdi_walk_node(s,-1,"/",MDI_FOLLOW,&root,NULL));
+        if (!round) assert(!mdi_xattr_virtual_set(s,&root,trusted,"v",1));
+        char byte;
+        assert(mdi_xattr_get(s,&root,trusted,&byte,1)==1 && byte=='v');
+        assert(!mdi_finish(s,0));
+        md_inode_store_close(s);
+    }
+    puts("PASS two backup cycles preserve distinct literal escapes, raw bytes and maximum-length xattr names");
 }
 
 static void owner_layout(const char *base,int reverse) {
@@ -620,6 +668,7 @@ int main(int argc,char **argv) {
     export_tree(argv[1]);
     replaced_stage(argv[1]);
     backup_names(argv[1]);
+    backup_xattrs(argv[1]);
     deep_backup(argv[1]);
     owner_layout(argv[1],0);
     owner_layout(argv[1],1);

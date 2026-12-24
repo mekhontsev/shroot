@@ -322,6 +322,9 @@ No private storage selectors are part of the archive.
 The layer preserves guest names, hardlinks, symlinks, FIFOs, device numbers,
 mode, UID/GID, POSIX ACLs, file capabilities, supported guest xattrs and
 atime/mtime. ACLs are carried as Linux xattrs independently of tar mode.
+In a marked backup, the PAX writer escapes xattr name bytes. The reader
+reverses that encoding before applying the 255-byte Linux limit. Ordinary
+rootfs and OCI imports retain literal SCHILY names, including percent signs.
 Native Android SELinux labels are not exported; unsupported native xattrs
 fail rather than being silently lost. Allow scratch space for the uncompressed
 layer during backup and restore.
