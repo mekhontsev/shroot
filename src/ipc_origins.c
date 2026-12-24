@@ -227,7 +227,7 @@ static void run(struct md_fs_work *work, struct md_filesystem *fs, int error) {
     if (!error && framed && (r->kind==RECEIVE || r->message)) {
         if (!s->capsules) error=md_ipc_capsules_new(&binding,&s->capsules);
         if (!error) error=r->kind==RECEIVE
-            ? md_ipc_capsules_receive(s->capsules,&binding,r->source->fds[1],&r->result)
+            ? md_ipc_capsules_receive(fs->mounts,s->capsules,&binding,r->source->fds[1],&r->result)
             : prepare(r,&binding);
     }
     /* A peer agreement, not the method used to capture descriptors, decides

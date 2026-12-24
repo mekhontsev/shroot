@@ -710,7 +710,7 @@ static void mixed_graph_custody(const char *base,int projected) {
     struct md_mount_graph_parcel first={0},second={0};
     struct md_fd_identity stream,again;
     assert(!md_mount_graph_capture(sender.mounts,main->lifetime->root,&stream,&first));
-    assert(first.count==md_mount_graph_capture_rights(sender.mounts));
+    assert((int)first.count==md_mount_graph_capture_rights(sender.mounts));
     unsigned stable=first.count-dynamic[0]-dynamic[1];
     assert(stable==2);
     assert(!md_mount_graph_capture(sender.mounts,main->lifetime->root,&again,&second));

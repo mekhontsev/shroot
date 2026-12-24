@@ -9,6 +9,7 @@
  * Only explicitly ORIGINS_V1 connections may use this format. The owner caches
  * one epoch key and common origin importer; no per-message database records. */
 struct md_ipc_capsules;
+struct md_mount_namespace;
 int md_ipc_capsules_new(const struct md_ipc_binding *, struct md_ipc_capsules **);
 void md_ipc_capsules_free(struct md_ipc_capsules *);
 /* Borrows an unbound captured message and its exact data descriptions. A failed
@@ -19,6 +20,7 @@ int md_ipc_capsules_publish(struct md_ipc_capsules *, const struct md_ipc_bindin
     const char *launch, struct md_fd_message *, const int *, unsigned, int *out);
 /* Authenticates before importing metadata. Non-consuming and repeatable;
  * success owns annotated data descriptions, failure leaves output unchanged. */
-int md_ipc_capsules_receive(struct md_ipc_capsules *, const struct md_ipc_binding *,
+int md_ipc_capsules_receive(struct md_mount_namespace *,
+        struct md_ipc_capsules *, const struct md_ipc_binding *,
     int carrier, struct md_received_fds **out);
 #endif

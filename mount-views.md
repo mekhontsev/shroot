@@ -462,7 +462,13 @@ releases partial custody without changing an existing cache or destination.
 Allocation and descriptor exhaustion return errors, not partial vectors or
 automatic replay.
 
-The import owner interns graphs by their retained stream identity. Repeated and
+If the stream belongs to a live writer in the receiving worker's mount family,
+the imported anchors retain that exact namespace, even when the receiver uses
+a namespace copy. A queued snapshot cannot roll the writer back. A later
+worker-private mount keeps local forwarding available, but foreign readers
+report the stream's synchronization error until a portable revision returns.
+
+The import owner interns foreign graphs by their retained stream identity. Repeated and
 forwarded imports reuse receiver-local mount IDs and object caches while any
 anchor retains that graph. Each worker owns its own cache; copying a namespace
 still makes a distinct graph. Cache-only views are collected after successful

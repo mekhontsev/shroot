@@ -46,6 +46,12 @@ void md_mount_family_join(struct md_mount_namespace *view,struct md_mount_namesp
     view->family=f; view->family_next=f->first; f->first=view; ++f->count;
     pthread_mutex_unlock(&f->lock);
 }
+int md_mount_member_acquire(struct md_mount_namespace *n) {
+    unsigned refs=atomic_load_explicit(&n->refs,memory_order_relaxed);
+    while (refs && !atomic_compare_exchange_weak_explicit(&n->refs,&refs,refs+1,
+            memory_order_acquire,memory_order_relaxed)) {}
+    return refs!=0;
+}
 int md_mount_family_capture(struct md_mount_namespace *view,struct md_mount_members *out) {
     if (!view || !view->family || !out || out->views || out->count) return -EINVAL;
     struct md_mount_family *f=view->family;
@@ -53,10 +59,7 @@ int md_mount_family_capture(struct md_mount_namespace *view,struct md_mount_memb
     struct md_mount_namespace **views=f->count==1 ? &out->single : calloc(f->count,sizeof(*views));
     unsigned count=0;
     if (views) for (struct md_mount_namespace *n=f->first;n;n=n->family_next) {
-        unsigned refs=atomic_load_explicit(&n->refs,memory_order_relaxed);
-        while (refs && !atomic_compare_exchange_weak_explicit(&n->refs,&refs,refs+1,
-                memory_order_acquire,memory_order_relaxed)) {}
-        if (refs) views[count++]=n;
+        if (md_mount_member_acquire(n)) views[count++]=n;
     }
     pthread_mutex_unlock(&f->lock);
     if (!views) return -ENOMEM;

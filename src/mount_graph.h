@@ -24,12 +24,15 @@ int md_mount_graph_check_export(struct md_mount_namespace *);
 int md_mount_graph_export(struct md_mount_namespace *, int store_root, struct md_mount_graph_parcel *);
 /* A revision bundle pins placement, root-only stores and a stream reader.
  * Stores with additional custody travel with each message. */
-unsigned md_mount_graph_capture_rights(struct md_mount_namespace *);
+int md_mount_graph_capture_rights(struct md_mount_namespace *);
 int md_mount_graph_capture(struct md_mount_namespace *,int store_root,struct md_fd_identity *stream,
         struct md_mount_graph_parcel *);
 /* Consumes the message fields. Expands and validates even a known revision. */
 int md_mount_graph_restore(struct md_mount_graph_parcel *,struct md_fd_identity stream,struct md_mount_namespace **);
 int md_mount_graph_foreign(const struct md_mount_namespace *);
+/* Worker only. Retain the exact live writer, never another namespace copy
+ * or a foreign reader of the same stream. */
+struct md_mount_namespace *md_mount_graph_owner(struct md_mount_namespace *,struct md_fd_identity stream);
 int md_mount_graph_acquire_pin(struct md_mount_namespace *, const struct md_view_mount *);
 int md_mount_graph_exclude(const struct md_mount_namespace *, const struct md_view_mount *, int *lease);
 int md_mount_graph_check_pin(const struct md_mount_namespace *, int pin);

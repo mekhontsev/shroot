@@ -146,9 +146,9 @@ int md_fs_origin_export_entries(const struct md_fd_message *message, struct md_f
         if (o->mount==UINT_MAX) return -ESTALE;
         unsigned v=0; while (v<data.views && views[v]!=a->view) ++v;
         if (v==data.views) {
-            unsigned graph_rights=md_mount_graph_capture_rights(a->view);
-            if (!graph_rights) return -EINVAL;
-            views[data.views++]=a->view; rights+=graph_rights;
+            int graph_rights=md_mount_graph_capture_rights(a->view);
+            if (graph_rights<0) return graph_rights;
+            views[data.views++]=a->view; rights+=(unsigned)graph_rights;
         }
         o->view=v;
         unsigned s=0; while (s<data.owners && owners[s]!=a->lifetime) ++s;
@@ -320,7 +320,8 @@ static int validate(struct md_fs_origin_imports *s, const struct md_fd_message_r
     return r;
 }
 static int take(struct md_fs_origin_parcel *p, unsigned slot) { int fd=p->fd[slot]; p->fd[slot]=-1; return fd; }
-static int import(struct md_fs_origin_imports *s, const struct md_fd_message_route *route,
+static int import(struct md_mount_namespace *local_view,
+        struct md_fs_origin_imports *s, const struct md_fd_message_route *route,
         struct md_fs_origin_parcel *p, const struct md_received_fds *data, struct md_fs_origin_vector **out) {
     if (!s || !route || !out || *out) return -EINVAL;
     struct manifest m;
@@ -347,14 +348,16 @@ static int import(struct md_fs_origin_imports *s, const struct md_fd_message_rou
         for (unsigned j=0;j<b->count;++j) parcel.fd[j]=take(p,b->start+j);
         struct cached_view *known=find(s->views,b->identity);
         if (!known) known=find(pending,b->identity);
-        struct md_mount_namespace *view=known ? known->view : NULL;
-        r=md_mount_graph_restore(&parcel,b->identity,&view);
-        if (!r && !known) {
+        /* Only foreign readers belong in the import cache. A local writer
+         * stays live through its anchors, not through an IPC cache entry. */
+        views[i]=known ? md_mount_namespace_retain(known->view) : md_mount_graph_owner(local_view,b->identity);
+        r=md_mount_graph_restore(&parcel,b->identity,&views[i]);
+        if (!r && !known && md_mount_graph_foreign(views[i])) {
             struct cached_view *entry=calloc(1,sizeof(*entry));
-            if (!entry) { md_mount_namespace_release(view); r=-ENOMEM; }
-            else { entry->identity=b->identity; entry->view=view; entry->next=pending; pending=entry; }
+            if (!entry) { r=-ENOMEM; break; }
+            entry->identity=b->identity; entry->view=md_mount_namespace_retain(views[i]);
+            entry->next=pending; pending=entry;
         }
-        if (!r) views[i]=view;
     }
     for (unsigned i=0;!r && i<m.origins;++i) {
         struct origin *o=&m.origin[i]; struct md_mount_namespace *view=views[o->view];
@@ -397,13 +400,15 @@ static int import(struct md_fs_origin_imports *s, const struct md_fd_message_rou
         *out=v;
     } else md_fs_origin_vector_free(v);
     for (unsigned i=0;i<m.origins;++i) md_fs_anchor_release(anchors[i]);
+    for (unsigned i=0;i<m.views;++i) md_mount_namespace_release(views[i]);
     for (unsigned i=0;i<m.owners;++i) md_inode_lifetime_release(owners[i]);
     views_free(pending);
     if (!r) md_fs_origin_imports_collect(s);
     return r;
 }
-int md_fs_origin_import(struct md_fs_origin_imports *s, const struct md_fd_message_route *route,
+int md_fs_origin_import(struct md_mount_namespace *local_view,
+        struct md_fs_origin_imports *s, const struct md_fd_message_route *route,
         struct md_fs_origin_parcel *p, const struct md_received_fds *data, struct md_fs_origin_vector **out) {
     if (!p) return -EINVAL;
-    int r=import(s,route,p,data,out); md_fs_origin_parcel_close(p); return r;
+    int r=import(local_view,s,route,p,data,out); md_fs_origin_parcel_close(p); return r;
 }

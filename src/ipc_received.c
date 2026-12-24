@@ -79,7 +79,7 @@ int md_ipc_received_message(struct md_ipc_capsules **cache, struct md_fs_context
             if (!*cache) error=md_ipc_capsules_new(&binding,cache);
             if (error) break;
             struct md_received_fds *payload=NULL;
-            error=md_ipc_capsules_receive(*cache,&binding,fd,&payload);
+            error=md_ipc_capsules_receive(context->filesystem->mounts,*cache,&binding,fd,&payload);
             if (!error) {
                 if (have_capsule || count>2) error=-EPROTO;
                 if (!error && payload->count>MD_RECEIVED_ENTRIES-entries) error=-EOVERFLOW;

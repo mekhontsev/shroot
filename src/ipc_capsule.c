@@ -233,7 +233,8 @@ static int take_vector(int *rights,unsigned count,int *out,int direct) {
     for (unsigned i=0;i<count;++i) { out[i]=rights[i]; rights[i]=-1; }
     return 0;
 }
-int md_ipc_capsules_receive(struct md_ipc_capsules *s, const struct md_ipc_binding *b,
+int md_ipc_capsules_receive(struct md_mount_namespace *local_view,
+        struct md_ipc_capsules *s, const struct md_ipc_binding *b,
         int carrier, struct md_received_fds **out) {
     if (!out || *out) return -EINVAL;
     int error=binding(s,b);
@@ -277,8 +278,8 @@ int md_ipc_capsules_receive(struct md_ipc_capsules *s, const struct md_ipc_bindi
         if (!error) { received->count=p.route.count; received->truncated=p.truncated; }
     }
     if (!error && p.kind==PORTABLE && p.metadata)
-        error=md_fs_origin_import(s->imports,&p.route,&parcel,received,&vector);
-    if (!error && p.kind==PORTABLE_TYPED) error=md_descriptor_parcel_import(s->imports,&p.route,&parcel,received);
+        error=md_fs_origin_import(local_view,s->imports,&p.route,&parcel,received,&vector);
+    if (!error && p.kind==PORTABLE_TYPED) error=md_descriptor_parcel_import(local_view,s->imports,&p.route,&parcel,received);
     if (!error && (p.kind==LOCAL || (p.kind==PORTABLE && p.metadata))) {
         unsigned count=local ? md_fd_message_count(local) : md_fs_origin_vector_count(vector);
         if (count!=p.route.count) error=-EPROTO;

@@ -219,7 +219,7 @@ static void copy_unlink(const char *base, struct md_fs_anchor *origin) {
 }
 static struct md_fs_origin_vector *receive(struct source *s, struct md_fs_origin_imports *i) {
     struct md_fs_origin_parcel p={0}; assert(!md_fs_origin_export(s->message,&p) && p.count==TEST_RIGHTS);
-    struct md_fs_origin_vector *v=NULL; assert(!md_fs_origin_import(i,&s->route,&p,NULL,&v) && !p.count && !p.fd);
+    struct md_fs_origin_vector *v=NULL; assert(!md_fs_origin_import(NULL,i,&s->route,&p,NULL,&v) && !p.count && !p.fd);
     return v;
 }
 static void local(const char *base) {
@@ -281,7 +281,7 @@ static void failures(const char *base) {
         case 12: expected.nonce[0]^=1; break;
         case 13: mutate(&p,34+253+2,UINT_MAX,seals); break; /* First origin mount slot. */
         }
-        struct md_fs_origin_vector *v=NULL; assert(md_fs_origin_import(i,&expected,&p,NULL,&v)<0 && !p.fd && !v);
+        struct md_fs_origin_vector *v=NULL; assert(md_fs_origin_import(NULL,i,&expected,&p,NULL,&v)<0 && !p.fd && !v);
         assert(md_test_open_fds()==live); engine(base,good,0);
     }
     char foreign[PATH_MAX]; path(foreign,base,"foreign"); assert(!mkdir(foreign,0700));
@@ -289,17 +289,17 @@ static void failures(const char *base) {
     struct md_fs_origin_imports *other=NULL; assert(!md_fs_origin_imports_new(scope,&other)); close(scope);
     struct md_fs_origin_parcel rejected={0}; assert(!md_fs_origin_export(s.message,&rejected));
     struct md_fs_origin_vector *wrong=NULL;
-    assert(md_fs_origin_import(other,&s.route,&rejected,NULL,&wrong)==-EXDEV && !wrong && !rejected.fd);
+    assert(md_fs_origin_import(NULL,other,&s.route,&rejected,NULL,&wrong)==-EXDEV && !wrong && !rejected.fd);
     md_fs_origin_imports_free(other); assert(md_test_open_fds()==live);
     assert(!md_fs_origin_export(s.message,&rejected)); wrong=good;
-    assert(md_fs_origin_import(i,&s.route,&rejected,NULL,&wrong)==-EINVAL && wrong==good && !rejected.fd);
+    assert(md_fs_origin_import(NULL,i,&s.route,&rejected,NULL,&wrong)==-EINVAL && wrong==good && !rejected.fd);
     assert(md_test_open_fds()==live);
     md_fs_origin_vector_free(good); md_fs_origin_imports_collect(i); live=md_test_open_fds();
     int reached=0;
     for (int n=0;n<32;++n) {
         struct md_fs_origin_parcel p={0}; assert(!md_fs_origin_export(s.message,&p));
         struct md_fs_origin_vector *v=NULL; test_mount_allocation_failure_after(n);
-        int r=md_fs_origin_import(i,&s.route,&p,NULL,&v); test_mount_allocation_failure_after(-1);
+        int r=md_fs_origin_import(NULL,i,&s.route,&p,NULL,&v); test_mount_allocation_failure_after(-1);
         assert(!p.fd);
         if (!r) { assert(v); md_fs_origin_vector_free(v); md_fs_origin_imports_collect(i); reached=1; }
         else assert(r==-ENOMEM && !v);
@@ -474,7 +474,7 @@ static void processes(const char *base) {
     char old[PATH_MAX], moved[PATH_MAX], name[PATH_MAX]; path(old,base,"host0"); path(moved,base,"moved-host0");
     assert(!rename(old,moved) && !mkdir(old,0700)); path(name,old,"value"); file(name,"wrong");
     struct md_fs_origin_imports *i=imports(base); struct md_fs_origin_parcel p=receive_parcel(fd[0]); close(fd[0]);
-    struct md_fs_origin_vector *v=NULL; assert(!md_fs_origin_import(i,&expected,&p,NULL,&v)); engine(base,v,0);
+    struct md_fs_origin_vector *v=NULL; assert(!md_fs_origin_import(NULL,i,&expected,&p,NULL,&v)); engine(base,v,0);
     md_fs_origin_vector_free(v); maintenance(base,0); md_fs_origin_imports_collect(i);
     md_fs_origin_imports_free(i); assert(md_test_open_fds()==before);
     puts("PASS origin transfer exec: queued SCM_RIGHTS after sender exit, replaced source path, working mixed-view origins and final lease/FD release");
@@ -499,7 +499,7 @@ static void storage_process(const char *base) {
     assert(flock(lease,LOCK_EX|LOCK_NB)<0 && errno==EWOULDBLOCK);
     struct md_fs_origin_imports *i=imports(base); struct md_fs_origin_parcel p=receive_parcel(fd[0]); close(fd[0]);
     assert(p.count==MOUNTED_RIGHTS);
-    struct md_fs_origin_vector *v=NULL; assert(!md_fs_origin_import(i,&expected,&p,NULL,&v));
+    struct md_fs_origin_vector *v=NULL; assert(!md_fs_origin_import(NULL,i,&expected,&p,NULL,&v));
     assert(md_fs_origin_vector_count(v)==2); struct md_fs_anchor *const *a=md_fs_origin_vector_entries(v);
     assert(a[0]->mount->storage==a[1]->mount->storage && a[0]->mount!=a[1]->mount);
     md_fs_origin_imports_free(i);
@@ -516,11 +516,11 @@ static void capsule_failures(struct md_ipc_capsules *owner, const struct md_ipc_
     struct md_received_fds *result=NULL; struct md_ipc_binding wrong=*binding;
     unsigned before=md_test_open_fds();
     wrong.transport=MD_IPC_TRANSPORT_NATIVE;
-    assert(md_ipc_capsules_receive(owner,&wrong,-1,&result)==-ENOTSUP && !result);
+    assert(md_ipc_capsules_receive(NULL,owner,&wrong,-1,&result)==-ENOTSUP && !result);
     wrong=*binding; wrong.connection.side^=1;
-    assert(md_ipc_capsules_receive(owner,&wrong,carrier,&result)==-EXDEV && !result);
+    assert(md_ipc_capsules_receive(NULL,owner,&wrong,carrier,&result)==-EXDEV && !result);
     wrong=*binding; wrong.connection.link[0]^=1;
-    assert(md_ipc_capsules_receive(owner,&wrong,carrier,&result)==-EXDEV && !result);
+    assert(md_ipc_capsules_receive(NULL,owner,&wrong,carrier,&result)==-EXDEV && !result);
     /* Independent construction cannot reuse the authenticated kernel identity,
      * nor fix its cookie without invalidating the authentication tag. */
     struct {
@@ -536,7 +536,7 @@ static void capsule_failures(struct md_ipc_capsules *owner, const struct md_ipc_
             assert(!getsockopt(fake[1],SOL_SOCKET,SO_COOKIE,&wire.route.cookie,&size));
         }
         assert(send(fake[0],&wire,sizeof(wire),MSG_NOSIGNAL)==sizeof(wire));
-        assert(md_ipc_capsules_receive(owner,binding,fake[1],&result)==(i ? -EACCES : -EXDEV) && !result);
+        assert(md_ipc_capsules_receive(NULL,owner,binding,fake[1],&result)==(i ? -EACCES : -EXDEV) && !result);
         close(fake[0]); close(fake[1]);
     }
     assert(md_test_open_fds()==before);
@@ -547,7 +547,7 @@ static void capsule_rollback(const struct md_ipc_binding *binding, int carrier) 
         struct md_ipc_capsules *owner=NULL; struct md_received_fds *received=NULL;
         assert(!md_ipc_capsules_new(binding,&owner));
         test_mount_allocation_failure_after(i);
-        int error=md_ipc_capsules_receive(owner,binding,carrier,&received);
+        int error=md_ipc_capsules_receive(NULL,owner,binding,carrier,&received);
         test_mount_allocation_failure_after(-1);
         if (!error) { assert(received && received->count==253); reached=1; }
         else assert(error==-ENOMEM && !received);
@@ -566,7 +566,7 @@ static void capsule_rollback(const struct md_ipc_binding *binding, int carrier) 
         while ((fd=fcntl(carrier,F_DUPFD_CLOEXEC,3))>=0) { assert(count<256); fds[count++]=fd; }
         assert(errno==EMFILE && count>=free_slots[i]);
         for (unsigned j=0;j<free_slots[i];++j) close(fds[--count]);
-        int error=md_ipc_capsules_receive(owner,binding,carrier,&received);
+        int error=md_ipc_capsules_receive(NULL,owner,binding,carrier,&received);
         assert(!setrlimit(RLIMIT_NOFILE,&old));
         while (count) close(fds[--count]);
         assert((error==-EMFILE || error==-EPROTO) && !received);
@@ -584,7 +584,7 @@ static void capsule_concurrent(struct md_ipc_capsules *owner, const struct md_ip
             char c; assert(read(start[0],&c,1)==1); close(start[0]);
             for (unsigned j=0;j<4;++j) {
                 struct md_received_fds *received=NULL;
-                assert(!md_ipc_capsules_receive(owner,binding,carrier,&received) && received->count==253);
+                assert(!md_ipc_capsules_receive(NULL,owner,binding,carrier,&received) && received->count==253);
                 md_received_fds_release(received);
             }
             _exit(0);
@@ -628,8 +628,8 @@ static void capsules(const char *base, int mode) {
     capsule_failures(owner,&receiver,carrier);
     if (!unknown) { capsule_rollback(&receiver,carrier); capsule_concurrent(owner,&receiver,carrier); }
     struct md_received_fds *a=NULL, *b=NULL;
-    assert(!md_ipc_capsules_receive(owner,&receiver,carrier,&a));
-    assert(!md_ipc_capsules_receive(owner,&receiver,carrier,&b));
+    assert(!md_ipc_capsules_receive(NULL,owner,&receiver,carrier,&a));
+    assert(!md_ipc_capsules_receive(NULL,owner,&receiver,carrier,&b));
     assert(a->count==253 && b->count==253);
     for (unsigned i=0;i<253;++i) assert(fcntl(a->fds[i],F_GETFD)==FD_CLOEXEC);
     if (unknown) assert(!a->origins && !b->origins);
@@ -740,10 +740,10 @@ static void typed_capsules(const char *base, int mode) {
         assert(md_ipc_credentials_pollfd(authority)>=0 && !md_ipc_credentials_dispatch(authority));
         struct md_received_fds *received=NULL;
         unsigned held=md_test_open_fds();
-        assert(md_ipc_capsules_receive(outsider,&other,carrier,&received)==-EXDEV && !received);
+        assert(md_ipc_capsules_receive(NULL,outsider,&other,carrier,&received)==-EXDEV && !received);
         assert(md_test_open_fds()==held);
         if (i%2) {
-            assert(!md_ipc_capsules_receive(owner,&receiver,carrier,&received));
+            assert(!md_ipc_capsules_receive(NULL,owner,&receiver,carrier,&received));
             assert(received->count==1 && received->origins && received->origins[0]==objects[0]);
         }
         close(carrier);
@@ -783,7 +783,7 @@ static void unknown(const char *base) {
     publish(&s,store,entries,253); struct md_fs_origin_parcel p={0};
     assert(!md_fs_origin_export(s.message,&p) && p.count==1);
     struct md_fs_origin_imports *i=imports(base); struct md_fs_origin_vector *v=NULL;
-    assert(!md_fs_origin_import(i,&s.route,&p,NULL,&v) && md_fs_origin_vector_count(v)==253);
+    assert(!md_fs_origin_import(NULL,i,&s.route,&p,NULL,&v) && md_fs_origin_vector_count(v)==253);
     for (unsigned n=0;n<253;++n) assert(!md_fs_origin_vector_entries(v)[n]);
     md_fs_origin_vector_free(v); md_fs_origin_imports_free(i); message_close(&s);
     assert(md_test_open_fds()==before); puts("PASS unknown origin vector: one manifest, no invented mount or backing owner");
@@ -813,7 +813,7 @@ static void capsule_rights_boundary(struct md_ipc_capsules *writer,const struct 
         md_fd_message_release(message);
         for (unsigned peek=0;peek<2;++peek) {
             struct md_received_fds *result=NULL;
-            assert(!md_ipc_capsules_receive(reader,receiver,carrier,&result) && result->count==n && !result->origins);
+            assert(!md_ipc_capsules_receive(NULL,reader,receiver,carrier,&result) && result->count==n && !result->origins);
             assert(result->truncated==truncated);
             for (unsigned i=0;i<n;++i)
                 assert(fcntl(result->fds[i],F_GETFD)==FD_CLOEXEC
@@ -857,14 +857,14 @@ static void regular_capsules(struct source *s,struct md_ipc_capsules *writer,con
             for (unsigned i=0;i<2;++i) {
                 struct md_fs_origin_parcel p={0}; assert(!md_fs_origin_export(message,&p));
                 for (unsigned j=0;j<p.count;++j) assert(md_fs_anchor_check_fd(origin,p.fd[j])==-ESTALE);
-                assert(md_fs_origin_import(imports,&route,&p,i ? wrong : NULL,&vector)==(i ? -ESTALE : -EPROTO));
+                assert(md_fs_origin_import(NULL,imports,&route,&p,i ? wrong : NULL,&vector)==(i ? -ESTALE : -EPROTO));
                 assert(!vector && !p.fd);
             }
             md_received_fds_release(wrong); md_fs_origin_imports_free(imports);
         }
         md_fd_message_release(message);
         struct md_received_fds *received=NULL;
-        assert(!md_ipc_capsules_receive(reader,receiver,carrier,&received)); close(carrier);
+        assert(!md_ipc_capsules_receive(NULL,reader,receiver,carrier,&received)); close(carrier);
         assert(received->count==4 && received->origins && received->origins[0]==received->origins[2]);
         struct md_fs_anchor *a=md_fs_anchor_from_object(received->origins[0]);
         struct md_fs_anchor *dir=md_fs_anchor_from_object(received->origins[1]);
@@ -895,10 +895,10 @@ static void pipe_aliases(struct md_ipc_capsules *owner,const struct md_ipc_bindi
     assert(!md_ipc_capsules_publish(owner,sender,"0123456789abcdef0123456789abcdef",message,data,N,&carrier));
     /* A receive also retires any previously unreferenced mount views. */
     struct md_received_fds *received=NULL;
-    assert(!md_ipc_capsules_receive(reader,receiver,carrier,&received));
+    assert(!md_ipc_capsules_receive(NULL,reader,receiver,carrier,&received));
     md_received_fds_release(received); received=NULL;
     unsigned before=md_test_open_fds();
-    assert(!md_ipc_capsules_receive(reader,receiver,carrier,&received));
+    assert(!md_ipc_capsules_receive(NULL,reader,receiver,carrier,&received));
     assert(received->count==N && md_descriptor_inode_is(received->origins[0]));
     unsigned held=md_test_open_fds()-before;
     printf("pipe aliases: data=%u metadata=%u\n",N,held-N); fflush(stdout);
@@ -921,11 +921,57 @@ static void pipe_aliases(struct md_ipc_capsules *owner,const struct md_ipc_bindi
         received->fds[i]=fcntl(data[i],F_DUPFD_CLOEXEC,3);
         assert(received->fds[i]>=0); ++received->count;
     }
-    assert(md_descriptor_parcel_import(imports,&route,&p,received)==-EPROTO && !received->origins);
+    assert(md_descriptor_parcel_import(NULL,imports,&route,&p,received)==-EPROTO && !received->origins);
     md_fs_origin_parcel_close(&p); md_received_fds_release(received);
     assert(md_descriptor_parcel_export(message,data,&p)==-ESTALE && !p.fd && !p.count);
     close(other[0]); close(other[1]);
     md_fs_origin_imports_free(imports); md_fd_message_release(message);
+}
+static void local_forward(const char *base,struct source *s,struct md_ipc_capsules *writer,
+        const struct md_ipc_binding *sender,const struct md_ipc_binding *peer,
+        struct md_ipc_capsules *reader,const struct md_ipc_binding *receiver) {
+    const char *launch="0123456789abcdef0123456789abcdef";
+    struct md_mount_namespace *view=s->fs.mounts;
+    struct md_mount_layout layout={.base=&view->base,.root=view->root,
+        .entries=view->tree->mounts,.count=view->tree->count};
+    int fd=md_fs_anchor_fd(s->anchor[1]), carrier=-1;
+    struct md_fd_message *first=capture(s->anchor+1,1);
+    assert(!md_ipc_capsules_publish(writer,sender,launch,first,&fd,1,&carrier));
+    md_fd_message_release(first);
+    struct md_received_fds *local=NULL,*remote=NULL,*queued=NULL;
+    assert(!md_ipc_capsules_receive(s->copy.mounts,writer,peer,carrier,&local));
+    assert(!md_ipc_capsules_receive(NULL,reader,receiver,carrier,&remote));
+    struct md_mount_namespace *foreign=md_fs_anchor_view(md_fs_anchor_from_object(remote->origins[0]));
+    assert(foreign!=view);
+
+    /* A local-only provider is added after receipt, but before forwarding.
+     * A second copy of the same FD is still in the socket queue. */
+    struct md_view_mount *m=&layout.entries[2];
+    int parent=open(base,O_DIRECTORY|O_PATH|O_CLOEXEC); assert(parent>=0);
+    m->provider=md_provider_tree_new(parent,md_mount_fd(m->source),NULL,0,NULL,NULL);
+    close(parent); assert(m->provider);
+    assert(!md_mount_graph_update(view,&layout));
+    assert(md_mount_graph_sync(foreign)==-EOPNOTSUPP);
+    assert(md_mount_graph_capture_rights(foreign)==-EOPNOTSUPP);
+    struct md_fd_message *second=capture_objects(local->origins,1);
+    int next=-1;
+    int error=md_ipc_capsules_publish(writer,sender,launch,second,local->fds,1,&next);
+    if (error) fprintf(stderr,"forwarding a local descriptor failed: %d\n",error);
+    assert(!error);
+    md_fd_message_release(second);
+    assert(!md_ipc_capsules_receive(s->copy.mounts,writer,peer,carrier,&queued));
+    assert(md_fs_anchor_view(md_fs_anchor_from_object(queued->origins[0]))==view);
+    md_received_fds_release(queued); queued=NULL;
+    assert(md_ipc_capsules_receive(NULL,reader,receiver,next,&queued)==-EXDEV && !queued);
+    assert(!md_ipc_capsules_receive(s->copy.mounts,writer,peer,next,&queued));
+    assert(md_fs_anchor_view(md_fs_anchor_from_object(queued->origins[0]))==view);
+    close(carrier); close(next);
+    md_received_fds_release(queued); md_received_fds_release(local);
+    md_provider_tree_release(m->provider); m->provider=NULL;
+    assert(!md_mount_graph_update(view,&layout));
+    assert(!md_mount_graph_sync(foreign));
+    md_received_fds_release(remote);
+    puts("PASS local FD forwarding across a private mount, queued receipt and foreign recovery");
 }
 static void anonymous_capsules(const char *base) {
     unsigned before=md_test_open_fds(); struct source source_state=source(base,1);
@@ -946,6 +992,10 @@ static void anonymous_capsules(const char *base) {
     capsule_rights_boundary(owner,&sender,reader,&receiver,ends);
     struct md_fd_object *inode=md_descriptor_inode_new(&root,S_IFIFO|0600); assert(inode);
     regular_capsules(&source_state,owner,&sender,reader,&receiver,inode,ends[0]);
+    struct md_ipc_binding peer={0};
+    assert(!md_ipc_credentials_bind(authority,app[1],&peer));
+    local_forward(base,&source_state,owner,&sender,&peer,reader,&receiver);
+    md_ipc_binding_release(&peer);
     pipe_aliases(owner,&sender,reader,&receiver,inode,ends);
     struct md_fd_object *objects[]={inode,md_fs_anchor_object(source_state.anchor[0]),inode};
     int fds[]={ends[0],md_fs_anchor_fd(source_state.anchor[0]),ends[1]};
@@ -953,7 +1003,7 @@ static void anonymous_capsules(const char *base) {
     assert(!md_ipc_capsules_publish(owner,&sender,"0123456789abcdef0123456789abcdef",message,fds,3,&carrier));
     md_fd_message_release(message);
     struct md_received_fds *received=NULL;
-    assert(!md_ipc_capsules_receive(reader,&receiver,carrier,&received));
+    assert(!md_ipc_capsules_receive(NULL,reader,&receiver,carrier,&received));
     /* Retain the warmed origins: collect may otherwise legitimately release
      * their backing cache during an early failed receive. */
     struct md_received_fds *warm=received; received=NULL;
@@ -961,7 +1011,7 @@ static void anonymous_capsules(const char *base) {
     int reached=0;
     for (int i=0;i<128 && !reached;++i) {
         test_mount_allocation_failure_after(i);
-        int error=md_ipc_capsules_receive(reader,&receiver,carrier,&received);
+        int error=md_ipc_capsules_receive(NULL,reader,&receiver,carrier,&received);
         test_mount_allocation_failure_after(-1);
         if (!error) {
             reached=1; assert(received->count==3);
@@ -984,7 +1034,7 @@ static void anonymous_capsules(const char *base) {
     md_fd_object_release(inode);
     md_ipc_capsules_free(owner); md_ipc_binding_release(&sender); md_ipc_credentials_close(authority);
     source_close(&source_state); close(ends[1]); close(app[0]);
-    assert(!md_ipc_capsules_receive(reader,&receiver,carrier,&received));
+    assert(!md_ipc_capsules_receive(NULL,reader,&receiver,carrier,&received));
     close(carrier);
     assert(write(received->fds[2],"p",1)==1);
     char byte; assert(read(ends[0],&byte,1)==1 && byte=='p');
@@ -1014,7 +1064,7 @@ static void mount_pins(const char *base) {
     assert(unmount_alias(&s.fs)==-EBUSY);
     p=receive_parcel(channel[1]); close(channel[0]); close(channel[1]);
     struct md_fs_origin_imports *i=imports(base); struct md_fs_origin_vector *v=NULL;
-    assert(!md_fs_origin_import(i,&s.route,&p,NULL,&v));
+    assert(!md_fs_origin_import(NULL,i,&s.route,&p,NULL,&v));
     assert(unmount_alias(&s.fs)==-EBUSY);
     struct md_fs_anchor *a=md_fs_origin_vector_entries(v)[2], *derived=NULL;
     struct md_fs_result r=request(&s.fs,a,MD_FS_OPEN,"value",O_PATH,&derived);
@@ -1043,7 +1093,7 @@ static void device_origin(const char *base) {
     assert(!md_inode_unlink(s.fs.store,-1,"/null",0));
     md_fs_anchor_release(a); source_close(&s);
     struct md_fs_origin_imports *i=imports(base); struct md_fs_origin_vector *v=NULL;
-    assert(!md_fs_origin_import(i,&route,&p,NULL,&v));
+    assert(!md_fs_origin_import(NULL,i,&route,&p,NULL,&v));
     a=md_fs_origin_vector_entries(v)[0];
     struct md_filesystem fs={0};
     assert(!md_inode_store_open(store,0,&fs.store) && !md_fs_mounts_open(&fs,NULL,0));
@@ -1078,7 +1128,7 @@ static void tmpfile_origin(const char *base) {
     md_fs_anchor_release(a); source_close(&s);
     struct md_fs_origin_imports *i=imports(base);
     struct md_fs_origin_vector *v=NULL;
-    assert(!md_fs_origin_import(i,&route,&parcel,NULL,&v));
+    assert(!md_fs_origin_import(NULL,i,&route,&parcel,NULL,&v));
     struct md_fs_anchor *const *objects=md_fs_origin_vector_entries(v);
     struct md_filesystem fs={0};
     assert(!md_inode_store_open(store,0,&fs.store) && !md_fs_mounts_open(&fs,NULL,0));

@@ -34,7 +34,8 @@ void md_fs_origin_imports_free(struct md_fs_origin_imports *);
  * Vector entries are borrowed until release, and may be NULL (unknown). */
 struct md_fs_origin_vector;
 struct md_received_fds;
-int md_fs_origin_import(struct md_fs_origin_imports *, const struct md_fd_message_route *,
+int md_fs_origin_import(struct md_mount_namespace *,
+        struct md_fs_origin_imports *, const struct md_fd_message_route *,
         struct md_fs_origin_parcel *, const struct md_received_fds *, struct md_fs_origin_vector **);
 unsigned md_fs_origin_vector_count(const struct md_fs_origin_vector *);
 struct md_fs_anchor *const *md_fs_origin_vector_entries(const struct md_fs_origin_vector *);

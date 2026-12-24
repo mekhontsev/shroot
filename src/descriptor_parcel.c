@@ -71,7 +71,8 @@ int md_descriptor_parcel_export(const struct md_fd_message *message, const int *
     if (error) md_fs_origin_parcel_close(&candidate); else *out=candidate;
     return error;
 }
-int md_descriptor_parcel_import(struct md_fs_origin_imports *imports, const struct md_fd_message_route *route,
+int md_descriptor_parcel_import(struct md_mount_namespace *local_view,
+        struct md_fs_origin_imports *imports, const struct md_fd_message_route *route,
         struct md_fs_origin_parcel *parcel, struct md_received_fds *received) {
     if (!imports || !route || !parcel || !parcel->fd || parcel->count<3
             || parcel->count>MD_FS_ORIGIN_MAX_RIGHTS || !received) return -EINVAL;
@@ -102,7 +103,7 @@ int md_descriptor_parcel_import(struct md_fs_origin_imports *imports, const stru
     fs.count=m.files;
     for (unsigned i=0;i<m.files;++i) { fs.fd[i]=parcel->fd[i+1]; parcel->fd[i+1]=-1; }
     struct md_fs_origin_vector *vector=NULL;
-    if (!error) error=md_fs_origin_import(imports,route,&fs,received,&vector);
+    if (!error) error=md_fs_origin_import(local_view,imports,route,&fs,received,&vector);
     if (!error && md_fs_origin_vector_count(vector)!=m.count) error=-EPROTO;
     struct md_fs_anchor *const *entries=md_fs_origin_vector_entries(vector);
     /* Each wire index owns one imported object. The delivery vector borrows

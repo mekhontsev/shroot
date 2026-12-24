@@ -9,6 +9,7 @@ int md_descriptor_parcel_export(const struct md_fd_message *, const int *data,
     struct md_fs_origin_parcel *);
 /* Annotates only after complete validation; consumes filesystem entries from
  * the parcel, whose remaining rights still belong to the caller. */
-int md_descriptor_parcel_import(struct md_fs_origin_imports *, const struct md_fd_message_route *,
+int md_descriptor_parcel_import(struct md_mount_namespace *,
+        struct md_fs_origin_imports *, const struct md_fd_message_route *,
     struct md_fs_origin_parcel *, struct md_received_fds *);
 #endif

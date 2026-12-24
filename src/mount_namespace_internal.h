@@ -16,6 +16,9 @@ struct md_mount_family {
     struct md_mount_endpoint **index;
 };
 void md_mount_family_unlock_after_drop(struct md_mount_family *);
+/* Only while holding the family lock: a final release may already be
+ * waiting to unlink this weak member. */
+int md_mount_member_acquire(struct md_mount_namespace *);
 
 struct md_mount_namespace {
     atomic_uint refs;

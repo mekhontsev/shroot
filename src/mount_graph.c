@@ -64,6 +64,21 @@ static struct md_mount_graph *create(void) {
 int md_mount_graph_foreign(const struct md_mount_namespace *view) {
     return view && view->graph && view->graph->writer<0;
 }
+struct md_mount_namespace *md_mount_graph_owner(struct md_mount_namespace *member,struct md_fd_identity stream) {
+    if (!member || !member->family) return NULL;
+    struct md_mount_family *f=member->family;
+    struct md_mount_namespace *owner=NULL;
+    pthread_mutex_lock(&f->lock);
+    for (struct md_mount_namespace *v=f->first;v;v=v->family_next) {
+        if (v->graph && v->graph->writer>=0 && md_fd_identity_same(v->graph->identity,stream)
+                && md_mount_member_acquire(v)) {
+            owner=v;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&f->lock);
+    return owner;
+}
 static int slot(const struct md_mount_namespace *view, const struct md_view_mount *m) {
     return view && view->graph && m ? md_view_mount_slot(view,m,view->tree ? view->tree->count : 0) : -ESTALE;
 }
@@ -157,9 +172,10 @@ static unsigned stores(const struct md_view_mount *entries,unsigned size,
 static struct md_mount_policy *super_policy(const struct md_view_mount *m) {
     return m->devpts ? md_devpts_super_policy(m->devpts) : m->provider ? md_provider_tree_super_policy(m->provider) : NULL;
 }
-unsigned md_mount_graph_capture_rights(struct md_mount_namespace *view) {
-    if (!view || (view->tree && view->tree->count>MD_FS_MOUNTS_MAX)) return 0;
-    if (md_mount_graph_sync(view)) return 0;
+int md_mount_graph_capture_rights(struct md_mount_namespace *view) {
+    if (!view || (view->tree && view->tree->count>MD_FS_MOUNTS_MAX)) return -EINVAL;
+    int error=md_mount_graph_sync(view);
+    if (error) return error;
     struct md_inode_lifetime *owners[(view->tree ? view->tree->count : 0)+1];
     unsigned count=stores(view->tree ? view->tree->mounts : NULL,view->tree ? view->tree->count : 0,owners,NULL), rights=2;
     for (unsigned i=0;i<count;++i) {
@@ -857,6 +873,14 @@ static int import_known(struct md_mount_graph_parcel *p,struct md_mount_namespac
         struct md_mount_layout l=layout(*out);
         struct md_inode_lifetime *existing[l.count+1];
         r=describe(*out,&l,&known,NULL,existing);
+        /* An authenticated older snapshot can still be in flight when its
+         * writer acquires a local provider. All incoming rights were checked
+         * above. Never replace the writer or apply the old topology to it. */
+        if (r==-EOPNOTSUPP && (*out)->graph->writer>=0 && (*out)->graph->revision>data.revision) {
+            manifest_release(&known);
+            r=0;
+            goto done;
+        }
         if (!r && known.revision==data.revision && !manifest_same(&known,&data)) r=-ESTALE;
         if (!r) r=same_objects(&known,&data);
         if (!r && known.revision<data.revision && (*out)->graph->writer>=0) r=-ESTALE;
