@@ -163,14 +163,14 @@ In packet mode a capture on the tunnel shows the inner IP traffic; one on
 the guest uplink shows the outer UDP datagrams. Neither sees the host NIC.
 
 To exercise isolated links, NAT, transport retries and both tunnel policies
-in a disposable Alpine guest with the packages listed in
+in a disposable guest with the tools listed in
 [`tests/packet-network.sh`](tests/packet-network.sh), run each case separately:
 
 ```sh
 for check in transit split full dumpcap tshark wireshark; do
   shroot exec alpine --network none --network-stack packet \
     --bind-ro-create "$PWD/tests/packet-network.sh" /tmp/packet-network.sh \
-    -- /bin/bash /tmp/packet-network.sh "$check" || break
+    -- /bin/sh -c 'exec bash "$@"' check /tmp/packet-network.sh "$check" || break
 done
 ```
 

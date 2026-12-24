@@ -1,9 +1,10 @@
 #!/bin/bash
 # Application acceptance in a disposable guest with --network none --network-stack packet.
-# Dependencies: bash, iproute2, nftables, tcpdump, busybox-extras and (for the
-# tunnel cases) wireguard-tools and wireguard-go. The optional analyzer cases
-# need tshark; wireshark also needs Xvfb and xdotool. No internet route is required.
+# Dependencies: bash, python3, iproute2, nftables, ping and tcpdump. The
+# tunnel cases use wireguard-tools and wireguard-go. The analyzer cases use
+# dumpcap and tshark; wireshark also needs Xvfb and xdotool. No internet route.
 set -euo pipefail
+export LC_ALL=C
 case ${1:-} in
     transit|split|full|dumpcap|tshark|wireshark) ;;
     *) echo "usage: bash packet-network.sh transit|split|full|dumpcap|tshark|wireshark" >&2; exit 2 ;;
@@ -15,8 +16,17 @@ server=server-$$
 jobs=()
 spaces=()
 cleanup() {
+    local status=$? name
     for pid in "${jobs[@]}"; do kill "$pid" 2>/dev/null || :; done
     wait || :
+    if ((status)); then
+        for name in client server logs tunnel outside; do
+            if [[ -f $tmp/$name ]]; then
+                echo "$name:" >&2
+                tail -n 4 "$tmp/$name" >&2
+            fi
+        done
+    fi
     if [[ ${left_up:-} ]]; then wg-quick down "$tmp/wgl.conf" || :; fi
     if [[ ${right_up:-} ]]; then peer wg-quick down "$tmp/wgr.conf" || :; fi
     for ns in "${spaces[@]}"; do ip netns del "$ns"; done
@@ -45,11 +55,39 @@ capture() {
     await grep -qs 'listening on' "$tmp/$name.err" || { cat "$tmp/$name.err" >&2; return 1; }
 }
 serve() {
-    ip netns exec "$1" busybox-extras httpd -f -p "$2" -h "$tmp/www" &
+    local ready="$tmp/http-$3"
+    ip netns exec "$1" python3 -IB - "$2" "$3" "$ready" <<'PY' &
+import http.server, socket, socketserver, sys
+from pathlib import Path
+
+# Bind numeric addresses without HTTPServer.server_bind's reverse DNS lookup.
+class Server(socketserver.TCPServer):
+    address_family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"packet-ok\n")
+
+with Server((sys.argv[1], int(sys.argv[2])), Handler) as server:
+    Path(sys.argv[3]).touch()
+    server.serve_forever()
+PY
     jobs+=("$!")
+    await test -f "$ready"
 }
-mkdir "$tmp/www"
-echo packet-ok >"$tmp/www/index.html"
+fetch() {
+    python3 -IB - "$1" "$2" <<'PY'
+import http.client, sys
+conn = http.client.HTTPConnection(sys.argv[1], int(sys.argv[2]), timeout=5)
+conn.request("GET", "/")
+response = conn.getresponse()
+if response.status != 200 or response.read() != b"packet-ok\n":
+    raise SystemExit("Incorrect tunnel response")
+conn.close()
+PY
+}
 add_space "$router"
 ip link add lab0 type veth peer name lab1
 ip link set lab1 netns "$router"
@@ -79,10 +117,10 @@ table ip lab {
     chain after { type filter hook postrouting priority 101; tcp dport 8080 log group 42; }
 }
 EOF
-    serve "$server" 192.0.2.6:8080
-    capture logs ip netns exec "$router" tcpdump -lnSvvi nflog:42
-    capture client tcpdump -lSnvvi lab0 'tcp port 8081'
-    capture server ip netns exec "$server" tcpdump -lSnvvi lab3 'tcp port 8080'
+    serve "$server" 192.0.2.6 8080
+    capture logs ip netns exec "$router" tcpdump -lnnSvvi nflog:42
+    capture client tcpdump -lnnSvvi lab0 'tcp port 8081'
+    capture server ip netns exec "$server" tcpdump -lnnSvvi lab3 'tcp port 8080'
     exec 3<> /dev/tcp/192.0.2.2/8081
     await grep -q '192.0.2.6.8080: Flags \[S\]' "$tmp/logs"
     [[ $(peer nft list table ip lab | grep -c 'packets 1 bytes') == 2 ]]
@@ -181,20 +219,26 @@ peer wg-quick up "$tmp/wgr.conf"
 right_up=1
 wg-quick up "$tmp/wgl.conf"
 left_up=1
-serve "$router" 10.51.0.2:8080
-serve "$router" '[fd51::2]:8081'
+serve "$router" 10.51.0.2 8080
+serve "$router" fd51::2 8081
 case $1 in
     split|full)
-        capture tunnel tcpdump -lni wgl 'tcp port 8080'
-        capture outside tcpdump -lni lab0 'udp port 42801'
+        capture tunnel tcpdump -lnni wgl 'tcp port 8080'
+        capture outside tcpdump -lnni lab0 'udp port 42801'
         ;;
     *)
         analyzer=("$1")
         if [[ $1 == wireshark ]]; then
-            export HOME="$tmp" XDG_RUNTIME_DIR="$tmp" DISPLAY=:96 QT_QPA_PLATFORM=xcb
-            Xvfb "$DISPLAY" -screen 0 1080x768x24 -nolisten tcp -noreset &
-            jobs+=("$!")
-            await xdotool getdisplaygeometry
+            export HOME="$tmp" XDG_RUNTIME_DIR="$tmp" QT_QPA_PLATFORM=xcb
+            coproc XVFB { exec Xvfb -displayfd 1 -screen 0 1080x768x24 -nolisten tcp -noreset; }
+            jobs+=("$XVFB_PID")
+            # EVENT_WAIT: Xvfb reports its allocated display after it starts listening.
+            if ! read -r -t 5 number <&"${XVFB[0]}" || [[ ! $number =~ ^[0-9]+$ ]]; then
+                echo 'Xvfb did not announce a display' >&2
+                exit 1
+            fi
+            export DISPLAY=":$number"
+            xdotool getdisplaygeometry
             analyzer+=(-k)
         fi
         file=$tmp/test.pcapng
@@ -208,12 +252,20 @@ case $1 in
         await test -s "$file"
         ;;
 esac
-timeout 5 wget -qO- http://10.51.0.2:8080/ | grep -x packet-ok
-timeout 5 wget -qO- 'http://[fd51::2]:8081/' | grep -x packet-ok
+fetch 10.51.0.2 8080
+fetch fd51::2 8081
 if [[ ${analyzer_pid:-} ]]; then
     if [[ $1 == wireshark ]]; then
-        await xdotool search --onlyvisible --name 'Capturing from lab0 and wgl'
-        await xdotool search --onlyvisible --name 'test.pcapng'
+        # EVENT_WAIT: a full five seconds for the title to reflect the capture
+        # transition. Interface labels may include a device description.
+        visible() {
+            timeout 5 xdotool search --sync --onlyvisible --name "$1" getwindowname %@ || {
+                xdotool search --onlyvisible --name '.*' getwindowname %@ >&2 || :
+                return 1
+            }
+        }
+        visible 'Capturing from .*lab0.*wgl'
+        visible 'test\.pcapng'
         kill "$analyzer_pid"
         wait "$analyzer_pid" || [[ $? == 143 ]]
         unset 'jobs[-1]'
@@ -230,10 +282,10 @@ if [[ ${analyzer_pid:-} ]]; then
     echo "PASS $1: simultaneous outer WireGuard and inner dual-stack HTTP capture"
     exit 0
 fi
-timeout 4 ping6 -c1 fd51::2
+timeout 4 ping -6 -c1 fd51::2
 wg set wgl fwmark 51821
 wg set wgl fwmark 51820
-timeout 5 wget -qO- http://10.51.0.2:8080/ | grep -x packet-ok
+fetch 10.51.0.2 8080
 await grep -q 'Flags \[S\]' "$tmp/tunnel"
 await grep -q '42801 > 192.0.2.2.42802: UDP' "$tmp/outside"
 await grep -q '42802 > 192.0.2.1.42801: UDP' "$tmp/outside"

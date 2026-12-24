@@ -150,9 +150,11 @@ See [guest debugging](debugging.md) for tested workflows and limits.
 - **Kubernetes and networking:** run a stock k3s server on Debian and an Alpine
   agent on the same phone. Tested workflows include cross-node DNS over VXLAN,
   NetworkPolicy, ingress and persistent volumes. Containers can also use
-  [IPv4/IPv6 networks and port publishing](networking.md). Choose
-  [packet transport](networking.md#tunnels-and-packet-observation) for
-  WireGuard and live capture on guest interfaces.
+  [IPv4/IPv6 networks and port publishing](networking.md).
+- **Packet networking:** run split or full WireGuard tunnels with `wg-quick`
+  and `wireguard-go`, apply nftables rules to individual packets and inspect
+  both sides of a tunnel with tcpdump or Wireshark. The tunnel interface
+  shows the inner IP traffic; the guest uplink shows encrypted UDP packets.
 - **Desktop and sandboxed applications:** X11/Wayland desktops, Chromium with
   its sandbox enabled, Firefox, VS Code and selected Flatpak/Snap browsers with
   FUSE document portals. Snap uses reduced confinement, not AppArmor isolation.
@@ -168,6 +170,17 @@ The [distribution matrix](tests/validation-matrix.md) shows which workloads
 were tested on each distribution and where limitations remain.
 [Host tests](tests/README.md#qualified-hosts) cover Android with 4 KiB pages
 and a Raspberry Pi 5 with 16 KiB pages.
+
+To start a guest with a virtual uplink and packet processing from launch:
+
+```sh
+shroot login debian --network bridge --network-stack packet
+```
+
+[Packet mode](networking.md#tunnels-and-packet-observation) costs extra CPU
+and memory. Capture is limited to guest interfaces, and guest firewall rules
+do not change the host firewall. For ordinary networking, leave
+`--network-stack` at its default (`auto`).
 
 ## Lazy SVC
 
