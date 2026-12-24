@@ -50,7 +50,7 @@ static int candidate(struct md_inode_store *s,sqlite3_stmt *q,struct mdi_publica
     if (node->kind==S_IFREG) {
         if (!mdi_native_direct(s->file_owner,node->uid,node->gid,node->mode,st.st_mode)) return 0;
     } else if (!mdi_native_tree_eligible(s->tree_owner,node->kind,node->uid,node->gid,node->mode) ||
-            (st.st_mode&07777)!=node->mode) return 0;
+            (int)(st.st_mode&07777)!=node->mode) return 0;
     if (node->kind!=S_IFLNK) {
         int fd=mdi_backing_open(s,node,O_RDONLY|O_NONBLOCK);
         if (fd<0) return fd;
