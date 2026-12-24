@@ -76,10 +76,14 @@ class Server:
         self.process.join(timeout)
         assert not self.process.is_alive(), 'fixture owner still active'
 
-    def completed(self, expected=0, timeout=30):
+    def wait_result(self, timeout=30):
         self._join(self.suite.wall_timeout(timeout))
         assert self.error is None, self.error
-        assert self.result['exitCode'] == expected, self.result
+        return self.result
+
+    def completed(self, expected=0, timeout=30):
+        result = self.wait_result(timeout)
+        assert result['exitCode'] == expected, result
 
     def _release(self):
         # Closing the Shell console cancels the command. Other transports

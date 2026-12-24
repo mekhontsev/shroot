@@ -1033,6 +1033,12 @@ class GuestFixtureTest(unittest.TestCase):
         server.process.is_alive.return_value = False
         server.completed(expected=19)
         server.process.join.assert_called_once_with(None)
+        self.assertIs(server.wait_result(), server.result)
+        with self.assertRaises(AssertionError):
+            server.completed()
+        server.error = 'lost transport'
+        with self.assertRaisesRegex(AssertionError, 'lost transport'):
+            server.wait_result()
 
     def test_transport_failure_is_not_a_command_result(self):
         suite = self.suite()
