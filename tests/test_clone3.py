@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
 """Clone ABI contracts under the selected executor and in an installed userspace."""
 import argparse
+from contextlib import nullcontext
 from pathlib import Path
 
 from test_oci_services import Suite
 
 
-def guest_abi(result, native):
+def guest_abi(result):
     lines = result['output'].splitlines()
-    if not native and result['exitCode'] == 77:
-        assert 'PASS clone3 unavailable: ENOSYS and fork/wait' in lines, result
-        return False
     assert result['exitCode'] == 0, result
     assert 'PASS clone3 fork, TIDs, pidfd, protected callers and namespace lifecycle' in lines, result
-    return True
 
 
 def main():
@@ -23,42 +20,46 @@ def main():
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--name')
     target.add_argument('--store')
+    target.add_argument('--scratch', action='store_true', help='Use a disposable minimal guest')
+    parser.add_argument('--host-without-clone3', action='store_true',
+                        help='Exercise both guest entries with an inherited clone3 TRAP')
     args = parser.parse_args()
-    suite = Suite(args.output or args.build, args.build)
+    suite = Suite(args.output or args.build, args.build, executor='local' if args.host_without_clone3 else None)
     mount = '/tmp/md-clone-' + suite.report['id']
-    blocked = False
     try:
-        info = suite.installed_environment(args.name) if args.name else dict(store=args.store)
-        suite.report['environment'] = info
-        store = info['store']
+        if args.scratch:
+            root, store = suite.base + '/root', suite.base + '/store'
+            suite.command(['mkdir', '-p', *(root + path for path in (mount, '/proc', '/dev', '/sys/fs/cgroup'))])
+            service = suite.base + '/service'
+            suite.stage_binary(args.build / 'libshroot_guest_service.so', service)
+            suite.command([service, '--import', root, store, '--preserve-ownership'])
+            directories = nullcontext()
+        else:
+            info = suite.installed_environment(args.name) if args.name else dict(store=args.store)
+            suite.report['environment'] = info
+            store = info['store']
+            directories = suite.guest_directories(suite.guest(store, '--user', '0:0'), mount)
         binary = 'libshroot_guest_clone3_guest.so'
         directory = suite.base + '/fixture'
         suite.command(['mkdir', directory])
         suite.stage_binary(args.build / binary, directory + '/' + binary)
         fixture = directory + '/' + binary
-        native = suite.native_capability(fixture, 'clone3')
-        if native:
+        if suite.native_capability(fixture, 'clone3'):
             suite.command([fixture, '--native'])
-        modes = []
-        with suite.guest_directories(suite.guest(store, '--user', '0:0'), mount):
+        prefix = [fixture, '--host-without-clone3'] if args.host_without_clone3 else []
+        with directories:
             for mode in (0, 1):
-                result = suite.observe(suite.guest(store, '--user', '0:0',
+                command = suite.guest(store, '--user', '0:0',
                     '--env', 'SHROOT_MACHINE_ENTRY=' + str(mode),
                     '--bind-ro', directory, mount, '--deadline-seconds', '90', '--',
-                    mount + '/' + binary), timeout=120)
-                modes.append(guest_abi(result, native))
-        assert modes[0] == modes[1], 'Base and Lazy disagree on clone3 admission'
-        if not modes[0]:
-            suite.report['cases'].append(dict(name='clone3', status='blocked', passed=None,
-                reason='Host clone3 unavailable; Base and Lazy verified ENOSYS and fork/wait only'))
-            blocked = True
-            return 77
-        suite.command([suite.base + '/libshroot_guest_supervisor.so', '--user', '0:0',
+                    mount + '/' + binary)
+                guest_abi(suite.observe([*prefix, *command], timeout=120))
+        suite.command([*prefix, suite.base + '/libshroot_guest_supervisor.so', '--user', '0:0',
                        suite.executor.native_path(suite.base + '/libshroot_guest_bootstrap.so'),
                        directory, '/' + binary, '--cgroup-descriptor'])
         suite.report['passed'] = True
     finally:
-        suite.finish_scratch(completed=blocked)
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

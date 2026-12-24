@@ -28,6 +28,8 @@ struct thread *thread_for_event(pid_t pid);
 struct thread *initial_thread(pid_t pid);
 void pid_birth_release(struct thread *child);
 void pid_store_add(struct thread *t, uintptr_t address, pid_t value);
+int task_clone_replay(struct thread *t);
+int task_clone_restore(struct thread *t,struct user_pt_regs *regs);
 void release_thread(struct thread *t);
 void thread_records_destroy(void);
 int image_enter(struct thread *t,uintptr_t image,uintptr_t address,size_t count,unsigned long machine);

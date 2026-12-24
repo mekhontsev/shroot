@@ -898,8 +898,7 @@ void dispatch_complete(struct thread *t,long value) {
     struct user_pt_regs regs=t->execution.registers;
     switch (next) {
     case EXECUTION_CLONE:
-        regs.pc=md_svc_registry_replay(md_memory_svc(t->memory),regs.pc);
-        if (!set_registers(pid,&regs)) return;
+        if (!task_clone_replay(t)) return;
         md_memory_stack_return(t->memory,t->execution.stack); t->execution.stack=0;
         t->phase=CLONE_ENTRY; resume(pid,0); return;
     case EXECUTION_PREFLIGHT_RETURN:
@@ -1746,6 +1745,11 @@ void resume(pid_t pid, int sig) {
         t->memory_op.access_pending=0;
         memory_access_capture(t);
     }
+    if (t->process_op.restore_birth_args && t->born && t->initial_stop) {
+        struct user_pt_regs regs;
+        if (!registers(pid,&regs) || !task_clone_restore(t,&regs)) return;
+        t->process_op.restore_birth_args=0;
+    }
     if (t->process_op.clear_pending && t->initial_stop && t->born && t->phase==IDLE) {
         struct user_pt_regs regs;
         if (!registers(pid,&regs)) return;
@@ -1781,7 +1785,7 @@ void resume(pid_t pid, int sig) {
         t->phase=PROCESS_INIT_ENTRY; t->process_op.init_pending=0;
         if (!set_registers(pid,&regs)) return;
     }
-    if (t->phase==IDLE && t->process_op.store_count && t->initial_stop) {
+    if (t->phase==IDLE && t->process_op.store_count && t->born && !birth_stop_pending(t)) {
         pid_store_begin(t); return;
     }
     if (t->phase==IDLE && t->initial_stop) {
@@ -1925,6 +1929,7 @@ unsigned dispatch_policy(struct thread *t) {
     unsigned policy = md_domain_scoped(t->resources.fs) || md_mount_namespace_managed_paths(t->resources.mounts)
         || t->resources.landlock;
     if (filter_selectors_required(t)) policy|=MD_DISPATCH_FILTER_SELECTORS;
+    if (t->execution.request.nr==SYS_clone3 && t->process_op.legacy_birth) policy|=MD_DISPATCH_LEGACY_BIRTH;
     if (md_network_namespace_managed(t->resources.network)) policy|=MD_DISPATCH_NETWORK_SCOPED;
     else if (t->execution.request.nr==SYS_socketpair && (int)t->execution.request.args[0]==AF_UNIX
             && t->endpoint[0] && md_fd_origins_sole_owner(t->resources.files))
@@ -2211,6 +2216,14 @@ void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct 
                 observed->seccomp.args[1],observed->seccomp.args[2],observed->seccomp.args[3],
                 captured ? &regs : NULL)) return;
     if (!captured && !registers(pid, &regs)) return;
+    if (t->phase==CLONE_ADMISSION && t->process_op.legacy_birth) {
+        /* Policy saw the real host arguments. The resource owners still
+         * account for the original clone3, including namespaces and TIDs. */
+        struct seccomp_data original=t->execution.request;
+        regs=t->execution.registers;
+        execution_admitted(t,status,usage,cookie,&original,&regs);
+        return;
+    }
     const struct seccomp_data request=syscall_stopped(&regs,observed);
     execution_admitted(t,status,usage,cookie,&request,&regs);
 }
@@ -2519,10 +2532,24 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
         if (!registers(pid, &regs)) return;
         if (md_clone_call(t->execution.request.nr)) {
             t->process_op.cloning = 0;
+            int translated=t->process_op.clone_prepared && t->process_op.legacy_birth;
+            if (translated && md_syscall_restarting((long)regs.regs[0])) {
+                /* A signal before publication restarts clone unconditionally.
+                 * Rebuild orig_x0: the kernel saved clone flags there, not
+                 * the address of the guest's clone3 argument structure. */
+                CHECK(!buffer_cleanup(t));
+                t->process_op.clone_prepared=0;
+                t->process_op.parent_address=0;
+                uint64_t mask;
+                if (save_signal_mask(t,&mask,"clone-restart-mask"))
+                    restart_call(t,&t->execution.registers,mask,RESTART_PREPARATION);
+                return;
+            }
             if ((long)regs.regs[0]>0 && t->process_op.result) {
                 regs.regs[0]=t->process_op.result;
-                if (!set_registers(pid,&regs)) return;
+                if (!translated && !set_registers(pid,&regs)) return;
             }
+            if (translated && !task_clone_restore(t,&regs)) return;
             t->process_op.result=0;
             if ((long)regs.regs[0]>0 && t->process_op.parent_address)
                 pid_store_add(t,t->process_op.parent_address,(pid_t)regs.regs[0]);

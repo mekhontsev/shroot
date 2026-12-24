@@ -1152,10 +1152,17 @@ application-owned. Debugger checks include GETSIGINFO/SETSIGINFO round trips,
 metadata edits and detach with signal delivery. `supervisor-state` covers
 shared/private snapshot ownership and preserving collection barriers when the
 inspected task disappears.
-An inherited host TRAP of `clone3` reports `ENOSYS`, allowing libc to use
-its legacy clone fallback. Permitted native calls and guest seccomp decisions
-are unchanged. `guest-policy` covers optional-call admission, guest filters
-and real child creation through the available ABI in both entry modes.
+
+An inherited Android `clone3` TRAP selects the baseline `clone` birth ABI.
+Guest filters still decide the original request; host policy decides the
+actual syscall. Both paths share argument capture, PID and cgroup admission,
+and birth publication. When both a pidfd and a parent TID are requested,
+the kernel supplies the pidfd and the existing TID owner publishes the PID.
+An interrupted translated birth restarts with the original argument pointer.
+The baseline ABI cannot select a native ancestor PID (`ENOSYS`).
+`guest_clone3_host_abi` runs the same Base and Lazy checks under an inherited
+TRAP, independently of the host's native control.
+
 `clone_call` captures the versioned `clone3` ABI in the caller. Ordinary births
 remain kernel-owned; `pid_namespace` reserves `set_tid` numbers in logical PID
 views (including ancestor permissions), and `cgroup` reserves a v2 placement

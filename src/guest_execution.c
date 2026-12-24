@@ -37,7 +37,7 @@ static long execute_files(const struct md_fs *fs,const struct md_guest_execution
     if (nr==SYS_get_robust_list || (nr==SYS_prctl && (int)a0==PR_GET_CHILD_SUBREAPER))
         return md_process_query(nr,args);
     if (nr==SYS_wait4 || nr==SYS_waitid) return md_process_wait_result(nr,args);
-    if (nr==SYS_clone3) return md_clone3_prepare(a0,a1);
+    if (nr==SYS_clone3) return md_clone3_prepare(a0,a1,call->policy&MD_DISPATCH_LEGACY_BIRTH);
     if (nr==SYS_fcntl && ((unsigned)a1==F_GETFD || (unsigned)a1==F_GETFL) && call->prepared)
         return md_guest_ordered_flags((int)a0,(unsigned)a1,(unsigned)call->prepared);
     if (nr==SYS_close_range) {

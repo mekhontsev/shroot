@@ -757,6 +757,7 @@ static void fd_native_start(struct thread *t) {
         const struct md_identity *id=t->resource_change.identity_pending ? &t->resource_change.identity : &t->identity;
         int error=(t->process_op.cloning&CLONE_THREAD) && space!=md_pid_identity_namespace(t->resources.pid)
             ? -EINVAL : count>depth+1 ? -EINVAL
+            : request && t->process_op.legacy_birth && count>depth ? -ENOSYS
             : md_pid_identity_prepare_selected(space,id,request ? request->tids : NULL,selected,&t->process_op.pid_reservation);
         if (!error && request && (t->process_op.cloning&CLONE_INTO_CGROUP))
             error=md_resources_clone_cgroup_prepare(&t->resources,t->process_op.cloning,t->process_op.clone_cgroup,
@@ -839,9 +840,15 @@ static void fd_native_start(struct thread *t) {
             struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
             parent=((struct clone_args *)span.data)->parent_tid;
         }
-        t->process_op.parent_address=t->process_op.pid_reservation && (t->process_op.cloning&CLONE_PARENT_SETTID) ? parent : 0;
+        /* Legacy clone has one output slot for both PIDFD and PARENT_SETTID.
+         * Let the kernel install the pidfd, and publish the TID through the
+         * existing parent/child ordering even without a logical PID view. */
+        int split=t->process_op.clone_prepared && t->process_op.legacy_birth && (t->process_op.cloning&CLONE_PIDFD);
+        t->process_op.parent_address=(t->process_op.pid_reservation || split)
+            && (t->process_op.cloning&CLONE_PARENT_SETTID) ? parent : 0;
     }
-    if (t->process_op.clone_prepared || t->resource_change.namespaces || (call->nr==SYS_clone && (t->process_op.cloning&CLONE_UNTRACED))) {
+    if (t->process_op.clone_prepared ? !t->process_op.legacy_birth
+            : t->resource_change.namespaces || (call->nr==SYS_clone && (t->process_op.cloning&CLONE_UNTRACED))) {
         struct user_pt_regs native=*r;
         if (t->process_op.clone_prepared) {
             struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));

@@ -26,6 +26,6 @@ static inline size_t md_clone3_host_args(struct clone_args *args,uintptr_t addre
 static inline int md_clone_call(long nr) { return nr==SYS_clone || nr==SYS_clone3; }
 /* Capture in the caller, retaining the shared buffer until kernel completion.
  * Never rewrite the application's clone_args or execute clone on an adapter stack. */
-long md_clone3_prepare(unsigned long address,unsigned long size);
+long md_clone3_prepare(unsigned long address,unsigned long size,int legacy);
 long md_clone_clear_actions(void);
 #endif

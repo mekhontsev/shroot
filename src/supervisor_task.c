@@ -1159,6 +1159,13 @@ static void inherit_trace_options(struct thread *child,const struct thread *pare
     child->trace_options_dirty=parent->trace_options_dirty;
 }
 
+static unsigned long legacy_birth_flags(const struct clone_args *args) {
+    unsigned long flags=(uint32_t)args->flags;
+    flags&=~(md_resources_namespace_flags(flags)|CLONE_UNTRACED);
+    if (flags&CLONE_PIDFD) flags&=~CLONE_PARENT_SETTID;
+    return flags|args->exit_signal;
+}
+
 static int publish_birth(struct thread *t,pid_t child,unsigned event) {
     pid_t pid=t->pid;
     if (event==PTRACE_EVENT_VFORK) {
@@ -1193,6 +1200,10 @@ static int publish_birth(struct thread *t,pid_t child,unsigned event) {
         CHECK(c->signals.actions);
     }
     c->entry.blocked=t->entry.blocked;
+    if (t->process_op.clone_prepared && t->process_op.legacy_birth) {
+        c->execution.registers=t->execution.registers;
+        c->process_op.restore_birth_args=1;
+    }
     if (t->process_op.clone_prepared && (t->process_op.cloning&CLONE_CLEAR_SIGHAND)) {
         struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
         c->process_op.clear_pending=((struct md_clone_request *)span.data)->clear_at_birth;
@@ -1222,7 +1233,7 @@ static int publish_birth(struct thread *t,pid_t child,unsigned event) {
     t->process_op.result=md_pid_identity_number(c->resources.pid,md_pid_identity_namespace(t->resources.pid));
     if (t->process_op.parent_address && (t->process_op.cloning&CLONE_VM)) {
         CHECK(!t->process_op.birth_child && !c->process_op.birth_parent);
-        pid_store_add(c,t->process_op.parent_address,(pid_t)t->process_op.result);
+        pid_store_add(c,t->process_op.parent_address,t->process_op.result ? (pid_t)t->process_op.result : c->pid);
         t->process_op.parent_address=0;
         t->process_op.birth_child=c; c->process_op.birth_parent=t;
     }
@@ -1313,7 +1324,13 @@ void task_exit_event(struct thread *t,pid_t pid) {
         unsigned long argument=t->process_op.clone_prepared
             ? md_memory_buffer_address(t->memory,&t->fs.buffer)
             : t->execution.request.args[0]&~((unsigned long)t->resource_change.namespaces|CLONE_UNTRACED);
-        long child=md_task_birth_terminal(native_trace,pid,t->execution.request.nr,argument);
+        long number=t->execution.request.nr;
+        if (t->process_op.clone_prepared && t->process_op.legacy_birth) {
+            number=SYS_clone;
+            struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
+            argument=legacy_birth_flags(span.data);
+        }
+        long child=md_task_birth_terminal(native_trace,pid,number,argument);
         if (child==-ESRCH) { t->resume_lost=1; return; }
         if (child<0) errno=(int)-child;
         CHECK(child>=0);
@@ -1590,24 +1607,50 @@ void task_stop_event(struct thread *t,pid_t pid,int status,int sig) {
     if (t->born) resume(pid,0);
 }
 
+/* The guest resumes with its original arguments, including registers that
+ * are not arguments to clone3. Preserve the kernel's child SP and result. */
+int task_clone_restore(struct thread *t,struct user_pt_regs *regs) {
+    memcpy(&regs->regs[1],&t->execution.registers.regs[1],4*sizeof(regs->regs[1]));
+    regs->regs[8]=SYS_clone3;
+    return set_registers(t->pid,regs);
+}
+
+int task_clone_replay(struct thread *t) {
+    struct user_pt_regs replay=t->execution.registers;
+    replay.pc=md_svc_registry_replay(md_memory_svc(t->memory),replay.pc);
+    if (t->process_op.legacy_birth) {
+        struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
+        const struct clone_args *args=span.data;
+        replay.regs[8]=SYS_clone;
+        replay.regs[0]=legacy_birth_flags(args);
+        replay.regs[1]=args->stack+args->stack_size;
+        replay.regs[2]=args->flags&CLONE_PIDFD ? args->pidfd : args->parent_tid;
+        replay.regs[3]=args->tls;
+        replay.regs[4]=args->child_tid;
+    }
+    return set_registers(t->pid,&replay);
+}
+
 int task_clone_exit(struct thread *t,pid_t pid) {
     if (t->phase==CLONE_ENTRY) {
         struct ptrace_syscall_info info={0};
         if (!tracee_request(t,PTRACE_GET_SYSCALL_INFO,(void *)sizeof(info),&info,"clone-replay-entry")) return 1;
         if (info.op==PTRACE_SYSCALL_INFO_ENTRY) {
-            CHECK(info.entry.nr==SYS_clone3);
+            CHECK(info.entry.nr==(t->process_op.legacy_birth ? SYS_clone : SYS_clone3));
             t->phase=CLONE_ADMISSION;
         } else {
             CHECK(info.op==PTRACE_SYSCALL_INFO_EXIT);
-            struct user_pt_regs replay=t->execution.registers;
-            replay.pc=md_svc_registry_replay(md_memory_svc(t->memory),replay.pc);
-            if (!set_registers(pid,&replay)) return 1;
+            if (!task_clone_replay(t)) return 1;
         }
         resume(pid,0); return 1;
     }
     if (t->phase==CLONE_ADMISSION) {
         /* A concurrent filter may reject the replay before TRACE.
          * Retain that kernel result and retire the captured arguments. */
+        if (t->process_op.legacy_birth) {
+            struct user_pt_regs regs;
+            if (!registers(pid,&regs) || !task_clone_restore(t,&regs)) return 1;
+        }
         CHECK(!buffer_cleanup(t)); t->process_op.clone_prepared=0;
         if (!restore_mask(t)) return 1;
         t->phase=IDLE; resume(pid,0); return 1;

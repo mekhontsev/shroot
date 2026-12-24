@@ -51,9 +51,11 @@ See [namespace execution](namespace-execution.md) for the launch filesystem and
 Legacy `clone` and versioned `clone3` use the same resource, PID, file-table and
 application-filter admission. `clone_call` copies and validates the `clone3`
 argument structure in the caller, including protected processes. The original
-application memory is unchanged. Only implemented namespace flags and
-`CLONE_UNTRACED` are removed from the private kernel argument copy; the kernel
-still creates the task at its original syscall site and requested child stack.
+application memory is unchanged. The host receives only the fields it owns.
+If Android traps `clone3`, the same admitted request uses `clone` with the
+requested stack top, TLS, TID addresses and exit signal. In either ABI the
+kernel creates the task at the original syscall site. A signal restart must
+recover the guest argument pointer rather than the host's scalar flags.
 The existing signal shield covers preparation and replay, then restores the
 application mask immediately before kernel creation so the child inherits it.
 Denied or failed creation releases the same reservations and shield.
@@ -62,7 +64,7 @@ Denied or failed creation releases the same reservations and shield.
 ancestor permission checks. `cgroup` reserves v2 placement before a
 `CLONE_INTO_CGROUP` birth. Failed creation releases both reservations; publication
 follows the confirmed child. A requested native ancestor PID still requires the
-host kernel's permission. Guest IDs and cgroup handles never substitute for
+host kernel's permission and its native `clone3` ABI. Guest IDs and cgroup handles never substitute for
 unrelated host objects.
 
 Clone-created and received pidfds acquire logical identity on use through exact

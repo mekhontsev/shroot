@@ -59,7 +59,7 @@ static int valid_flags(const struct clone_args *args) {
         && (!(flags&(CLONE_THREAD|CLONE_PARENT)) || !args->exit_signal)
         && (!!args->stack==!!args->stack_size);
 }
-long md_clone3_prepare(unsigned long address,unsigned long size) {
+long md_clone3_prepare(unsigned long address,unsigned long size,int legacy) {
     if (size>md_page_size) return -E2BIG;
     if (size<CLONE_ARGS_SIZE_VER0) return -EINVAL;
     long memory=md_adapter_buffer_take();
@@ -77,6 +77,9 @@ long md_clone3_prepare(unsigned long address,unsigned long size) {
         result=md_read_memory(((struct md_clone_request *)args)->tids,
             (void *)args->set_tid,args->set_tid_size*sizeof(pid_t));
     if (!result && !valid_flags(args)) result=-EINVAL;
+    if (!result && legacy && args->stack_size>UINTPTR_MAX-args->stack) result=-EINVAL;
+    if (!result && (args->flags&CLONE_PIDFD) && (args->flags&CLONE_PARENT_SETTID)
+            && args->pidfd==args->parent_tid) result=-EINVAL;
     if (!result && (args->flags&CLONE_NEWPID)) result=md_pid_filter_install();
     if (!result && (args->flags&CLONE_INTO_CGROUP)) {
         result=md_fd_control(MD_FD_USE,0,0,0);
@@ -92,7 +95,7 @@ long md_clone3_prepare(unsigned long address,unsigned long size) {
         }
     }
     if (!result) {
-        ((struct md_clone_request *)args)->clear_at_birth=(args->flags&CLONE_CLEAR_SIGHAND) && clear_at_birth();
+        ((struct md_clone_request *)args)->clear_at_birth=(args->flags&CLONE_CLEAR_SIGHAND) && (legacy || clear_at_birth());
         return MD_CALL_CLONE;
     }
     md_adapter_buffer_release(); return result;

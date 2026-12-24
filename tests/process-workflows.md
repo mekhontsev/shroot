@@ -31,10 +31,12 @@ child stacks/TLS, signal dispositions and delivery, selected PIDs, cgroup
 placement and pidfds. The C fixture reports completed phases and progress during
 the repeated signal case. Launchers own the overall watchdog; the fixture does
 not insert a separate alarm or alter its workload for nesting depth.
-If the isolated native fork/wait probe cannot use clone3, both guest modes
-must still agree. An ENOSYS result requires a real fork/wait fallback in
-each mode and reports the full ABI as unavailable (exit 77), not passed.
-A guest SIGSYS, a later control failure or loss of a working ABI is an error.
+The isolated native fork/wait probe controls only the native comparison.
+Both guest modes must finish the full workload even when Android traps
+the native call. A guest SIGSYS or ENOSYS on ordinary creation is a failure.
+Use `--scratch` instead of `--store STORE` for a disposable minimal guest.
+On an Android app UID, `--host-without-clone3` adds the inherited TRAP to
+the local runtime launch only, leaving the independent control unchanged.
 
 ## Thread Identity And Owner Death
 

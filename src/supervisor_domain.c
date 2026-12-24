@@ -339,6 +339,7 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
     if (nr==SYS_clone3 && !t->process_op.clone_prepared) {
         if (entry_context(t,MD_CONTEXT_BIRTH)) return 1;
         CHECK(t->phase==IDLE);
+        t->process_op.legacy_birth=0;
         execution_begin(t,call,r,"clone-arguments-mask");
         return 1;
     }

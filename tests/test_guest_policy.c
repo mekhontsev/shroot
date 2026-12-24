@@ -822,23 +822,18 @@ static int policy(const char *mode) {
     if (!strcmp(mode, "plain")) { assert(!raise(SIGSYS)); assert(seen == 1); }
     return 0;
 }
-static int clone_fallback(void) {
+static int clone_birth(void) {
     const uint64_t flags[]={0,CLONE_CLEAR_SIGHAND};
     for (unsigned i=0;i<sizeof(flags)/sizeof(*flags);++i) {
         struct clone_args args={.flags=flags[i],.exit_signal=SIGCHLD};
         pid_t child=syscall(SYS_clone3,&args,sizeof(args));
-        int fallback=child<0;
-        if (fallback) {
-            assert(errno==ENOSYS);
-            child=fork();
-        }
         assert(child>=0);
         if (!child) _exit(43);
         int status;
         assert(waitpid(child,&status,0)==child);
         assert(WIFEXITED(status) && WEXITSTATUS(status)==43);
         assert(args.flags==flags[i] && args.exit_signal==SIGCHLD);
-        printf("PASS clone3 birth flags=%llu fallback=%d\n",(unsigned long long)flags[i],fallback);
+        printf("PASS clone3 birth flags=%llu\n",(unsigned long long)flags[i]);
     }
     return 0;
 }
@@ -861,11 +856,13 @@ static int host(void) {
 }
 static int capability_calls(int unavailable) {
 #define NUMBER(n) SYS_##n,
-    const long optional[]={MD_HOST_OPTIONAL_CALLS(NUMBER)};
+    /* A host TRAP can select another ABI for clone3, not guest ENOSYS.
+     * The guest's own ERRNO, TRAP and KILL must still win. */
+    const long supported[]={SYS_clone3, MD_HOST_OPTIONAL_CALLS(NUMBER)};
     const long absent[]={MD_UNAVAILABLE_CALLS(NUMBER)};
 #undef NUMBER
-    const long *numbers=unavailable ? absent : optional;
-    unsigned count=unavailable ? sizeof(absent)/sizeof(*absent) : sizeof(optional)/sizeof(*optional);
+    const long *numbers=unavailable ? absent : supported;
+    unsigned count=unavailable ? sizeof(absent)/sizeof(*absent) : sizeof(supported)/sizeof(*supported);
     const unsigned actions[]={SECCOMP_RET_ALLOW,SECCOMP_RET_ALLOW,
         SECCOMP_RET_ERRNO|EUCLEAN,SECCOMP_RET_TRAP|73,SECCOMP_RET_KILL_PROCESS};
     for (unsigned i=0;i<count;++i) {
@@ -881,14 +878,15 @@ static int capability_calls(int unavailable) {
                 long result=numbers[i]==SYS_kcmp
                     ? syscall(SYS_kcmp,getpid(),getpid(),KCMP_FILE,STDOUT_FILENO,STDOUT_FILENO)
                     : syscall(numbers[i],-1L,0L,0L,0L,0L,0L);
-                if (mode<2) assert(!seen && ((numbers[i]==SYS_kcmp && result==0)
+                if (mode<2 && numbers[i]==SYS_clone3) assert(!seen && result==-1 && errno==EINVAL);
+                else if (mode<2) assert(!seen && ((numbers[i]==SYS_kcmp && result==0)
                     || (result==-1 && (unavailable ? errno==ENOSYS
                         : (errno==ENOSYS || errno==EINVAL || errno==ESRCH || errno==EFAULT || errno==EPERM)))));
                 else if (mode==2) assert(result==-1 && errno==EUCLEAN && !seen);
                 else if (mode==3) assert(result==711 && seen==1 && cookie==73);
                 else abort();
                 printf("PASS %s call nr=%ld mode=%u result=%ld errno=%d\n",
-                    unavailable ? "unavailable" : "optional native",numbers[i],mode,result,errno);
+                    unavailable ? "unavailable" : "host capability",numbers[i],mode,result,errno);
                 _exit(0);
             }
             int status; assert(waitpid(child,&status,0)==child);
@@ -1070,6 +1068,12 @@ static int listener_transfer(int mode) {
     int multiple=adding && !send;
     int cold=mode==5 || mode==6 || mode==9 || mode==10;
     if (cold) assert(!mkdir(target,0700) || errno==EEXIST);
+    char stat_path[]="/tmp/listener-stat-XXXXXX";
+    struct stat expected_stat={0};
+    if (stat_call) {
+        int fd=mkstemp(stat_path);
+        assert(fd>=0 && !fstat(fd,&expected_stat) && !close(fd));
+    }
     long number=copy_writer ? SYS_read : stat_call ? SYS_newfstatat : cold ? SYS_mount : SYS_getppid;
     int signal_pipe[2]; assert(!pipe2(signal_pipe,O_CLOEXEC));
     int sockets[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,sockets));
@@ -1142,7 +1146,7 @@ static int listener_transfer(int mode) {
             last=md_test_fd_fill_child(STDERR_FILENO,1);
         }
         struct stat metadata;
-        long result=stat_call ? syscall(SYS_newfstatat,AT_FDCWD,"/bin/sh",&metadata,0)
+        long result=stat_call ? syscall(SYS_newfstatat,AT_FDCWD,stat_path,&metadata,0)
             : cold ? cold_mount(target) : syscall(SYS_getppid);
         int expected_error=mode==2 ? EACCES : mode==3 ? ENOSYS : interrupted && !restarting ? EINTR : 0;
         long expected=expected_error ? cold ? -expected_error : -1 : mode==1 ? parent
@@ -1187,7 +1191,10 @@ static int listener_transfer(int mode) {
             }
             assert(!close((int)result));
         }
-        if (mode==4 || mode==21) assert(S_ISREG(metadata.st_mode));
+        if (stat_call && !expected_error) {
+            assert(S_ISREG(metadata.st_mode));
+            assert(metadata.st_dev==expected_stat.st_dev && metadata.st_ino==expected_stat.st_ino);
+        }
         if (mode==6) {
             int marker=open("/tmp/listener-mount/marker",O_CREAT|O_WRONLY|O_EXCL,0600);
             assert(marker>=0 && !close(marker) && !umount(target));
@@ -1322,7 +1329,9 @@ static int listener_transfer(int mode) {
         assert(write(writer,"w",1)==1 && !close(writer) && !close(pidfd));
     }
     close(listener);
-    int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
+    int status; assert(waitpid(child,&status,0)==child);
+    if (stat_call) assert(!unlink(stat_path));
+    assert(WIFEXITED(status) && !WEXITSTATUS(status));
     if (queue) assert(!close(watched) && !close(source));
     else if (adding) assert(lseek(source,0,SEEK_CUR)==4 && !close(source));
     printf("PASS listener mode=%d: FD zero, SCM_RIGHTS, sender close, dup and original-call response\n",mode);
@@ -2577,7 +2586,7 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "filter-flags")) return filter_flags();
     if (!strcmp(argv[1], "socket-filter-copy")) return socket_filter_copy();
     if (!strcmp(argv[1], "optional-native-calls")) return capability_calls(0);
-    if (!strcmp(argv[1], "clone-fallback")) return clone_fallback();
+    if (!strcmp(argv[1], "clone-birth")) return clone_birth();
     if (!strcmp(argv[1], "unavailable-calls")) return capability_calls(1);
     if (!strcmp(argv[1], "accept-calls")) return accept_calls();
     if (!strcmp(argv[1], "socket-service-filter")) return socket_service_filter();

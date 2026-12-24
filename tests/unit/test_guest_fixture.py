@@ -1073,17 +1073,12 @@ class GuestFixtureTest(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(AssertionError):
                 self.suite(code=code).native_capability('/fixture/test', 'openat2')
 
-    def test_clone3_block_requires_an_independent_native_denial_and_guest_fallback(self):
-        fallback = dict(exitCode=77, output='PASS clone3 unavailable: ENOSYS and fork/wait\n')
+    def test_clone3_guest_requires_full_abi_independently_of_native_probe(self):
         full = dict(exitCode=0, output='PASS clone3 fork, TIDs, pidfd, protected callers and namespace lifecycle\n')
-        self.assertFalse(test_clone3.guest_abi(fallback, False))
-        with self.assertRaises(AssertionError):
-            test_clone3.guest_abi(fallback, True)
-        for native in (True, False):
-            self.assertTrue(test_clone3.guest_abi(full, native))
-            for code in (0, 77, 159, 134, 124):
-                with self.subTest(native=native, code=code), self.assertRaises(AssertionError):
-                    test_clone3.guest_abi(dict(exitCode=code, output=''), native)
+        test_clone3.guest_abi(full)
+        for code in (0, 77, 159, 134, 124):
+            with self.subTest(code=code), self.assertRaises(AssertionError):
+                test_clone3.guest_abi(dict(exitCode=code, output='PASS fork/wait'))
 
     def test_probe_watchdog_belongs_to_the_observer(self):
         for timeout in (30, None):

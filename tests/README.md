@@ -401,9 +401,11 @@ independent instances, files, graphical clients, backup and recovery.
 
 `guest_optional_abis` is a regular CTest integration check with a disposable
 minimal store. Its C assertions exercise optional native calls, guest policy
-precedence and `clone3` child creation with a legacy fallback in Base and Lazy.
+precedence and mandatory `clone3` child creation in Base and Lazy.
 It requires no installed distribution. Run it on real Android app UIDs as
 well as Linux: a kernel-version ceiling does not model zygote's syscall policy.
+On a native Android build, `guest_clone3_host_abi` also runs the full
+[clone contract](process-workflows.md) with an inherited `clone3` TRAP.
 
 Use a native build configured with `-DSHROOT_BUILD_TESTS=ON`. The profiles
 restrict the supervisor and its workers, without putting a denial filter

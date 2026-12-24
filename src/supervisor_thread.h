@@ -343,6 +343,8 @@ struct supervisor_seccomp_state {
 struct supervisor_process_op_state {
     unsigned long cloning;
     int clone_prepared;
+    int legacy_birth;
+    int restore_birth_args;
     struct md_fs_anchor *clone_cgroup;
     pid_t vfork_child;
     int vfork_borrowed;

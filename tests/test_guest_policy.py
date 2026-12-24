@@ -13,7 +13,7 @@ POLICY = ('plain', 'blocked', 'ignored', 'allow', 'errno', 'trap', 'blocked-trap
           'ignored-trap', 'kill', 'protected-creation', 'modern-mount',
           'modern-mount-filtered', 'modern-mount-denied', 'cold-identity',
           'cold-identity-denied', 'oom-sharing', 'oom-policy', 'pid-init-signals', 'process-group-selection',
-          'optional-native-calls', 'clone-fallback', 'unavailable-calls', 'accept-calls', 'socket-service-filter',
+          'optional-native-calls', 'clone-birth', 'unavailable-calls', 'accept-calls', 'socket-service-filter',
           'vfork-shared-socket', 'namespace-service-filter', 'relative-path-filter',
           'proc', 'proc-limits', 'dumpability')
 SYNC_NOTIFICATIONS = (

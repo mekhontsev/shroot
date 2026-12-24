@@ -103,11 +103,15 @@ shroot_guest_resource(wait_fast_paths wait-fast-paths)
 add_dependencies(shroot-check-fixtures clone3_guest)
 shroot_component(birth_exit supervisor --user 0:0 $<TARGET_FILE:bootstrap>
     $<TARGET_FILE_DIR:clone3_guest> /$<TARGET_FILE_NAME:clone3_guest> --birth-exit)
+if(ANDROID AND NOT CMAKE_CROSSCOMPILING)
+    shroot_command_suite(guest_clone3_host_abi integration clone3 --build "${CMAKE_CURRENT_BINARY_DIR}"
+        --scratch --host-without-clone3)
+endif()
 function(shroot_guest_policy name)
     shroot_command_suite(guest_${name} integration guest_policy --build "${CMAKE_CURRENT_BINARY_DIR}"
         --executor local --scratch ${ARGN})
 endfunction()
-shroot_guest_policy(optional_abis --case clone-fallback --case optional-native-calls)
+shroot_guest_policy(optional_abis --case clone-birth --case optional-native-calls)
 shroot_guest_policy(process_oom --case oom-sharing --case oom-policy)
 shroot_guest_policy(proc_dumpability --case dumpability)
 shroot_component(fs_worker fs_dispatch --worker-pause @WORK@/store)

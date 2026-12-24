@@ -1985,12 +1985,12 @@ static void debug_host_exit(void) {
     assert(debug_host_policy_pending(&t,&info)==1);
     debug_host_registers.regs[8]=debug_host_signal.si_syscall=SYS_epoll_pwait;
     assert(!debug_host_policy_pending(&t,&info));
-    const int optional[]={SYS_set_robust_list,SYS_get_robust_list,SYS_rseq,SYS_clone3,
+    const int optional[]={SYS_set_robust_list,SYS_get_robust_list,SYS_clone3,SYS_rseq,
         SYS_get_mempolicy,SYS_set_mempolicy,SYS_mbind,SYS_adjtimex,SYS_clock_adjtime,SYS_kcmp};
     for (unsigned i=0;i<sizeof(optional)/sizeof(*optional);++i) {
         debug_host_registers.regs[8]=debug_host_signal.si_syscall=optional[i];
-        assert(debug_host_policy_pending(&t,&info)==(i<2));
-        if (i>=2) {
+        assert(debug_host_policy_pending(&t,&info)==(i<3));
+        if (i>=3) {
             assert(debug_host_result==-ENOSYS && info.exit.rval==-ENOSYS && info.exit.is_error);
             assert(debug_host_policy_completed(&t,&debug_host_signal));
         }

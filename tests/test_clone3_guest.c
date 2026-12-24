@@ -148,6 +148,7 @@ static void stack_cases(void) {
             .exit_signal=SIGCHLD,.stack=(uintptr_t)stack,.stack_size=65536};
         stack_child_ran=0;
         long child=clone_stack(&a,sizeof(a),on_stack);
+        if (child<=0) fprintf(stderr,"clone3 stack flags=%#llx: %ld\n",(unsigned long long)a.flags,child);
         assert(child>0); reaped((pid_t)child); assert(stack_child_ran);
     }
     int tid=-1;
@@ -306,23 +307,27 @@ static void signal_cases(void) {
         struct clone_args args={.exit_signal=SIGCHLD};
         long child=syscall(SYS_clone3,&args,sizeof(args));
         if (!child) { mask_unchanged(); _exit(0); }
+        if (child<0) perror("clone3 with pending signal");
         assert(child>0); reaped((pid_t)child);
         if (i%8==7) printf("clone3 signal progress: %u/64\n",i+1);
     }
     close(channel[1]); reaped(sender);
     assert(signal_count && !sigaction(SIGUSR1,&previous,NULL));
 }
+static void restrict_clone3(unsigned action) {
+    struct sock_filter code[]={
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_clone3,0,1),
+        BPF_STMT(BPF_RET|BPF_K,action),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+    struct sock_fprog filter={sizeof(code)/sizeof(*code),code};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
+}
 static void denied_case(void) {
     pid_t child=fork(); assert(child>=0);
     if (!child) {
-        struct sock_filter code[]={
-            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_clone3,0,1),
-            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|EPERM),
-            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
-        struct sock_fprog filter={sizeof(code)/sizeof(*code),code};
-        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
-        assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
+        restrict_clone3(SECCOMP_RET_ERRNO|EPERM);
         struct clone_args args={.exit_signal=SIGCHLD};
         assert(syscall(SYS_clone3,&args,sizeof(args))==-1 && errno==EPERM);
         mask_unchanged();
@@ -346,6 +351,7 @@ static void fork_case(unsigned long flags,int protected) {
     struct clone_args before=args;
     if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
     long child=syscall(SYS_clone3,&args,sizeof(args));
+    if (child<0) fprintf(stderr,"clone3 fork flags=%#lx: %s\n",flags,strerror(errno));
     assert(child>=0 && !memcmp(&args,&before,sizeof(args)));
     mask_unchanged();
     if (!child) {
@@ -354,7 +360,10 @@ static void fork_case(unsigned long flags,int protected) {
         if (flags&CLONE_CHILD_SETTID) assert(child_tid==self);
         _exit(0);
     }
-    if (flags&CLONE_PARENT_SETTID) assert(parent==child);
+    if (flags&CLONE_PARENT_SETTID) {
+        if (parent!=child) fprintf(stderr,"parent_tid at %p: wanted %ld, got %d (pidfd=%d)\n",(void *)&parent,child,parent,pidfd);
+        assert(parent==child);
+    }
     if (flags&CLONE_PIDFD) {
         check_pidfd_exit(pidfd,child);
         assert(!close(pidfd));
@@ -538,6 +547,11 @@ static void cgroup_cases(void) {
 }
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
+    if (argc>2 && !strcmp(argv[1],"--host-without-clone3")) {
+        restrict_clone3(SECCOMP_RET_TRAP);
+        execv(argv[2],argv+2);
+        perror("start supervisor"); return 1;
+    }
     if (argc==2 && !strcmp(argv[1],"--birth-exit")) { group_exit_during_birth(); return 0; }
     if (argc==2 && !strcmp(argv[1],"--cgroup-descriptor")) {
         cgroup_descriptor_errors();
@@ -556,14 +570,7 @@ int main(int argc,char **argv) {
     if (child<0) {
         int error=errno;
         printf("clone3: errno=%d (%s)\n",error,strerror(error));
-        if (error!=ENOSYS || native) return 1;
-        if (!probe) {
-            pid_t fallback=fork(); assert(fallback>=0);
-            if (!fallback) _exit(0);
-            reaped(fallback);
-            puts("PASS clone3 unavailable: ENOSYS and fork/wait");
-        }
-        return 77;
+        return probe && error==ENOSYS ? 77 : 1;
     }
     reaped((pid_t)child);
     if (probe) { puts("PASS clone3 fork/wait"); return 0; }

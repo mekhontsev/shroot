@@ -728,6 +728,7 @@ uint32_t host_policy_interception(const struct seccomp_data *call) {
     if (call->nr<0) return SECCOMP_RET_ERRNO|ENOSYS;
     if (call->nr==SYS_set_robust_list || call->nr==SYS_get_robust_list)
         return SECCOMP_RET_TRACE|MD_INTERCEPT_OBSERVE;
+    if (call->nr==SYS_clone3) return SECCOMP_RET_TRACE|MD_INTERCEPT_DISPATCH;
     /* These optional native facilities have no userspace implementation.
      * Report absence only after a host denial, never fake successful
      * registrations, NUMA placement or clock discipline. Guest policy
@@ -774,7 +775,10 @@ static int host_policy_dispatch(struct thread *t,struct user_pt_regs *regs,const
     if (call->nr==SYS_epoll_pwait2) machine_observe(t,regs->pc,call->nr);
     execution_retain(t,call,regs); ++calls; ++t->calls;
     if (robust_call(t,call,regs,MD_TASK_CALL_USER)) return 1;
-    if (identity_call(t,call,regs,cookie) || domain_call(t,call,regs,cookie)) return 1;
+    /* No syscall entry remains here. Capture the guest request normally,
+     * then use the baseline birth ABI at its own kernel admission point. */
+    if (call->nr==SYS_clone3) t->process_op.legacy_birth=1;
+    else if (identity_call(t,call,regs,cookie) || domain_call(t,call,regs,cookie)) return 1;
     if (cookie!=MD_INTERCEPT_DISPATCH) return 0;
     if (call->nr==SYS_shmdt) { memory_begin(t,call,regs,MEMORY_DETACH); return 1; }
     if (save_signal_mask(t,&t->execution.mask,"host-policy-dispatch-mask") && shield(t)) dispatch_with_stack(t);

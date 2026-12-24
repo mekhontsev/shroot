@@ -443,19 +443,12 @@ static void interrupted_poll_clone(int fd,int ep) {
     assert(!sigprocmask(SIG_SETMASK,&saved,NULL));
     struct clone_args args={.exit_signal=SIGCHLD};
     pid_t child=syscall(SYS_clone3,&args,sizeof(args));
-    int fallback=child<0;
-    if (fallback) {
-        /* When the host traps clone3, fork alone would not exercise the
-         * prepared buffer. A mixed epoll wait needs that same buffer. */
-        assert(errno==ENOSYS);
-        struct epoll_event event;
-        assert(epoll_wait(ep,&event,1,0)==0);
-        child=fork(); assert(child>=0);
-    }
+    assert(child>=0);
     if (!child) _exit(0);
     int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
-    printf("PASS interrupted poll: signal mask, buffer retirement and following %s\n",
-        fallback ? "epoll and fork" : "clone3");
+    struct epoll_event event;
+    assert(epoll_wait(ep,&event,1,0)==0);
+    puts("PASS interrupted poll: signal mask, buffer retirement and following clone3 and epoll");
 }
 static void signal_ready(int ep) {
     sigset_t blocked,saved,after;
