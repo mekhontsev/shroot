@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "device_tree.h"
+#include "sysfs_view.h"
 #include "provider_tree.h"
 #include "fuse_device.h"
 #include "kmsg_device.h"
@@ -64,12 +65,29 @@ static int entry(void *context,dev_t device,ino_t inode,struct stat *out) {
 }
 static const struct md_provider_tree_ops operations={.retain=retain,.release=release,
     .control=control,.entry=entry,.filesystem=TMPFS_MAGIC};
+static const struct md_provider_tree_ops attributes={.retain=retain,.release=release,
+    .control=control,.filesystem=SYSFS_MAGIC,.lower_visible=md_sysfs_host_visible,.readonly=1};
+int md_device_attributes_match(const struct md_provider_tree *tree) {
+    return md_provider_tree_matches(tree,&attributes);
+}
+static struct registry *registry(struct md_provider_tree *tree) {
+    return md_provider_tree_context(tree,md_device_attributes_match(tree) ? &attributes : &operations);
+}
 static struct registry *registry_new(enum portability mode) {
     struct registry *r=calloc(1,sizeof(*r)); if (!r) return NULL;
     atomic_init(&r->references,1);
     int error=pthread_mutex_init(&r->lock,NULL);
     if (error) { free(r); errno=error; return NULL; }
     r->mode=mode; return r;
+}
+struct md_provider_tree *md_device_attributes_new(int parent,int lower) {
+    struct registry *r=registry_new(LOCAL);
+    if (!r) return NULL;
+    struct md_provider_tree *tree=md_provider_tree_new(parent,lower,NULL,0,&attributes,r);
+    int saved=errno;
+    release(r);
+    if (!tree) errno=saved;
+    return tree;
 }
 int md_device_tree_layout(int upper) {
     /* devtmpfs itself supplies no fd aliases. Both guest projections must
@@ -81,18 +99,20 @@ int md_device_tree_layout(int upper) {
             || symlinkat("/proc/self/fd/2",upper,"stderr")) return -errno;
     return 0;
 }
-struct md_provider_tree *md_device_tree_new(int parent,int hide_native_input) {
-    struct registry *r=registry_new(hide_native_input ? LOCAL : PREPARING); if (!r) return NULL;
+struct md_provider_tree *md_device_tree_new(int parent,int managed) {
+    struct registry *r=registry_new(managed ? LOCAL : PREPARING); if (!r) return NULL;
     int error;
     int lower=open("/dev",O_PATH|O_DIRECTORY|O_CLOEXEC);
     if (lower<0) { error=errno; release(r); errno=error; return NULL; }
-    const char *opaque[]={"/input"};
-    struct md_provider_tree *tree=md_provider_tree_new(parent,lower,opaque,hide_native_input ? 1 : 0,&operations,r);
+    const char *opaque[2]; unsigned count=0;
+    if (managed&MD_DEVICE_INPUT) opaque[count++]="/input";
+    if (managed&MD_DEVICE_USB) opaque[count++]="/bus/usb";
+    struct md_provider_tree *tree=md_provider_tree_new(parent,lower,opaque,count,&operations,r);
     error=errno; close(lower); release(r);
     if (!tree) { errno=error; return NULL; }
     int upper=md_provider_tree_root(tree);
     error=md_device_tree_layout(upper);
-    if (!error && (mkdirat(upper,"net",0755) || (hide_native_input && mkdirat(upper,"input",0755))
+    if (!error && (mkdirat(upper,"net",0755) || ((managed&MD_DEVICE_INPUT) && mkdirat(upper,"input",0755))
             || symlinkat("pts/ptmx",upper,"ptmx"))) error=-errno;
     if (error) { md_provider_tree_release(tree); errno=-error; return NULL; }
     return tree;
@@ -148,7 +168,7 @@ struct md_provider_tree *md_device_tree_import(int upper) {
     return tree;
 }
 static int publish(struct md_provider_tree *tree,const char *path,struct md_control_file file,int local) {
-    struct registry *r=md_provider_tree_context(tree,&operations);
+    struct registry *r=registry(tree);
     if (!r || !file.ops || !path || !*path || *path=='/') return -EINVAL;
     struct node *n=calloc(1,sizeof(*n)); if (!n) return -ENOMEM;
     n->file=md_control_file_retain(file);
@@ -188,7 +208,7 @@ int md_device_tree_publish(struct md_provider_tree *tree,const char *path,struct
     return publish(tree,path,file,1);
 }
 int md_device_tree_remove(struct md_provider_tree *tree,const char *path) {
-    struct registry *r=md_provider_tree_context(tree,&operations);
+    struct registry *r=registry(tree);
     if (!r || !path || !*path || *path=='/') return -EINVAL;
     pthread_mutex_lock(&r->lock);
     struct stat st; struct node *removed=NULL;

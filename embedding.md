@@ -232,6 +232,12 @@ For a managed launch, set `shroot_launch_options.network` to `"none"`,
 Leaving the bit clear selects automatic transport. The bit is invalid with
 native host networking; it never changes port publication or privileges.
 
+To attach USB devices, set `SHROOT_USB_PROVIDER` in `flags` and
+`usb_provider` to the name of a listening abstract Unix stream endpoint.
+The field is ignored unless the flag is set. The provider authorizes the
+executor and supplies a fresh native FD for each open. See the
+[provider protocol](namespace-providers.md#usb-device-provider).
+
 `shroot_launch_options.owner_fds` supplies optional opaque lifetime resources.
 Submission duplicates them without changing the caller's descriptors or flags;
 the supervisor retains its copies until the guest tree ends. They are neither

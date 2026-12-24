@@ -141,7 +141,9 @@ enum shroot_launch_flags {
     SHROOT_DIAGNOSTICS = 2,
     SHROOT_SIGNAL_DIAGNOSTICS = 4,
     /* Request packet transport throughout a managed network (not host). */
-    SHROOT_PACKET_NETWORK = 8
+    SHROOT_PACKET_NETWORK = 8,
+    /* Opt into the usb_provider tail of shroot_launch_options. */
+    SHROOT_USB_PROVIDER = 16
 };
 struct shroot_launch_options {
     enum shroot_launch_kind kind;
@@ -167,6 +169,9 @@ struct shroot_launch_options {
     size_t owner_fd_count;
     /* Added before the final guest PATH, preserving image and explicit values. */
     const char *path_prefix;
+    /* Abstract Unix stream name, without the leading NUL. Only read with
+     * SHROOT_USB_PROVIDER; see namespace-providers.md for the wire contract. */
+    const char *usb_provider;
 };
 /* EXEC starts a new supervised tree in this store, not an exec in a live tree.
  * The runtime, including PTY and process-tree cleanup, remains out of process. */

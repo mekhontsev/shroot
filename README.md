@@ -225,6 +225,14 @@ Guest execution runs out of process: the library does not install signal
 handlers or a syscall adapter into its host. Runtime thread topology stays
 internal, and each launch retains its chosen identity and environment.
 
+An optional [USB provider](namespace-providers.md#usb-device-provider) lets
+unmodified `libusb` applications discover and open devices shared by the host.
+The launcher handles authorization. Shroot reports hotplug events and gives
+the guest a native `usbfs` file descriptor on each open. Applications can
+claim and release individual interfaces and, where the host permits, temporarily
+detach a kernel driver. USB transfers go directly to the kernel without a
+userspace proxy.
+
 [MagicDesk](https://github.com/mekhontsev/magicdesk) uses Shroot for its Linux
 environments on Android. It adds terminals, graphics, audio, file exchange and
 automation. Other integrations can use the same native API and explicit host

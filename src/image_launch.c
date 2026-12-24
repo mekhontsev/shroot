@@ -139,7 +139,7 @@ static int image_launch(enum md_image_command kind, mode_t caller_mask, int argc
     const char *selected_user = NULL;
     const char *hostname_override = NULL;
     struct md_network_profile network = {0};
-    const char *gamepad_endpoint = NULL;
+    const char *gamepad_endpoint = NULL, *usb_provider = NULL;
     const char *path_prefix = NULL;
     const char *diagnostics = NULL;
     int position = 1, statistics = 0;
@@ -176,6 +176,7 @@ static int image_launch(enum md_image_command kind, mode_t caller_mask, int argc
         else if (!strcmp(option, "--entrypoint") && kind == MD_IMAGE_RUN) entry_override = value;
         else if (!strcmp(option, "--hostname") && !hostname_override && md_hostname_valid(value)) hostname_override = value;
         else if (!strcmp(option, "--gamepad-endpoint") && !gamepad_endpoint && *value) gamepad_endpoint=value;
+        else if (!strcmp(option, "--usb-provider") && !usb_provider && *value) usb_provider=value;
         else if (!strcmp(option, "--env")) overrides[override_count++] = value;
         else if (!strcmp(option, "--path-prefix") && !path_prefix && *value) path_prefix = value;
         else return -EINVAL;
@@ -238,7 +239,7 @@ static int image_launch(enum md_image_command kind, mode_t caller_mask, int argc
     layers[!login_account]=(struct layer){env,env_count};
     layers[2]=(struct layer){overrides,override_count};
     size_t launch_count=3+2*owners->count+statistics+!!diagnostics+2+2*!!hostname_override
-        +md_network_profile_arguments(&network,NULL)+2*!!gamepad_endpoint+2*guest_user+2*!!group_text
+        +md_network_profile_arguments(&network,NULL)+2*!!gamepad_endpoint+2*!!usb_provider+2*guest_user+2*!!group_text
         +3*(attachment_count+routes.count)+2*!!path_prefix+1+total+1;
     for (unsigned i=0;i<3;++i) launch_count+=2*layers[i].count;
     if (!r && (!total || launch_count>MD_EXEC_POINTERS)) r = -E2BIG;
@@ -281,6 +282,7 @@ static int image_launch(enum md_image_command kind, mode_t caller_mask, int argc
         if (hostname_override) { launch[n++] = "--hostname"; launch[n++] = (char *)hostname_override; }
         n+=md_network_profile_arguments(&network,launch+n);
         if (gamepad_endpoint) { launch[n++]="--gamepad-endpoint"; launch[n++]=(char *)gamepad_endpoint; }
+        if (usb_provider) { launch[n++]="--usb-provider"; launch[n++]=(char *)usb_provider; }
         for (unsigned i = 0; i < routes.count; ++i) {
             launch[n++] = (char *)md_socket_route_option(&routes.entries[i]);
             launch[n++] = routes.entries[i].source; launch[n++] = routes.entries[i].destination;

@@ -332,6 +332,36 @@ configured the expected rules. Verify traffic through the running service.
 For proc, cgroups, signals and descriptor lifecycle, use
 [process fixtures](process-workflows.md).
 
+### USB Hardware Check
+
+With a real provider and only test devices authorized, run `usb_guest --probe`
+in the guest. It opens each visible device through the distribution's libusb
+and checks a USB GET_DESCRIPTOR control transfer against discovery. It does
+not claim interfaces or write to the device.
+
+On an ARM64 Linux host with a readable, configured usbfs device, use
+`tests/usb_provider.c` as the host and `tests/usb_guest.c` as the guest.
+Compile the guest with the distribution's libusb headers and run it in a
+disposable image with the matching loader, libusb and libudev. Example
+from the repository root with an existing scratch directory:
+
+```sh
+cc -O2 tests/usb_provider.c -o "$scratch/provider"
+cc -O2 tests/usb_guest.c -o "$scratch/guest" $(pkg-config --cflags --libs libusb-1.0)
+"$scratch/provider" --detach /dev/bus/usb/001/001 "$(command -v shroot)" \
+  exec debian --user 1000:1000 --env SHROOT_MACHINE_ENTRY=0 \
+  --bind-ro-create "$scratch/guest" /usr/bin/usbtest -- /usr/bin/usbtest --read-only
+```
+
+Use the actual bus and device number. Select `--read-only` when the host
+denies read/write opens, or `--read-write` when it grants them. Repeat with
+`SHROOT_MACHINE_ENTRY=1`. The host withdraws the device at the third read-only
+open without physically unplugging it. To test hotplug with two devices,
+replace the host device argument with `--pair FIRST SECOND` and append the
+second device path to the guest arguments. The guest must discover the new
+device, receive removal of the first, open the remaining device and still
+use its original FD. This does not test Android permissions or USB transfers.
+
 ### Installer Acceptance
 
 [Installer acceptance](https://github.com/mekhontsev/magicdesk/blob/develop/tests/shroot/recipe-workflows.md#installer-acceptance) exercises the

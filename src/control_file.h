@@ -145,6 +145,9 @@ struct md_control_file_ops {
     /* Optional real backing for a controlled view. IO/cursors remain owned by
      * the descriptor host; the returned CLOEXEC descriptor is transferred. */
     int (*descriptor)(void *,int flags);
+    /* A device node can hand off a new, fully native OFD instead of a
+     * controlled carrier. Path-only opens never acquire the device. */
+    int (*open_native)(void *,int flags);
     int (*seals)(void *);
     int mappable;
     /* Shared mappings retain VM_MAYWRITE restrictions even though preparation

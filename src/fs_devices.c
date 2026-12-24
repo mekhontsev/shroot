@@ -65,12 +65,12 @@ static int attach_nodes(struct md_filesystem *fs,struct md_view_mount *dev,struc
     }
     return error;
 }
-int md_fs_devices_prepare(struct md_filesystem *fs,int hide_native_input,const struct md_identity *login,struct md_provider_tree **out) {
+int md_fs_devices_prepare(struct md_filesystem *fs,int managed,const struct md_identity *login,struct md_provider_tree **out) {
     const struct md_startup_progress *progress=fs->startup;
     *out=NULL;
     int parent=md_fs_private_mounts_parent(fs->store);
     if (parent<0) return parent;
-    struct md_provider_tree *dev=md_device_tree_new(parent,hide_native_input);
+    struct md_provider_tree *dev=md_device_tree_new(parent,managed);
     struct md_inode_store *nodes=NULL;
     int error=dev ? 0 : -errno;
     unsigned count=0; const char *path; uint64_t device;

@@ -5,7 +5,10 @@ struct md_provider_tree;
 /* Shared /dev projection. Device producers publish typed nodes; the registry
  * owns their carrier identities and does not implement device protocols. */
 int md_device_tree_layout(int upper);
-struct md_provider_tree *md_device_tree_new(int parent,int hide_native_input);
+enum { MD_DEVICE_INPUT=1, MD_DEVICE_USB=2 };
+struct md_provider_tree *md_device_tree_new(int parent,int managed);
+struct md_provider_tree *md_device_attributes_new(int parent,int lower);
+int md_device_attributes_match(const struct md_provider_tree *);
 /* Complete the launch-private tree before its mount becomes visible. */
 int md_device_tree_populate(struct md_provider_tree *,struct md_control_file render);
 /* Stateless device templates can be reconstructed. Live input or open-device
@@ -19,5 +22,5 @@ int md_device_tree_publish(struct md_provider_tree *,const char *,struct md_cont
 int md_device_tree_remove(struct md_provider_tree *,const char *);
 struct md_filesystem;
 struct md_identity;
-int md_fs_devices_prepare(struct md_filesystem *,int hide_native_input,const struct md_identity *,struct md_provider_tree **);
+int md_fs_devices_prepare(struct md_filesystem *,int managed,const struct md_identity *,struct md_provider_tree **);
 #endif

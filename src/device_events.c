@@ -101,6 +101,11 @@ int md_device_events_publish(struct md_device_events *b,const char *action,const
     if (size && properties[size-1]) return -EINVAL;
     struct udev_header h={.prefix="libudev",.magic=htonl(0xfeedcafe),.header_size=sizeof(h),
         .offset=sizeof(h),.subsystem=htonl(hash(subsystem)),.tags_hi=UINT32_MAX,.tags_lo=UINT32_MAX};
+    for (size_t offset=0;offset<size;offset+=strlen(properties+offset)+1)
+        if (!strncmp(properties+offset,"DEVTYPE=",8)) {
+            h.devtype=htonl(hash(properties+offset+8));
+            break;
+        }
     int prefix=snprintf(packet,sizeof(packet),"%s@%s",action,path);
     if (prefix<0 || (size_t)prefix>=sizeof(packet)) return -EMSGSIZE;
     char *fields=packet+prefix+1;

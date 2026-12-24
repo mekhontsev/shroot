@@ -38,7 +38,7 @@ void md_boot(uintptr_t *stack) {
     const char *groups = NULL;
     const char *hostname = NULL;
     struct md_network_profile network = {0};
-    const char *gamepad_endpoint = NULL;
+    const char *gamepad_endpoint = NULL, *usb_provider = NULL;
     const char *path_prefix = NULL;
     /* Compact --env values into the already consumed option prefix. */
     char **overrides = argv + 1;
@@ -73,6 +73,7 @@ void md_boot(uintptr_t *stack) {
         else if (md_equal(argv[program], "--cwd")) cwd = argv[program + 1];
         else if (md_equal(argv[program], "--home")) home = argv[program + 1];
         else if (md_equal(argv[program], "--gamepad-endpoint") && !gamepad_endpoint) gamepad_endpoint=argv[program+1];
+        else if (md_equal(argv[program], "--usb-provider") && !usb_provider && *argv[program+1]) usb_provider=argv[program+1];
         else if (md_equal(argv[program], "--path-prefix") && !path_prefix) path_prefix=argv[program+1];
         else if (md_network_profile_option(argv[program])) {
             int error=md_network_profile_add(&network,argv[program],argv[program+1]);
@@ -141,7 +142,7 @@ void md_boot(uintptr_t *stack) {
         char resident_fd[32]; md_decimal(resident_fd,(unsigned)residency[1]);
         struct md_arguments arguments;
         md_arguments_init(&arguments);
-        long error=md_arguments_reserve(&arguments,argc-program+36+2*owners.count+3*(md_connections.count+attachment_count)
+        long error=md_arguments_reserve(&arguments,argc-program+36+2*!!usb_provider+2*owners.count+3*(md_connections.count+attachment_count)
             +md_network_profile_arguments(&network,NULL));
         if (error<0) md_die("launch arguments",error);
         char **args=arguments.values;
@@ -159,6 +160,7 @@ void md_boot(uintptr_t *stack) {
         if (hostname) { args[n++]="--hostname"; args[n++]=(char *)hostname; }
         n+=md_network_profile_arguments(&network,args+n);
         if (gamepad_endpoint) { args[n++]="--gamepad-endpoint"; args[n++]=(char *)gamepad_endpoint; }
+        if (usb_provider) { args[n++]="--usb-provider"; args[n++]=(char *)usb_provider; }
         for (unsigned i = 0; i < attachment_count; ++i) {
             args[n++] = (char *)md_attachment_option(attachments[i].flags);
             args[n++] = (char *)attachments[i].source; args[n++] = (char *)attachments[i].target;

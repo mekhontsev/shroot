@@ -6,6 +6,10 @@
 #include "event_wait.h"
 #include "task_registry.h"
 #include "device_events.h"
+#include "device_files.h"
+#include "device_provider.h"
+#include "device_tree.h"
+#include "usb_session.h"
 #include "sysfs_view.h"
 #include "mount_graph.h"
 #include "inode_internal.h"
@@ -14,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include "test_fd_flags.h"
+#include "test_fd_count.h"
 #include <linux/joystick.h>
 #include <linux/mount.h>
 #include <linux/netlink.h>
@@ -93,6 +98,120 @@ static struct md_fs_result request(struct md_filesystem *fs,unsigned operation,c
     struct md_fs_request q={.operation=operation,.flags=flags,.directory={-1,-1},.path={path,NULL}};
     struct md_fs_output output={.control=capture,.control_context=file,.origin=anchor};
     struct md_fs_result result; md_fs_execute(fs,&q,&result,&output); return result;
+}
+struct device_server { int listener,probe_only; };
+static void device_frame(int client,unsigned char type,unsigned char value,const char *path,int extra) {
+    unsigned char frame[]={type,value,0,0,0};
+    if (!path) { write_all(client,frame,sizeof(frame)); return; }
+    int fd=open(path,O_RDWR|O_CLOEXEC); assert(fd>=0);
+    int pair[]={fd,fd};
+    unsigned size=extra ? sizeof(pair) : sizeof(fd);
+    struct iovec io={frame,sizeof(frame)};
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(pair))]; } buffer={0};
+    struct msghdr message={.msg_iov=&io,.msg_iovlen=1,.msg_control=buffer.bytes,.msg_controllen=CMSG_SPACE(size)};
+    struct cmsghdr *c=CMSG_FIRSTHDR(&message);
+    c->cmsg_type=SCM_RIGHTS; c->cmsg_level=SOL_SOCKET; c->cmsg_len=CMSG_LEN(size);
+    memcpy(CMSG_DATA(c),pair,size);
+    assert(sendmsg(client,&message,MSG_NOSIGNAL)==sizeof(frame));
+    close(fd);
+}
+static void *serve_device(void *context) {
+    struct device_server *server=context;
+    int client=accept4(server->listener,NULL,NULL,SOCK_CLOEXEC);
+    assert(client>=0);
+    device_frame(client,1,1,"/dev/null",0);
+    if (!server->probe_only) {
+        device_frame(client,1,2,"/dev/zero",0);
+        device_frame(client,3,0,NULL,0);
+        const unsigned char expected[]={1,1,1,1,1,1,2,3,3};
+        for (unsigned i=0;i<sizeof(expected);++i) {
+            unsigned char frame[5];
+            assert(recv(client,frame,sizeof(frame),MSG_WAITALL)==sizeof(frame));
+            assert(frame[0]==(i==2 ? 6 : 5) && frame[1]==expected[i]);
+            if (i==3) { device_frame(client,4,EACCES,NULL,0); continue; }
+            if (i==5) {
+                /* A late success must not reauthorize a replaced device. */
+                device_frame(client,2,1,NULL,0);
+                device_frame(client,1,3,"/dev/null",0);
+            }
+            device_frame(client,4,0,i==4 || i==6 ? "/dev/zero" : "/dev/null",i==8);
+        }
+    }
+    unsigned char extra;
+    assert(!read(client,&extra,1));
+    close(client);
+    return NULL;
+}
+struct publication { struct md_provider_tree *tree; const char *name; };
+static int add_device(void *context,struct md_control_file file,int probe,void **out) {
+    struct stat st; assert(!fstat(probe,&st));
+    struct publication *p=(struct publication *)context+(st.st_rdev==makedev(1,5));
+    *out=p;
+    return md_device_tree_publish(p->tree,p->name,file);
+}
+static void remove_device(void *context) {
+    struct publication *p=context;
+    assert(md_device_tree_remove(p->tree,p->name)==1);
+}
+static void native_device(struct md_filesystem *fs) {
+    char name[64];
+    struct device_server endpoint={.listener=input_listener(name,sizeof(name))};
+    pthread_t server;
+    assert(!pthread_create(&server,NULL,serve_device,&endpoint));
+    struct md_fs_result root=request(fs,MD_FS_STAT,"/",0,NULL,NULL),changed;
+    assert(!root.error);
+    struct md_fs_request mode={.operation=MD_FS_CHMOD,.directory={-1,-1},.path={"/",NULL},.mode=0755};
+    md_fs_execute(fs,&mode,&changed,NULL); assert(!changed.error);
+    struct md_identity id=md_identity_new(1000,1000);
+    fs->store->identity=&id;
+    struct md_control_file pin={0};
+    struct publication nodes[]={{fs->devices,"test-device"},{fs->devices,"peer-device"}};
+    struct md_device_publisher publisher={.context=nodes,.add=add_device,.remove=remove_device};
+    struct md_device_provider *provider=NULL;
+    assert(!md_device_provider_start(name,&publisher,&provider));
+    const char *path="/dev/test-device";
+    struct md_fs_result st=request(fs,MD_FS_STAT,path,0,NULL,NULL);
+    assert(!st.error && S_ISCHR(st.info.mode) && st.info.rdev==makedev(1,3));
+    struct md_fs_result meta=request(fs,MD_FS_OPEN,path,O_PATH,&pin,NULL);
+    assert(!meta.error && meta.fd>=0 && pin.ops);
+    struct md_fs_result a=request(fs,MD_FS_OPEN,path,O_RDWR|O_NONBLOCK,NULL,NULL);
+    struct md_fs_result b=request(fs,MD_FS_OPEN,path,O_RDWR,NULL,NULL);
+    assert(!a.error && !b.error && a.fd>=0 && b.fd>=0);
+    assert((fcntl(a.fd,F_GETFL)&O_NONBLOCK) && !(fcntl(b.fd,F_GETFL)&O_NONBLOCK));
+    assert(fcntl(a.fd,F_GETFD)&FD_CLOEXEC);
+    assert(request(fs,MD_FS_OPEN,path,O_RDONLY,NULL,NULL).error==-EACCES);
+    assert(request(fs,MD_FS_OPEN,path,O_RDWR,NULL,NULL).error==-EACCES);
+    assert(request(fs,MD_FS_OPEN,path,O_RDWR,NULL,NULL).error==-ESTALE);
+    assert(request(fs,MD_FS_OPEN,path,O_RDWR,NULL,NULL).error==-ENODEV);
+    assert(pin.ops->open_native(pin.context,O_RDWR)==-ENODEV);
+    struct md_fs_result peer=request(fs,MD_FS_OPEN,"/dev/peer-device",O_RDWR,NULL,NULL);
+    assert(!peer.error && !close(peer.fd));
+    struct md_fs_result fresh=request(fs,MD_FS_OPEN,path,O_RDWR,NULL,NULL);
+    assert(!fresh.error && !close(fresh.fd));
+    assert(request(fs,MD_FS_OPEN,path,O_RDWR,NULL,NULL).error==-EPROTO);
+    assert(!pthread_join(server,NULL));
+    md_device_provider_stop(provider);
+    assert(request(fs,MD_FS_STAT,path,0,NULL,NULL).error==-ENOENT);
+    assert(pin.ops->open_native(pin.context,O_RDWR)==-ENODEV);
+    assert(write(a.fd,"x",1)==1 && write(b.fd,"y",1)==1);
+    close(a.fd); close(b.fd); close(meta.fd); close(endpoint.listener);
+    md_control_file_release(pin);
+    fs->store->identity=NULL; md_identity_release(&id);
+    mode.mode=root.info.mode&07777;
+    md_fs_execute(fs,&mode,&changed,NULL); assert(!changed.error);
+    puts("PASS device admission: independent OFDs, metadata, mode, denial, identity, extra rights, detach");
+}
+static void reject_non_usb(struct md_device_files *files) {
+    unsigned before=md_test_open_fds();
+    char name[64];
+    struct device_server endpoint={.listener=input_listener(name,sizeof(name)),.probe_only=1};
+    pthread_t server;
+    assert(!pthread_create(&server,NULL,serve_device,&endpoint));
+    struct md_device_provider *usb=NULL;
+    assert(md_usb_session_start(name,files,&usb)==-ENODEV && !usb);
+    assert(!pthread_join(server,NULL));
+    close(endpoint.listener);
+    assert(md_test_open_fds()==before);
 }
 static void initial_sysfs(struct md_filesystem *fs) {
     const char *dirs[]={"/sys/block","/sys/bus","/sys/dev/block","/sys/dev/char","/sys/fs/cgroup"};
@@ -327,22 +446,27 @@ void md_test_input_session(const char *path) {
     int made=md_inode_mkdir(store,-1,"/sys",0755); assert(!made || made==-EEXIST);
     struct md_fs_storage_cache storage={0};
     struct md_filesystem fs={.store=store,.storage=&storage}; assert(!md_fs_mounts_open(&fs,NULL,0));
+    struct md_input_session *session=NULL;
+    struct md_provider_tree *sysfs=NULL;
+    assert(!md_fs_sysfs_prepare(&fs,0,&sysfs));
+    initial_sysfs(&fs);
+    initial_devices(&fs);
+    assert(!md_fs_devices_prepare(&fs,MD_DEVICE_INPUT|MD_DEVICE_USB,NULL,&fs.devices));
+    native_device(&fs);
+    struct md_device_events *bus=md_device_events_new(); assert(bus);
+    fs.device_events=bus;
+    struct md_device_files fileset={.dev=fs.devices,.sys=sysfs,.events=bus};
+    assert(!md_input_session_start(NULL,&fileset,&session) && !session);
+    fs.tasks=md_task_registry_create(); assert(fs.tasks);
+    assert(!md_fs_udev_prepare(&fs,&fileset.udev));
+    md_task_registry_destroy(fs.tasks); fs.tasks=NULL;
+    assert(!request(&fs,MD_FS_STAT,"/run/udev/control",0,NULL,NULL).error);
     struct server server={.connection=-1,.ready=eventfd(0,EFD_CLOEXEC)};
     char name[64]; server.listener=input_listener(name,sizeof(name));
     assert(server.ready>=0 && !pthread_create(&server.thread,NULL,serve,&server));
     int wake=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(wake>=0);
     struct md_input_launch launch={.endpoint=name,.wake_fd=wake};
-    struct md_input_session *session=NULL;
-    struct md_provider_tree *sysfs=NULL;
-    assert(!md_fs_sysfs_prepare(&fs,&sysfs));
-    initial_sysfs(&fs);
-    initial_devices(&fs);
-    struct md_device_events *bus=md_device_events_new(); assert(bus);
-    fs.device_events=bus;
-    assert(!md_input_session_start(&fs,NULL,bus,sysfs,&session) && !session);
-    fs.tasks=md_task_registry_create(); assert(fs.tasks);
-    int error=md_input_session_start(&fs,&launch,bus,sysfs,&session);
-    md_task_registry_destroy(fs.tasks); fs.tasks=NULL;
+    int error=md_input_session_start(&launch,&fileset,&session);
     if (error) fprintf(stderr,"input startup: %d (%s)\n",error,strerror(-error));
     assert(!error); assert(!pthread_join(server.thread,NULL));
     struct md_fs_result st=request(&fs,MD_FS_STAT,"/dev/input/event0",0,NULL,NULL);
@@ -458,6 +582,9 @@ void md_test_input_session(const char *path) {
     controller_events(monitor_fd,0);
     controller_gone(&fs);
     md_input_session_stop(session); close(wake);
+    reject_non_usb(&fileset);
+    md_provider_tree_release(fileset.udev);
+    md_provider_tree_release(fs.devices); fs.devices=NULL;
     assert(trigger.ops->stat(trigger.context,&retired)==-ENODEV);
     md_control_file_release(trigger);
     md_provider_tree_release(sysfs);

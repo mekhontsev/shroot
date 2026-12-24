@@ -9,12 +9,12 @@
 #include <unistd.h>
 #include <string.h>
 
-int md_fs_sysfs_prepare(struct md_filesystem *fs,struct md_provider_tree **out) {
+int md_fs_sysfs_prepare(struct md_filesystem *fs,int live_attributes,struct md_provider_tree **out) {
     *out=NULL;
     int initial=!md_mount_namespace_attached(fs->mounts) && !md_mount_namespace_managed_paths(fs->mounts);
     int parent=md_fs_private_mounts_parent(fs->store);
     if (parent<0) return parent;
-    struct md_provider_tree *tree=md_host_fs_new(parent,MD_HOST_FS_SYS);
+    struct md_provider_tree *tree=md_host_fs_new(parent,live_attributes ? MD_HOST_FS_LIVE_SYS : MD_HOST_FS_SYS);
     int error=tree ? 0 : -errno;
     close(parent);
     if (!error && fs->render_device.ops) error=md_render_device_sysfs(fs->render_device,md_provider_tree_root(tree));

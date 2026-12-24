@@ -576,6 +576,54 @@ its proc-FD alias. Bind and remount select that dentry rather than an anonymous
 data-IO carrier; namespace handles keep their separate typed bind identity.
 Read-only checks use provider metadata, not the carrier's regular-file type.
 
+## USB Device Provider
+
+`--usb-provider NAME` attaches a set of usbfs character devices to a
+launch. NAME is an abstract Unix stream endpoint without the leading NUL,
+not a device path. The launcher owns permission and authenticates the
+connecting executor. Use a fresh unpredictable name for each authorization
+scope. Concurrent launches need independent connections, device IDs and
+open requests. Retiring the listener need not disconnect existing clients.
+No service or USB support is required for ordinary launches.
+
+One connection carries the initial snapshot, subsequent changes and serialized
+open requests. A frame is one opcode byte followed by an unsigned 32-bit
+little-endian value. Send each FD as a single `SCM_RIGHTS` on its frame.
+
+| Opcode | Sender | Value | FD |
+| --- | --- | --- | --- |
+| 1 Add | Provider | New, strictly increasing, nonzero ID | Read-only or read/write probe |
+| 2 Remove | Provider | Active ID | None |
+| 3 Ready | Provider | 0 | None |
+| 4 Result | Provider | 0 or positive Linux errno | One on success only |
+| 5 Open read/write | Shroot | Active ID | None |
+| 6 Open read-only | Shroot | Active ID | None |
+
+Send Ready once after the initial set, which may be empty. Add and Remove
+may also arrive during an open. Send exactly one Result per request, even
+if the requested ID was withdrawn in the meantime. A replacement at the same
+USB address gets a new ID. Close the sender's copy after sending. Each open
+requires a new open file description at offset zero, not a duplicate of the
+probe or another client's FD. Reject unsupported access with `EACCES`;
+never substitute a stronger mode. An incomplete exchange, protocol error or
+five-second response timeout retires the channel without replay.
+
+Shroot derives the bus and address from each probed device number, publishes
+only the supplied devices under the initial `/dev/bus/usb` and projects discovery
+attributes into the initial `/sys`. The location is virtual, not a physical
+port topology. Descriptors come from usbfs; active configuration is read on
+attribute open from a pinned sysfs attribute or a USB GET_CONFIGURATION request.
+Device input and USB share the launch's `/run/udev` view and netlink events.
+The control marker enables monitoring, not udev daemon commands.
+
+The attachment is for **all processes in this launch**, not just the login UID.
+`stat` and `O_PATH` do not ask for another device FD. A data open checks mount
+policy, device identity and access mode. The returned FD supports native IO
+and ioctls subject to the host's own restrictions. There is no packet proxy.
+Remove withdraws just that device; closing the connection withdraws the
+whole set. Shroot removes discovery entries before announcing removal.
+This does not revoke existing FDs; physical removal is enforced by the host kernel.
+
 ## Logical Filesystems
 
 Merged `provider_tree` directories keep ordinal cookies in the shared open

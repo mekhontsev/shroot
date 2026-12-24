@@ -1178,7 +1178,7 @@ static void provider_pins(const char *base) {
     struct md_fs_storage_cache storage={0}; fs.storage=&storage;
     assert(!md_inode_runtime_prepare(fs.store));
     struct md_provider_tree *sysfs=NULL;
-    assert(!md_fs_sysfs_prepare(&fs,&sysfs));
+    assert(!md_fs_sysfs_prepare(&fs,0,&sysfs));
     provider_pin_budget(sysfs);
     md_provider_tree_release(sysfs);
     assert(!md_inode_mkdir(fs.store,-1,"/terminals",0755));
@@ -1198,6 +1198,12 @@ static void provider_pins(const char *base) {
     struct md_mount_namespace *peer=NULL;
     assert(!md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&parcel));
     assert(!md_mount_graph_import(&parcel,&peer));
+    /* A live attribute needs its launch provider, not just the upper dir. */
+    struct md_provider_tree *live=NULL;
+    assert(!md_fs_sysfs_prepare(&fs,1,&live));
+    md_provider_tree_release(live);
+    assert(md_mount_graph_check_export(fs.mounts)==-EOPNOTSUPP);
+    assert(md_mount_graph_export(fs.mounts,fs.store->lifetime->root,&parcel)==-EOPNOTSUPP);
     md_fs_anchor_release(origin);
     fs.store->identity=NULL; md_identity_release(&identity);
     md_fs_storage_close(&storage); close_filesystem(&fs);
@@ -1246,7 +1252,7 @@ static void host_projections(const char *base) {
     assert(!md_inode_mkdir(fs.store,-1,"/devices",0755));
     int sentinel=md_inode_open(fs.store,-1,"/dev/shm/sentinel",O_CREAT|O_WRONLY,0600);
     assert(sentinel>=0 && write(sentinel,"shared",6)==6); close(sentinel);
-    struct md_provider_tree *sysfs=NULL; assert(!md_fs_sysfs_prepare(&fs,&sysfs));
+    struct md_provider_tree *sysfs=NULL; assert(!md_fs_sysfs_prepare(&fs,0,&sysfs));
     struct md_identity identity=md_identity_new(0,0); fs.store->identity=&identity;
     assert(!md_fs_proc_prepare(&fs));
     proc_metadata_budget(&fs);

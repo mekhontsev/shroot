@@ -323,6 +323,7 @@ static int mount_portable(const struct md_view_mount *m) {
     }
     if (!m->provider) return 1;
     enum md_host_fs_view kind=md_host_fs_kind(m->provider);
+    if (kind==MD_HOST_FS_LIVE_SYS) return 0;
     if (kind==MD_HOST_FS_DEVICES && !md_device_tree_portable(m->provider)) return 0;
     return (kind || (m->backing==MD_MOUNT_PROC && md_procfs_export(m->provider,NULL)))
         && md_provider_tree_root_matches(m->provider,&m->native);

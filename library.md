@@ -134,6 +134,15 @@ only one service should be exposed. A socket itself is not a regular-file bind
 source. For **abstract** host sockets use `--socket-path` or `--socket-abstract`,
 even if the abstract name looks like a path.
 
+## Attach USB Devices
+
+With a cooperating host application, use
+`shroot login debian --usb-provider "$endpoint"`. The host selects and
+authorizes devices and supplies the endpoint, not a path or FD number.
+Linux tools such as `lsusb` use ordinary device discovery. A program can
+open the device only in modes the provider grants. See the
+[provider protocol](namespace-providers.md#usb-device-provider).
+
 ## Use Termux:X11
 
 A guest launched from Termux can use its existing Termux:X11 server. For

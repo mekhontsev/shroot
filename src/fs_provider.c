@@ -100,12 +100,23 @@ int md_fs_provider_operation(struct md_filesystem *fs,struct md_mount_namespace 
                 || (flags&MD_O_ACCMODE)==MD_O_ACCMODE) { result=-EINVAL; break; }
         if (!(flags&O_PATH) && (flags&(MD_O_ACCMODE|O_TRUNC)) && md_view_readonly(mount)
                 && !device) { result=-EROFS; break; }
-        if (!output || !output->control) { out->requires_control=1; result=-EOPNOTSUPP; break; }
+        int native=file.ops->open_native && !(flags&O_PATH);
+        if (!native && (!output || !output->control)) { out->requires_control=1; result=-EOPNOTSUPP; break; }
         struct md_fs_anchor *origin=NULL;
         result=md_view_anchor_pin(fs,view,mount,fd,selected,&origin);
         if (result) break;
-        int copy=fcntl(fd,F_DUPFD_CLOEXEC,3);
-        result=md_fs_control_publish(copy<0 ? -errno : copy,file,origin,id,(int)flags,out,output);
+        if (native) {
+            unsigned mode=(flags&MD_O_ACCMODE)==O_WRONLY ? W_OK
+                : (flags&MD_O_ACCMODE)==O_RDWR ? R_OK|W_OK : R_OK;
+            result=file.ops->access(file.context,id,mode);
+            if (!result) {
+                int opened=file.ops->open_native(file.context,(int)flags);
+                result=md_fs_control_publish(opened,(struct md_control_file){0},origin,id,(int)flags,out,output);
+            }
+        } else {
+            int copy=fcntl(fd,F_DUPFD_CLOEXEC,3);
+            result=md_fs_control_publish(copy<0 ? -errno : copy,file,origin,id,(int)flags,out,output);
+        }
         md_fs_anchor_release(origin); break;
     }
     case MD_FS_GETCAP: case MD_FS_GETACL: result=-ENODATA; break;

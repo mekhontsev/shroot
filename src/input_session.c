@@ -1,6 +1,6 @@
 #define _GNU_SOURCE
 #include "input_session.h"
-#include "file_write.h"
+#include "device_files.h"
 #include "input_devices.h"
 #include "input_uinput.h"
 #include "device_events.h"
@@ -13,7 +13,6 @@
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <pthread.h>
-#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,27 +53,6 @@ static void feedback(void *context,const struct md_input_rumble *effect) {
     }
     pthread_mutex_unlock(&s->lock); md_event_signal(s->wake);
 }
-static int directory(int root,const char *path) {
-    char copy[PATH_MAX];
-    if (strlen(path)>=sizeof(copy)) return -ENAMETOOLONG;
-    strcpy(copy,path);
-    for (char *p=copy;;++p) if (*p=='/' || !*p) {
-        char end=*p; *p=0;
-        if (mkdirat(root,copy,0755) && errno!=EEXIST) return -errno;
-        *p=end; if (!end) return 0;
-    }
-}
-static int text_file(int root,const char *path,const char *format,...) {
-    char text[2048]; va_list args; va_start(args,format);
-    int length=vsnprintf(text,sizeof(text),format,args); va_end(args);
-    if (length<0 || (size_t)length>=sizeof(text)) return -EOVERFLOW;
-    int fd=openat(root,path,O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0644);
-    if (fd<0) return -errno;
-    return md_file_write_close(fd,text,(size_t)length);
-}
-static int link_file(int root,const char *target,const char *path) {
-    return symlinkat(target,root,path) ? -errno : 0;
-}
 static void bitmap(const uint8_t *bits,size_t size,char *text,size_t capacity) {
     size_t words=(size+7)/8,used=0;
     while (words>1) {
@@ -104,26 +82,26 @@ static int publish_nodes(struct md_input_session *s,unsigned slot,const struct m
     int sys=md_provider_tree_root(s->sys),udev=md_provider_tree_root(s->udev);
     char base[128],path[256],target[256];
     snprintf(base,sizeof(base),"devices/virtual/input/input%u",slot);
-    if ((error=directory(sys,base))) return error;
+    if ((error=md_device_directory(sys,base))) return error;
     const char *dirs[]={"id","capabilities"};
     for (unsigned i=0;i<2;++i) {
         snprintf(path,sizeof(path),"%s/%s",base,dirs[i]);
-        if ((error=directory(sys,path))) return error;
+        if ((error=md_device_directory(sys,path))) return error;
     }
     struct { const char *name; unsigned value; } ids[]={
         {"bustype",d->id.bustype},{"vendor",d->id.vendor},{"product",d->id.product},{"version",d->id.version}};
     for (unsigned i=0;i<4;++i) {
         snprintf(path,sizeof(path),"%s/id/%s",base,ids[i].name);
-        if ((error=text_file(sys,path,"%04x\n",ids[i].value))) return error;
+        if ((error=md_device_text(sys,path,"%04x\n",ids[i].value))) return error;
     }
-    snprintf(path,sizeof(path),"%s/name",base); if ((error=text_file(sys,path,"%s\n",d->name))) return error;
+    snprintf(path,sizeof(path),"%s/name",base); if ((error=md_device_text(sys,path,"%s\n",d->name))) return error;
     snprintf(path,sizeof(path),"%s/phys",base);
     char physical[MD_INPUT_PHYSICAL_PATH];
-    if ((error=text_file(sys,path,"%s\n",md_input_physical_path(slot,backend,physical)))) return error;
-    snprintf(path,sizeof(path),"%s/uniq",base); if ((error=text_file(sys,path,"\n"))) return error;
-    snprintf(path,sizeof(path),"%s/subsystem",base); if ((error=link_file(sys,"../../../../class/input",path))) return error;
+    if ((error=md_device_text(sys,path,"%s\n",md_input_physical_path(slot,backend,physical)))) return error;
+    snprintf(path,sizeof(path),"%s/uniq",base); if ((error=md_device_text(sys,path,"\n"))) return error;
+    snprintf(path,sizeof(path),"%s/subsystem",base); if ((error=md_device_link(sys,"../../../../class/input",path))) return error;
     snprintf(path,sizeof(path),"%s/uevent",base);
-    if ((error=text_file(sys,path,"PRODUCT=%x/%x/%x/%x\nNAME=\"%s\"\n",d->id.bustype,d->id.vendor,d->id.product,d->id.version,d->name))) return error;
+    if ((error=md_device_text(sys,path,"PRODUCT=%x/%x/%x/%x\nNAME=\"%s\"\n",d->id.bustype,d->id.vendor,d->id.product,d->id.version,d->name))) return error;
     struct md_input_capabilities features=md_input_capabilities(d);
     const uint8_t zero[8]={0};
     struct { const char *name; const uint8_t *bits; size_t size; } caps[]={
@@ -133,25 +111,25 @@ static int publish_nodes(struct md_input_session *s,unsigned slot,const struct m
     for (unsigned i=0;i<sizeof(caps)/sizeof(*caps);++i) {
         char bits[256]={0}; bitmap(caps[i].bits,caps[i].size,bits,sizeof(bits));
         snprintf(path,sizeof(path),"%s/capabilities/%s",base,caps[i].name);
-        if ((error=text_file(sys,path,"%s\n",bits))) return error;
+        if ((error=md_device_text(sys,path,"%s\n",bits))) return error;
     }
-    snprintf(path,sizeof(path),"%s/properties",base); if ((error=text_file(sys,path,"0\n"))) return error;
+    snprintf(path,sizeof(path),"%s/properties",base); if ((error=md_device_text(sys,path,"0\n"))) return error;
     snprintf(path,sizeof(path),"class/input/input%u",slot); snprintf(target,sizeof(target),"../../%s",base);
-    if ((error=link_file(sys,target,path))) return error;
+    if ((error=md_device_link(sys,target,path))) return error;
     for (unsigned j=0;j<2;++j) {
         char node[32]; snprintf(node,sizeof(node),"%s%u",j ? "js" : "event",slot);
         unsigned minor=md_input_minor(slot,(int)j);
-        snprintf(path,sizeof(path),"%s/%s",base,node); if ((error=directory(sys,path))) return error;
-        snprintf(path,sizeof(path),"%s/%s/dev",base,node); if ((error=text_file(sys,path,"13:%u\n",minor))) return error;
+        snprintf(path,sizeof(path),"%s/%s",base,node); if ((error=md_device_directory(sys,path))) return error;
+        snprintf(path,sizeof(path),"%s/%s/dev",base,node); if ((error=md_device_text(sys,path,"13:%u\n",minor))) return error;
         snprintf(path,sizeof(path),"%s/%s/uevent",base,node);
-        if ((error=text_file(sys,path,"MAJOR=13\nMINOR=%u\nDEVNAME=input/%s\n",minor,node))) return error;
-        snprintf(path,sizeof(path),"%s/%s/device",base,node); if ((error=link_file(sys,"..",path))) return error;
-        snprintf(path,sizeof(path),"%s/%s/subsystem",base,node); if ((error=link_file(sys,"../../../../../class/input",path))) return error;
+        if ((error=md_device_text(sys,path,"MAJOR=13\nMINOR=%u\nDEVNAME=input/%s\n",minor,node))) return error;
+        snprintf(path,sizeof(path),"%s/%s/device",base,node); if ((error=md_device_link(sys,"..",path))) return error;
+        snprintf(path,sizeof(path),"%s/%s/subsystem",base,node); if ((error=md_device_link(sys,"../../../../../class/input",path))) return error;
         snprintf(path,sizeof(path),"class/input/%s",node); snprintf(target,sizeof(target),"../../%s/%s",base,node);
-        if ((error=link_file(sys,target,path))) return error;
-        snprintf(path,sizeof(path),"dev/char/13:%u",minor); if ((error=link_file(sys,target,path))) return error;
+        if ((error=md_device_link(sys,target,path))) return error;
+        snprintf(path,sizeof(path),"dev/char/13:%u",minor); if ((error=md_device_link(sys,target,path))) return error;
         snprintf(path,sizeof(path),"data/c13:%u",minor);
-        if ((error=text_file(udev,path,"I:1\nE:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_BUS=virtual\nE:ID_VENDOR_ID=%04x\nE:ID_MODEL_ID=%04x\nG:seat\nG:uaccess\n",d->id.vendor,d->id.product))) return error;
+        if ((error=md_device_text(udev,path,"I:1\nE:ID_INPUT=1\nE:ID_INPUT_JOYSTICK=1\nE:ID_BUS=virtual\nE:ID_VENDOR_ID=%04x\nE:ID_MODEL_ID=%04x\nG:seat\nG:uaccess\n",d->id.vendor,d->id.product))) return error;
         snprintf(path,sizeof(path),"input/%s",node);
         struct md_control_file file={0}; error=md_input_node(s->bus,slot,(int)j,&file);
         if (!error) error=md_device_tree_publish(s->dev,path,file);
@@ -273,10 +251,10 @@ static void *transport(void *context) {
     if (!ready && !error) error=-ENOTCONN;
     atomic_store(&s->error,error); md_event_signal(s->ready); return NULL;
 }
-int md_input_session_start(struct md_filesystem *fs,const struct md_input_launch *launch,
-        struct md_device_events *events,struct md_provider_tree *sysfs,struct md_input_session **out) {
+int md_input_session_start(const struct md_input_launch *launch,const struct md_device_files *files,
+        struct md_input_session **out) {
     if (!launch || !launch->endpoint) return 0;
-    if (!events || !sysfs) return -EINVAL;
+    if (!files->dev || !files->events || !files->sys || !files->udev) return -EINVAL;
     size_t length=strlen(launch->endpoint);
     struct sockaddr_un address={.sun_family=AF_UNIX};
     if (!length || length>=sizeof(address.sun_path)-1) return -EINVAL;
@@ -289,22 +267,11 @@ int md_input_session_start(struct md_filesystem *fs,const struct md_input_launch
     s->wake=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); s->ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);
     if (s->wake<0 || s->ready<0) { error=-errno; goto failed; }
     error=md_input_bus_new(launch->wake_fd,feedback,s,&s->bus); if (error) goto failed;
-    s->events=md_device_events_retain(events);
-    int parent=md_fs_private_mounts_parent(fs->store);
-    if (parent<0) { error=parent; goto failed; }
-    if (fs->devices) s->dev=md_provider_tree_retain(fs->devices);
-    else error=md_fs_devices_prepare(fs,1,NULL,&s->dev);
-    s->sys=md_provider_tree_retain(sysfs);
-    s->udev=md_provider_tree_new(parent,-1,NULL,0,NULL,NULL);
-    close(parent);
-    if (error) goto failed;
-    if (!s->dev || !s->sys || !s->udev) { error=-errno; goto failed; }
-    error=directory(md_provider_tree_root(s->dev),"input");
-    if (!error) error=directory(md_provider_tree_root(s->udev),"data");
-    if (!error) error=text_file(md_provider_tree_root(s->udev),"control","");
+    s->dev=files->dev; s->sys=files->sys; s->udev=files->udev; s->events=files->events;
+    error=md_device_directory(md_provider_tree_root(s->dev),"input");
     const char *dirs[]={"class/input","devices/virtual/input"};
     for (unsigned i=0;i<sizeof(dirs)/sizeof(*dirs) && !error;++i)
-        error=directory(md_provider_tree_root(s->sys),dirs[i]);
+        error=md_device_directory(md_provider_tree_root(s->sys),dirs[i]);
     if (error) goto failed;
     struct md_uinput_publisher publisher={.context=s,.add=publish,.remove=unpublish};
     error=md_uinput_new(s->bus,launch->wake_fd,&publisher,&s->uinput);
@@ -312,7 +279,7 @@ int md_input_session_start(struct md_filesystem *fs,const struct md_input_launch
     if (!error) error=md_uinput_node(s->uinput,&uinput);
     if (!error) error=md_device_tree_publish(s->dev,"uinput",uinput);
     md_control_file_release(uinput);
-    if (!error) error=link_file(md_provider_tree_root(s->dev),"../uinput","input/uinput");
+    if (!error) error=md_device_link(md_provider_tree_root(s->dev),"../uinput","input/uinput");
     if (error) goto failed;
     s->socket=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
     if (s->socket<0) { error=-errno; goto failed; }
@@ -325,16 +292,6 @@ int md_input_session_start(struct md_filesystem *fs,const struct md_input_launch
     error=(int)md_event_wait_fd(s->ready,POLLIN,md_event_now()+10000000000LL);
     if (error>=0) error=atomic_load(&s->error);
     if (error) goto failed;
-    const char *guest_dirs[]={"/run","/run/udev"};
-    /* Launch preparation owns this view before guest task resources exist. */
-    struct md_fs_context preparation={.filesystem=fs};
-    for (unsigned i=0;i<2 && !error;++i) {
-        struct md_fs_request q={.operation=MD_FS_MKDIR,.directory={AT_FDCWD,AT_FDCWD},.path={guest_dirs[i],NULL},.mode=0755};
-        struct md_fs_result result; md_fs_context_execute(&preparation,&q,&result,NULL);
-        if (result.error && result.error!=-EEXIST) error=result.error;
-    }
-    if (!error) error=md_fs_provider_mount(fs,s->udev,"/run/udev",NULL);
-    if (error) goto failed;
     *out=s; return 0;
 failed:
     md_input_session_stop(s); return error;
@@ -345,10 +302,8 @@ void md_input_session_stop(struct md_input_session *s) {
     if (s->wake>=0) md_event_signal(s->wake);
     if (s->started) pthread_join(s->thread,NULL);
     else disconnect_input(s);
-    md_provider_tree_release(s->dev); md_provider_tree_release(s->sys); md_provider_tree_release(s->udev);
     md_uinput_release(s->uinput);
     md_input_bus_release(s->bus);
-    md_device_events_release(s->events);
     if (s->wake>=0) close(s->wake);
     if (s->ready>=0) close(s->ready);
     pthread_mutex_destroy(&s->lock); free(s);

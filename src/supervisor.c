@@ -887,9 +887,12 @@ int main(int argc, char **argv) {
     int network_error=md_network_profile_check(&network_profile,&network_reason);
     if (network_error) { errno=-network_error; perror(network_reason); return 125; }
     unsigned attachment_count = 0;
-    const char *gamepad_endpoint=NULL;
+    const char *gamepad_endpoint=NULL,*usb_provider=NULL;
     if (argument<argc && !strcmp(argv[argument],"--gamepad-endpoint")) {
         CHECK(argument+2<argc && *argv[argument+1]); gamepad_endpoint=argv[argument+1]; argument+=2;
+    }
+    if (argument<argc && !strcmp(argv[argument],"--usb-provider")) {
+        CHECK(argument+2<argc && *argv[argument+1]); usb_provider=argv[argument+1]; argument+=2;
     }
     int bind_kind;
     while (argument < argc && (bind_kind=md_attachment_kind(argv[argument]))>=0) {
@@ -1030,7 +1033,7 @@ int main(int argc, char **argv) {
         CHECK(!md_task_registry_publish(tasks, leader, leader, &initial->identity, NULL));
         struct md_input_launch input={.endpoint=gamepad_endpoint,.wake_fd=fd_ready};
         struct md_fs_worker_launch fs_launch={.login=&launch_identity,.hostname=selected_hostname,.attachments=attachments,.attachment_count=attachment_count,
-            .statistics=statistics!=NULL,.inherited=&inherited_ipc,.input=&input,.network=&network_profile};
+            .statistics=statistics!=NULL,.inherited=&inherited_ipc,.input=&input,.usb_provider=usb_provider,.network=&network_profile};
         int worker_status = md_fs_worker_start(store, endpoint, admitted_path, tasks, fd_exchanges, &fs_launch, &filesystem);
         md_ipc_inherited_release(&inherited_ipc);
         REQUIRE_STATUS(worker_status);

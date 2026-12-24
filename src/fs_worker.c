@@ -13,7 +13,10 @@
 #include "ipc_credentials.h"
 #include "ofd_order.h"
 #include "input_session.h"
+#include "usb_session.h"
+#include "device_provider.h"
 #include "device_events.h"
+#include "device_files.h"
 #include "pty_events.h"
 #include "device_tree.h"
 #include "network_resolver.h"
@@ -50,6 +53,7 @@ struct md_fs_worker {
     unsigned attachment_count;
     const struct md_ipc_inherited *inherited;
     const struct md_input_launch *input;
+    const char *usb_provider;
     const struct md_network_profile *network;
     const struct md_identity *login;
     const char *hostname_override;
@@ -188,7 +192,8 @@ struct worker_runtime {
     struct md_fs_storage_cache storage;
     struct md_filesystem fs;
     struct md_input_session *input;
-    struct md_provider_tree *sysfs, *devices;
+    struct md_device_provider *usb;
+    struct md_device_files files;
     int listener;
 };
 static void startup_stage(void *context,const char *next) {
@@ -231,19 +236,31 @@ static int runtime_open(struct md_fs_worker *w,struct worker_runtime *runtime,
     }
     w->network=NULL;
     if (!error) { startup_stage(w,"render"); md_fs_render_prepare(fs); }
-    if (!error) { startup_stage(w,"sysfs"); error=md_fs_sysfs_prepare(fs,&runtime->sysfs); }
-    if (!error) { startup_stage(w,"devices"); error=md_fs_devices_prepare(fs,w->input && w->input->endpoint,w->login,&runtime->devices); }
+    struct md_device_files *files=&runtime->files;
+    int managed=(w->input && w->input->endpoint ? MD_DEVICE_INPUT : 0)
+        | (w->usb_provider ? MD_DEVICE_USB : 0);
+    if (!error) { startup_stage(w,"sysfs"); error=md_fs_sysfs_prepare(fs,managed&MD_DEVICE_USB,&files->sys); }
+    if (!error) {
+        startup_stage(w,"devices");
+        error=md_fs_devices_prepare(fs,managed,w->login,&files->dev);
+    }
     w->login=NULL;
-    fs->devices=runtime->devices;
+    fs->devices=files->dev;
     if (!error) { startup_stage(w,"procfs"); error=md_fs_proc_prepare(fs); }
     if (!error) {
         startup_stage(w,"device events");
         w->device_events=md_device_events_new();
         if (!w->device_events) error=-errno;
     }
-    fs->device_events=w->device_events;
-    if (!error) { startup_stage(w,"input"); error=md_input_session_start(fs,w->input,w->device_events,runtime->sysfs,&runtime->input); }
+    files->events=fs->device_events=w->device_events;
+    if (!error && managed) { startup_stage(w,"udev"); error=md_fs_udev_prepare(fs,&files->udev); }
+    if (!error) { startup_stage(w,"input"); error=md_input_session_start(w->input,files,&runtime->input); }
     w->input=NULL;
+    if (!error && w->usb_provider) {
+        startup_stage(w,"USB device");
+        error=md_usb_session_start(w->usb_provider,files,&runtime->usb);
+    }
+    w->usb_provider=NULL;
     if (!error && w->inherited && w->inherited->count) {
         startup_stage(w,"inherited IPC");
         struct md_ipc_credentials *authority=NULL;
@@ -277,9 +294,11 @@ static void retire_work(struct md_fs_worker *w,int error) {
 static void runtime_close(struct worker_runtime *runtime) {
     struct md_filesystem *fs=&runtime->fs;
     if (runtime->listener>=0) close(runtime->listener);
+    md_device_provider_stop(runtime->usb);
     md_input_session_stop(runtime->input);
-    md_provider_tree_release(runtime->sysfs);
-    md_provider_tree_release(runtime->devices);
+    md_provider_tree_release(runtime->files.udev);
+    md_provider_tree_release(runtime->files.sys);
+    md_provider_tree_release(runtime->files.dev);
     md_control_file_release(fs->render_device);
     md_device_events_stop(fs->device_events);
     md_pty_events_release(fs->pty_events);
@@ -379,6 +398,7 @@ int md_fs_worker_start(const char *store, const char *endpoint, const char *admi
         w->hostname_override=launch->hostname;
         w->attachments=launch->attachments; w->attachment_count=launch->attachment_count;
         w->inherited=launch->inherited; w->input=launch->input; w->network=launch->network;
+        w->usb_provider=launch->usb_provider;
     }
     w->completed_tail = &w->completed;
     w->submitted_tail = &w->submitted;

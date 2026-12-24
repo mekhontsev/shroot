@@ -288,7 +288,7 @@ void md_test_fuse_device(const char *path) {
     struct md_filesystem fs={.store=store,.storage=&storage};
     assert(!md_fs_mounts_open(&fs,NULL,0));
     struct md_provider_tree *sys=NULL,*dev=NULL;
-    assert(!md_fs_sysfs_prepare(&fs,&sys));
+    assert(!md_fs_sysfs_prepare(&fs,0,&sys));
     struct md_inode_statistics setup={0}; md_inode_measure(store,&setup);
     unsigned reopens=0; device_reopens=&reopens;
     assert(!md_fs_devices_prepare(&fs,0,NULL,&dev)); fs.devices=dev;

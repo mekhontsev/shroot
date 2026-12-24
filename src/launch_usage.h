@@ -25,6 +25,7 @@ static inline void shroot_launch_usage(FILE *out) {
         "  --socket-resource-abstract GUEST_NAME HOST_NAME\n"
         "Integration and diagnostics:\n"
         "  --owner-fd FD   --gamepad-endpoint ENDPOINT\n"
+        "  --usb-provider ENDPOINT   attach USB devices via an abstract Unix socket\n"
         "  --statistics   --diagnostics   --diagnostics=signals\n", out);
 }
 #endif
