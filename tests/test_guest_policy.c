@@ -45,6 +45,7 @@
 #include <unistd.h>
 #include "syscall_catalog.h"
 #include "test_leader_exit.h"
+#include "test_progress_timer.h"
 
 static volatile sig_atomic_t seen, cookie;
 static unsigned char stack[65536];
@@ -2056,13 +2057,13 @@ static void mask_query_handler(int signal) {
 static int signal_mask_queries(void) {
     struct sigaction action={.sa_handler=mask_query_handler,.sa_flags=SA_RESTART};
     sigemptyset(&action.sa_mask); assert(!sigaction(SIGALRM,&action,NULL));
-    struct itimerval timer={.it_interval={0,100},.it_value={0,100}};
     for (unsigned blocked=0;blocked<2;++blocked) {
         uint64_t expected=UINT64_C(1)<<(SIGUSR1-1);
         if (blocked) expected|=UINT64_C(1)<<(SIGSYS-1);
         assert(!syscall(SYS_rt_sigprocmask,SIG_SETMASK,&expected,NULL,sizeof(expected)));
-        assert(!setitimer(ITIMER_REAL,&timer,NULL));
+        sig_atomic_t armed=0;
         for (unsigned i=0;i<4096;++i) {
+            test_progress_alarm(&armed,query_signals);
             uint64_t actual=0;
             assert(!syscall(SYS_rt_sigprocmask,SIG_SETMASK,NULL,&actual,sizeof(actual)));
             if (actual!=expected)

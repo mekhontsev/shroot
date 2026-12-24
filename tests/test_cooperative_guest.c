@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include "test_fd_flags.h"
+#include "test_progress_timer.h"
 #include <linux/filter.h>
 #include <linux/close_range.h>
 #include <linux/futex.h>
@@ -588,15 +589,14 @@ static void cursor_contracts(int signal_queries) {
     struct sigaction action={.sa_handler=cursor_signal,.sa_flags=SA_RESTART},previous;
     sigemptyset(&action.sa_mask);
     assert(!sigaction(SIGALRM,&action,&previous));
-    struct itimerval timer={.it_interval={0,100},.it_value={0,100}};
-    assert(!setitimer(ITIMER_REAL,&timer,NULL));
+    sig_atomic_t armed=0;
     for (unsigned i=1;i<=16384;++i) {
+        test_progress_alarm(&armed,cursor_signals);
         assert(discovery_fd(SYS_lseek,fd,1,SEEK_CUR)==i);
         if (signal_queries)
             assert(!discovery_fd(SYS_ioctl,fd,FIONREAD,(uintptr_t)&available) && available==5-(int)i);
     }
-    timer=(struct itimerval){0};
-    assert(!setitimer(ITIMER_REAL,&timer,NULL) && cursor_signals>0);
+    assert(!setitimer(ITIMER_REAL,&(struct itimerval){0},NULL) && cursor_signals>0);
     assert(!sigaction(SIGALRM,&previous,NULL)); alarm(60);
     assert(lseek(fd,0,SEEK_CUR)==16384);
     int command[2],reply[2],replacement[2];
