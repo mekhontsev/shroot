@@ -18,6 +18,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <poll.h>
+#include <linux/icmp.h>
 #include <linux/if_addr.h>
 #include <linux/if.h>
 #include <netinet/udp.h>
@@ -335,12 +336,55 @@ static struct ipv6_mreq multicast_group(unsigned id) {
     request.ipv6mr_multiaddr.s6_addr[15]=id;
     return request;
 }
+static void raw_error_quotes(struct md_network_namespace *n,struct md_fd_object *socket,
+        struct md_identity *root,int family) {
+    int v6=family==AF_INET6;
+    struct md_network_interface *lo=md_network_interface_find(n,1,NULL);
+    struct md_ip_address local=md_ip_loopback(family);
+    unsigned char quote[8+40+8]={v6 ? 1 : 3,v6 ? 4 : 3};
+    unsigned char *ip=quote+8;
+    unsigned header=v6 ? 40 : 20;
+    ip[0]=v6 ? 0x60 : 0x45;
+    ip[v6 ? 5 : 3]=v6 ? 8 : 28;
+    ip[v6 ? 6 : 9]=IPPROTO_UDP;
+    memcpy(ip+(v6 ? 24 : 16),local.bytes,md_ip_size(local));
+    memcpy(ip+header,"original",8);
+    unsigned long receive[6]={0,0,MSG_ERRQUEUE};
+    struct { struct md_error_record error; char data[8]; } result;
+    /* The quote names the original sender, not the router reporting the error. */
+    assert(!md_network_icmp_error(n,lo,local,local,quote,header+16,NULL,NULL));
+    memcpy(ip+(v6 ? 8 : 12),local.bytes,md_ip_size(local));
+    assert(!md_network_icmp_error(n,lo,local,local,quote,header+7,NULL,NULL));
+    assert(md_network_socket_call(socket,root,SYS_recvmsg,receive,&result,sizeof(result),0,1,NULL,NULL,NULL)==-EAGAIN);
+    assert(!md_network_icmp_error(n,lo,local,local,quote,header+16,NULL,NULL));
+    quote[1]=0;
+    assert(!md_network_icmp_error(n,lo,local,local,quote,header+16,NULL,NULL));
+    assert(md_network_socket_call(socket,root,SYS_recvmsg,receive,&result,sizeof(result),0,1,NULL,NULL,NULL)==sizeof(result));
+    assert(result.error.message.error.ee_errno==ECONNREFUSED && result.error.size==8);
+    assert(!memcmp(result.data,"original",8));
+    unsigned long option[6]={0,SOL_SOCKET,SO_ERROR};
+    int pending=0;
+    assert(md_network_socket_call(socket,root,SYS_getsockopt,option,&pending,sizeof(pending),0,1,NULL,NULL,NULL)==sizeof(pending));
+    assert(pending==ENETUNREACH);
+    assert(md_network_socket_call(socket,root,SYS_recvmsg,receive,&result,sizeof(result),0,1,NULL,NULL,NULL)==sizeof(result));
+    assert(result.error.message.error.ee_errno==ENETUNREACH);
+}
 static void raw_device_options(int family) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
     struct md_network_namespace *child=md_network_namespace_copy(n,NULL);
     struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
     struct md_fd_object *socket; int fd;
     assert(!md_network_socket_open(n,&root,family,SOCK_RAW,IPPROTO_UDP,&socket,&fd));
+    unsigned long errors[6]={0,family==AF_INET6 ? IPPROTO_IPV6 : IPPROTO_IP,
+        family==AF_INET6 ? IPV6_RECVERR : IP_RECVERR};
+    int enabled=1;
+    assert(!md_network_socket_call(socket,&root,SYS_setsockopt,errors,&enabled,sizeof(enabled),sizeof(enabled),1,NULL,NULL,NULL));
+    enabled=0;
+    assert(md_network_socket_call(socket,&root,SYS_getsockopt,errors,&enabled,sizeof(enabled),0,1,NULL,NULL,NULL)==sizeof(enabled));
+    assert(enabled==1);
+    unsigned long receive_error[6]={0,0,MSG_ERRQUEUE};
+    assert(md_network_socket_call(socket,&root,SYS_recvmsg,receive_error,NULL,0,0,1,NULL,NULL,NULL)==-EAGAIN);
+    raw_error_quotes(n,socket,&root,family);
     unsigned index;
     assert(!md_network_interface_add(n,MD_LINK_VETH,"test0",&index));
     unsigned long number[6]={0,SOL_SOCKET,SO_BINDTOIFINDEX},name[6]={0,SOL_SOCKET,SO_BINDTODEVICE};
@@ -422,6 +466,70 @@ static void endpoint_device_lifetime(int family,int type) {
     assert(!md_network_endpoint_device_get(socket,device,&length) && !strcmp(device,"test1"));
     close(fd); md_fd_object_release(socket);
     md_identity_release(&root); md_network_namespace_release(child); md_network_namespace_release(n);
+}
+static void raw6_checksum_options(struct md_fd_object *socket,struct md_identity *root) {
+    unsigned long args[6]={0,IPPROTO_IPV6,IPV6_CHECKSUM};
+    int offset=2;
+    assert(md_network_socket_call(socket,root,SYS_setsockopt,args,&offset,sizeof(offset),sizeof(offset),
+        1,NULL,NULL,NULL)==-EINVAL);
+    args[1]=IPPROTO_RAW;
+    int offsets[]={-1,4,2};
+    for (size_t i=0;i<sizeof(offsets)/sizeof(*offsets);i++) {
+        int wanted=offsets[i];
+        assert(!md_network_socket_call(socket,root,SYS_setsockopt,args,&wanted,sizeof(wanted),sizeof(wanted),
+            1,NULL,NULL,NULL));
+        offset=3;
+        assert(md_network_socket_call(socket,root,SYS_setsockopt,args,&offset,sizeof(offset),sizeof(offset),
+            1,NULL,NULL,NULL)==-EINVAL);
+        unsigned long read[6]={0,IPPROTO_IPV6,IPV6_CHECKSUM};
+        assert(md_network_socket_call(socket,root,SYS_getsockopt,read,&offset,sizeof(offset),0,
+            1,NULL,NULL,NULL)==sizeof(offset) && offset==wanted);
+    }
+    offset=0;
+    assert(md_network_socket_call(socket,root,SYS_getsockopt,args,&offset,1,0,1,NULL,NULL,NULL)==1 && offset==2);
+}
+static void raw_icmp_filters(int family) {
+    int v6=family==AF_INET6,protocol=v6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP;
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0);
+    struct md_fd_object *filtered,*observer;
+    int fd,other;
+    assert(!md_network_socket_open(n,&root,family,SOCK_RAW,protocol,&filtered,&fd));
+    assert(!md_network_socket_open(n,&root,family,SOCK_RAW,protocol,&observer,&other));
+    if (v6) raw6_checksum_options(filtered,&root);
+    unsigned long args[6]={0,v6 ? IPPROTO_ICMPV6 : IPPROTO_RAW,v6 ? ICMP6_FILTER : ICMP_FILTER};
+    unsigned char mask[sizeof(struct icmp6_filter)]={0};
+    size_t size=v6 ? sizeof(mask) : sizeof(struct icmp_filter);
+    mask[size-1]=0x80;
+    assert(!md_network_socket_call(filtered,&root,SYS_setsockopt,args,mask,size,size,1,NULL,NULL,NULL));
+    mask[0]=1|(1<<3);
+    assert(!md_network_socket_call(filtered,&root,SYS_setsockopt,args,mask,1,1,1,NULL,NULL,NULL));
+    memset(mask,0,sizeof(mask));
+    assert(md_network_socket_call(filtered,&root,SYS_getsockopt,args,mask,1,0,1,NULL,NULL,NULL)==1);
+    assert(mask[0]==(1|(1<<3)));
+    assert(md_network_socket_call(filtered,&root,SYS_getsockopt,args,mask,sizeof(mask),0,1,NULL,NULL,NULL)==(long)size);
+    assert(mask[size-1]==0x80);
+    struct md_network_interface *lo=md_network_interface_find(n,1,NULL);
+    struct md_ip_address addr=md_ip_loopback(family);
+    unsigned char packet[32]={0x46,0,0,32,0,0,0,0,64,IPPROTO_ICMP};
+    memcpy(packet+12,addr.bytes,4);
+    memcpy(packet+16,addr.bytes,4);
+    /* The IPv4 mask ends at 31. Type 32 must not alias bit zero. */
+    const unsigned char types[]={3,32};
+    for (unsigned i=0;i<sizeof(types);i++) {
+        unsigned type=types[i];
+        packet[24]=type;
+        if (v6) md_network_raw6_observe(n,lo,addr,addr,protocol,64,packet+24,8);
+        else md_network_raw4_observe(n,lo,packet,sizeof(packet));
+        unsigned char data[512];
+        assert(recv(other,data,sizeof(data),MSG_DONTWAIT)>0);
+        ssize_t count=recv(fd,data,sizeof(data),MSG_DONTWAIT);
+        if (type==3) assert(count==-1 && errno==EAGAIN);
+        else assert(count>0);
+    }
+    close(fd); close(other);
+    md_fd_object_release(filtered); md_fd_object_release(observer);
+    md_identity_release(&root); md_network_namespace_release(n);
 }
 static void raw_bindings(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
@@ -667,6 +775,7 @@ void test_network_ipv6(void) {
     transport_policy();
     literals(); policy(); temporary_addresses(); raw_bindings();
     raw_device_options(AF_INET); raw_device_options(AF_INET6);
+    raw_icmp_filters(AF_INET); raw_icmp_filters(AF_INET6);
     raw_datagrams(AF_INET); raw_datagrams(AF_INET6);
     raw_reply(AF_INET); raw_reply(AF_INET6);
     for (unsigned tcp=0;tcp<2;++tcp) for (unsigned v6=0;v6<2;++v6) {

@@ -9,6 +9,7 @@
 #include "network_forward.h"
 #include "network_stack.h"
 #include <errno.h>
+#include <linux/icmp.h>
 #include <linux/if_ether.h>
 #include <linux/if.h>
 #include <netinet/ip.h>
@@ -32,6 +33,7 @@ void md_network_raw4_detach(struct md_network_raw4 *s) {
     struct md_network_raw4 **at=&s->space->raw4;
     while (*at && *at!=s) at=&(*at)->next;
     if (*at) *at=s->next;
+    md_error_enable(&s->errors,0);
 }
 int md_network_raw4_options(const struct md_network_raw4 *s) {
     return MD_NETWORK_PACKET_IPV4 | (s->info ? MD_NETWORK_PACKET_IPV4_INFO : 0)
@@ -48,6 +50,12 @@ static void observe(struct md_network_namespace *n,const struct md_network_inter
         if (s->protocol==IPPROTO_RAW || s->protocol!=h->protocol
                 || !md_network_device_matches(s->device,link)
                 || (s->local && s->local!=(uint32_t)h->daddr) || (s->connected && s->remote!=(uint32_t)h->saddr)) continue;
+        if (h->protocol==IPPROTO_ICMP && s->icmp_filter) {
+            size_t header=h->ihl*4;
+            if (header<sizeof(*h) || body->size<header+sizeof(struct icmphdr)) continue;
+            unsigned type=((const unsigned char *)body->data)[header];
+            if (type<32 && (s->icmp_filter & (1U<<type))) continue;
+        }
         if (!prepared) {
             struct md_ip_address source=md_ip_v4(h->saddr),destination=md_ip_v4(h->daddr);
             md_network_raw_envelope(&envelope,link->info.index,h->ttl,source,destination);
@@ -78,6 +86,8 @@ void md_network_raw4_receive(struct md_network_namespace *n,const struct md_netw
         if (md_network_forward_datagram(n,link->info.index,&packet,h.ttl,payload+8,bytes-8)) return;
     } else if (md_network_flow_packet_policy(n,link,&packet,1,size-header)) return;
     if (n->raw4) {
+        if (h.protocol==IPPROTO_ICMP && !checksum(payload,size-header))
+            md_network_icmp_error(n,link,md_ip_v4(h.saddr),md_ip_v4(h.daddr),payload,size-header,NULL,NULL);
         const struct md_packet_body body={.data=(const char *)frame+ETH_HLEN,.size=size};
         observe(n,link,&h,&body);
     }
@@ -121,7 +131,8 @@ static long send_packet(struct md_network_raw4 *s,const void *data,size_t size,c
     if (is_broadcast && !s->broadcast) return -EACCES;
     if (md_ip_multicast(destination)) return -EOPNOTSUPP;
     size_t header=s->header ? 0 : sizeof(struct iphdr);
-    if (size>65535-header || size+header>link->info.mtu) return -EMSGSIZE;
+    if (size>65535-header || size+header>link->info.mtu)
+        return md_error_mtu(&s->errors,destination,link->info.index,link->info.mtu);
     struct iphdr h={.version=4,.ihl=5,.ttl=(uint8_t)s->ttl,.tos=(uint8_t)s->tos,
         .protocol=(uint8_t)s->protocol,.saddr=s->local,.daddr=destination.v4};
     if (s->header) {
@@ -188,6 +199,11 @@ long md_network_raw4_call(struct md_network_raw4 *s,long nr,const unsigned long 
         memcpy(data,&address,sizeof(address)); return sizeof(address);
     }
     if (nr!=SYS_setsockopt && nr!=SYS_getsockopt) return -EOPNOTSUPP;
+    if (a[1]==IPPROTO_IP && a[2]==IP_RECVERR)
+        return md_error_option(&s->errors,AF_INET,nr==SYS_setsockopt,data,nr==SYS_setsockopt ? size : capacity);
+    if (a[1]==IPPROTO_RAW && a[2]==ICMP_FILTER && s->protocol==IPPROTO_ICMP)
+        return md_raw_option_bytes(&s->icmp_filter,sizeof(s->icmp_filter),nr==SYS_setsockopt,
+            data,nr==SYS_setsockopt ? size : capacity);
     int *option=NULL,boolean=1;
     if (a[1]==SOL_SOCKET) {
         if (a[2]==SO_BROADCAST) option=&s->broadcast;

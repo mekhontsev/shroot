@@ -31,6 +31,9 @@
 #include <sys/vfs.h>
 #include <sys/wait.h>
 #include <sys/time.h>
+#include <linux/errqueue.h>
+#include <netinet/ip6.h>
+#include <netinet/icmp6.h>
 #include <unistd.h>
 
 static void directory_handles(void) {
@@ -710,6 +713,54 @@ static void raw_device_binding(int family) {
     assert(!getsockopt(fd,SOL_SOCKET,SO_BINDTODEVICE,name,&size) && !size);
     close(copy); close(fd);
 }
+static void raw_error_queue(void) {
+    int fd=socket(AF_INET6,SOCK_RAW|SOCK_CLOEXEC|SOCK_NONBLOCK,IPPROTO_ICMPV6);
+    assert(fd>=0);
+    int copy=dup(fd),one=1,zero=0;
+    assert(copy>=0 && !setsockopt(copy,IPPROTO_IPV6,IPV6_RECVERR,&one,sizeof(one)));
+    struct sockaddr_in6 loop={.sin6_family=AF_INET6,.sin6_addr=IN6ADDR_LOOPBACK_INIT};
+    struct {
+        struct icmp6_hdr error;
+        struct ip6_hdr ip;
+        struct icmp6_hdr request;
+    } packet={.error={.icmp6_type=ICMP6_DST_UNREACH,.icmp6_code=ICMP6_DST_UNREACH_NOPORT},
+        .ip={.ip6_flow=htonl(6U<<28),.ip6_plen=htons(8),.ip6_nxt=IPPROTO_ICMPV6,
+             .ip6_src=loop.sin6_addr,.ip6_dst=loop.sin6_addr},
+        .request={.icmp6_type=ICMP6_ECHO_REQUEST,.icmp6_id=htons(123)}};
+    unsigned char body[sizeof(packet)];
+    struct iovec vec[2]={{body,3},{body+3,sizeof(body)-3}};
+    struct sockaddr_in6 peer={0};
+    union { struct cmsghdr align; unsigned char bytes[128]; } control;
+    struct msghdr msg={.msg_name=&peer,.msg_namelen=sizeof(peer),.msg_iov=vec,.msg_iovlen=2,
+        .msg_control=&control,.msg_controllen=sizeof(control)};
+    for (int pass=0;pass<3;++pass) {
+        assert(sendto(fd,&packet,sizeof(packet),0,(void *)&loop,sizeof(loop))==sizeof(packet));
+        if (pass==0) {
+            int error=0;
+            socklen_t len=sizeof(error);
+            assert(!getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&len) && error==ECONNREFUSED);
+            assert(recvmsg(copy,&msg,MSG_ERRQUEUE)==sizeof(packet.request));
+            assert(!memcmp(body,&packet.request,sizeof(packet.request)) && msg.msg_flags==MSG_ERRQUEUE);
+            assert(msg.msg_namelen==sizeof(peer) && IN6_IS_ADDR_LOOPBACK(&peer.sin6_addr));
+            struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
+            assert(h && h->cmsg_level==IPPROTO_IPV6 && h->cmsg_type==IPV6_RECVERR);
+            assert(h->cmsg_len==CMSG_LEN(sizeof(struct sock_extended_err)+sizeof(peer)));
+            struct sock_extended_err *ee=(void *)CMSG_DATA(h);
+            assert(ee->ee_errno==ECONNREFUSED && ee->ee_origin==SO_EE_ORIGIN_ICMP6);
+            assert(ee->ee_type==ICMP6_DST_UNREACH && ee->ee_code==ICMP6_DST_UNREACH_NOPORT);
+            const struct sockaddr_in6 *offender=(void *)(ee+1);
+            assert(offender->sin6_family==AF_INET6 && IN6_IS_ADDR_LOOPBACK(&offender->sin6_addr));
+        } else if (pass==1) {
+            msg.msg_controllen=0;
+            msg.msg_iovlen=1;
+            assert(recvmsg(fd,&msg,MSG_ERRQUEUE)==3);
+            assert(msg.msg_flags==(MSG_ERRQUEUE|MSG_TRUNC|MSG_CTRUNC));
+        } else assert(!setsockopt(fd,IPPROTO_IPV6,IPV6_RECVERR,&zero,sizeof(zero)));
+        assert(recvmsg(fd,&msg,MSG_ERRQUEUE)<0 && errno==EAGAIN);
+        assert(recv(copy,body,sizeof(body),0)==sizeof(packet) && body[0]==ICMP6_DST_UNREACH);
+    }
+    close(copy); close(fd);
+}
 static void network_argument_widths(int route) {
     const unsigned long high=1UL<<32;
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
@@ -914,6 +965,7 @@ static void offline_network(void) {
     assert(!cred->pid && !cred->uid && !cred->gid);
     loopback_query(route,0,1,NULL,0);
     close(route_copy); close(route);
+    raw_error_queue();
     int control=socket(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0); assert(control>=0);
     struct ifreq interface={0}; memcpy(interface.ifr_name,"lo",3);
     assert(!ioctl(control,SIOCGIFINDEX,&interface) && interface.ifr_ifindex==1);

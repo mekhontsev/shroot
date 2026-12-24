@@ -2,6 +2,7 @@
 #include "socket_abi.h"
 #include "iovec_abi.h"
 #include "network_packet.h"
+#include "network_error.h"
 #include "socket_calls.h"
 #include "guest_execution.h"
 #include "adapter_buffer.h"
@@ -48,7 +49,8 @@ static long address(const struct md_msghdr *m,void *length,int header,const stru
         : md_socket_address_output(m->msg_name,length,value,size);
 }
 static long control_item(struct md_msghdr *message,size_t *used,int level,int type,const void *data,size_t length) {
-    union { struct md_cmsghdr alignment; unsigned char bytes[MD_CMSG_SPACE(sizeof(struct in6_pktinfo))]; } packet={0};
+    union { struct md_cmsghdr alignment; unsigned char bytes[MD_CMSG_SPACE(sizeof(struct md_error_message))]; } packet={0};
+    if (length>sizeof(struct md_error_message)) return -EOVERFLOW;
     struct md_cmsghdr *h=&packet.alignment;
     size_t capacity=message->msg_control ? message->msg_controllen-*used : 0;
     size_t size=MD_CMSG_LEN(length),space=MD_CMSG_SPACE(length);
@@ -60,6 +62,57 @@ static long control_item(struct md_msghdr *message,size_t *used,int level,int ty
     long error=md_write_memory((char *)message->msg_control+*used,packet.bytes,h->cmsg_len);
     *used+=capacity<space ? capacity : space;
     return error;
+}
+static long message_result(void *address,const struct md_msghdr *message) {
+    long error=md_write_memory((char *)address+offsetof(struct md_msghdr,msg_controllen),
+        &message->msg_controllen,sizeof(message->msg_controllen));
+    if (!error) error=md_write_memory((char *)address+offsetof(struct md_msghdr,msg_flags),
+        &message->msg_flags,sizeof(message->msg_flags));
+    return error;
+}
+
+/* Error records belong to the open description, not to the carrier's data
+ * queue. Never issue a native receive that could consume an unrelated packet. */
+static long receive_error(long nr,const unsigned long *a,struct md_msghdr *m,const struct iovec *iov) {
+    long memory=md_adapter_buffer_take();
+    if (memory<0) return memory;
+    long result=md_guest_buffer_control(MD_BUFFER_NETWORK_CALL,0,0);
+    const struct md_network_request *request=(void *)memory;
+    struct md_error_record record;
+    size_t copied=0;
+    if (result>=0 && ((size_t)result<sizeof(record) || (size_t)result>sizeof(request->data))) result=-EPROTO;
+    if (result>=0) {
+        memcpy(&record,request->data,sizeof(record));
+        size_t available=(size_t)result-sizeof(record);
+        if (available>record.size) result=-EPROTO;
+        for (size_t i=0;result>=0 && i<m->msg_iovlen && copied<available;++i) {
+            size_t size=iov[i].iov_len;
+            if (size>available-copied) size=available-copied;
+            if (size) result=md_write_memory(iov[i].iov_base,request->data+sizeof(record)+copied,size);
+            copied+=size;
+        }
+    }
+    long released=md_adapter_buffer_release();
+    if (result<0 || released) return result<0 ? result : released;
+    int v6=record.destination.v6.sin6_family==AF_INET6;
+    socklen_t length=v6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in);
+    if (m->msg_name) {
+        long error=nr==SYS_recvmsg ? md_socket_address_result(m->msg_name,m->msg_namelen,
+            (char *)a[1]+offsetof(struct md_msghdr,msg_namelen),&record.destination,length)
+            : md_socket_address_output(m->msg_name,(void *)a[5],&record.destination,length);
+        if (error) return error;
+    }
+    if (nr==SYS_recvmsg) {
+        m->msg_flags=MSG_ERRQUEUE | (copied<record.size ? MSG_TRUNC : 0);
+        size_t used=0;
+        long error=control_item(m,&used,v6 ? IPPROTO_IPV6 : IPPROTO_IP,v6 ? IPV6_RECVERR : IP_RECVERR,
+            &record.message,offsetof(struct md_error_message,offender)+length);
+        if (error) return error;
+        m->msg_controllen=used;
+        error=message_result((void *)a[1],m);
+        if (error) return error;
+    }
+    return (long)copied;
 }
 long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_prefix prefix) {
     if (nr==SYS_recvmmsg) return -EOPNOTSUPP;
@@ -96,6 +149,11 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
     else vectors[1]=scalar;
     ssize_t total=error ? error : md_iov_size(vectors+1,(unsigned)original.msg_iovlen);
     if (total<0) error=total;
+    if (flags&MSG_ERRQUEUE) {
+        long result=error ? error : prefix==MD_PACKET_FULL ? receive_error(nr,a,&original,vectors+1) : -EAGAIN;
+        if (vectors!=local) RAW2(munmap,vectors,bytes);
+        return result;
+    }
     /* read/readv return before consulting an empty buffer's socket. recv*
      * still consumes a datagram (or reports its size with MSG_TRUNC). */
     if (!error && !total && (nr==SYS_read || nr==SYS_readv)) {
@@ -186,10 +244,7 @@ long md_network_packet_receive(long nr,const unsigned long *a,enum md_packet_pre
             }
         }
         original.msg_controllen=used;
-        if (!error) error=md_write_memory((char *)a[1]+offsetof(struct md_msghdr,msg_controllen),
-            &original.msg_controllen,sizeof(original.msg_controllen));
-        if (!error) error=md_write_memory((char *)a[1]+offsetof(struct md_msghdr,msg_flags),
-            &original.msg_flags,sizeof(original.msg_flags));
+        if (!error) error=message_result((void *)a[1],&original);
     }
     if (!(flags&MSG_TRUNC) && result>total) result=total;
     return error ? error : result;

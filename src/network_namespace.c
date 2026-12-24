@@ -421,8 +421,17 @@ static int bind_port(struct network_socket *s,uint32_t requested,pid_t pid) {
 static int ensure_port(struct network_socket *s,pid_t pid) {
     return s->listener.port ? 0 : bind_port(s,0,pid);
 }
+static struct md_error_queue *raw_errors(struct network_socket *s,int backend) {
+    return backend==AF_INET6 ? &s->raw6.errors : backend==AF_INET ? &s->raw4.errors : NULL;
+}
 /* The fabric lock guards both SO_ERROR and the equivalent receive-side take. */
-static int take_overflow(struct network_socket *s,int backend) {
+static int take_error(struct network_socket *s,int backend) {
+    struct md_error_queue *q=raw_errors(s,backend);
+    if (q && q->pending) {
+        int error=q->pending;
+        q->pending=0;
+        return error;
+    }
     int *pending;
     switch (backend) {
     case AF_NETLINK: pending=&s->listener.overflow; break;
@@ -513,7 +522,13 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
     }
     if (nr==SYS_read || nr==SYS_readv || nr==SYS_recvfrom || nr==SYS_recvmsg) {
         pthread_mutex_lock(&space->fabric->lock);
-        int result=-take_overflow(s,backend);
+        if ((nr==SYS_recvmsg && (a[2]&MSG_ERRQUEUE)) || (nr==SYS_recvfrom && (a[3]&MSG_ERRQUEUE))) {
+            struct md_error_queue *q=raw_errors(s,backend);
+            long result=q ? md_error_receive(q,data,capacity) : -EAGAIN;
+            pthread_mutex_unlock(&space->fabric->lock);
+            return result;
+        }
+        int result=-take_error(s,backend);
         if (!result) switch (backend) {
         case AF_INET: result=md_network_raw4_options(&s->raw4); break;
         case AF_INET6: result=md_network_raw6_options(&s->raw6); break;
@@ -666,7 +681,7 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
         case SO_PASSCRED: value=0; break;
         case SO_ERROR:
             pthread_mutex_lock(&space->fabric->lock);
-            value=take_overflow(s,backend);
+            value=take_error(s,backend);
             pthread_mutex_unlock(&space->fabric->lock); break;
         default: return -EOPNOTSUPP;
         }

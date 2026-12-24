@@ -1,5 +1,6 @@
 #include "network_stack_internal.h"
 #include "network_raw_observe.h"
+#include "network_error.h"
 #include "network_udp.h"
 #include "lwip/inet_chksum.h"
 #include "lwip/ip.h"
@@ -146,34 +147,19 @@ static int group_datagram(struct md_network_namespace *n,struct md_network_inter
     free(view.copy);
     return !error;
 }
-static void refused_connection(struct md_stack_interface *i,struct pbuf *p,unsigned header,unsigned protocol) {
-    if(protocol!=IPPROTO_ICMP && protocol!=IPPROTO_ICMPV6) return;
-    int v6=protocol==IPPROTO_ICMPV6;
-    unsigned char icmp[8],ip[40],tcp[8];
-    if(pbuf_copy_partial(p,icmp,8,(u16_t)header)!=8 || icmp[0]!=(v6 ? 1 : 3)) return;
-    struct md_network_rejection rejection={.type=v6 ? MD_REJECT_ICMP6 : MD_REJECT_ICMP4,.code=icmp[1]};
-    if(!md_network_reject_valid(rejection.type,rejection.code)) return;
-    unsigned offset=header+8,minimum=v6 ? 40 : 20;
-    if(pbuf_copy_partial(p,ip,(u16_t)minimum,(u16_t)offset)!=minimum || ip[0]>>4!=(v6 ? 6 : 4)) return;
-    struct md_filter_packet tuple={.source=md_ip_load(v6 ? AF_INET6 : AF_INET,ip+(v6 ? 8 : 12)),
-        .destination=md_ip_load(v6 ? AF_INET6 : AF_INET,ip+(v6 ? 24 : 16))};
-    if(!md_ip_equal(tuple.source,md_stack_address(ip_current_dest_addr()))) return;
-    unsigned next=ip[v6 ? 6 : 9],length=v6 ? 40 : (ip[0]&15)*4;
-    if(length<minimum || (!v6 && ((ip[6]&0x1f) || ip[7]))) return;
-    offset+=length;
-    /* Quoted IPv6 extension chains are bounded by the received packet. */
-    while(v6 && (next==IPPROTO_HOPOPTS || next==IPPROTO_ROUTING || next==IPPROTO_DSTOPTS || next==IPPROTO_FRAGMENT)) {
-        unsigned char extension[8];
-        if(pbuf_copy_partial(p,extension,8,(u16_t)offset)!=8) return;
-        if(next==IPPROTO_FRAGMENT && (extension[2] || (extension[3]&0xf8))) return;
-        length=next==IPPROTO_FRAGMENT ? 8 : ((unsigned)extension[1]+1)*8;
-        if(length>p->tot_len-offset) return;
-        offset+=length; next=extension[0];
-    }
-    if(next!=IPPROTO_TCP || offset>p->tot_len || pbuf_copy_partial(p,tcp,8,(u16_t)offset)!=8) return;
-    memcpy(&tuple.source_port,tcp,2); memcpy(&tuple.destination_port,tcp+2,2);
-    uint32_t sequence; memcpy(&sequence,tcp+4,4);
-    md_stack_channel_refused(i,&tuple,ntohl(sequence),md_network_reject_error(rejection));
+static void icmp_errors(struct md_stack_interface *i,struct md_network_interface *link,
+        struct pbuf *p,unsigned header,unsigned protocol) {
+    if ((protocol!=IPPROTO_ICMP && protocol!=IPPROTO_ICMPV6) || p->tot_len-header<8) return;
+    unsigned type=pbuf_get_at(p,(u16_t)header);
+    if (protocol==IPPROTO_ICMPV6 ? type>=128 : (type!=3 && type!=11 && type!=12)) return;
+    struct md_stack_view view;
+    if (md_stack_packet_view(p,header,p->tot_len-header,&view)) return;
+    struct md_filter_packet tuple;
+    uint32_t sequence;
+    int error=md_network_icmp_error(i->owner->space,link,md_stack_address(ip_current_src_addr()),
+        md_stack_address(ip_current_dest_addr()),view.data,p->tot_len-header,&tuple,&sequence);
+    free(view.copy);
+    if (error) md_stack_channel_refused(i,&tuple,sequence,error);
 }
 int md_stack_packet_input(struct pbuf *p,struct netif *netif,unsigned protocol) {
     struct md_stack_interface *i=netif->state;
@@ -228,7 +214,7 @@ int md_stack_packet_input(struct pbuf *p,struct netif *netif,unsigned protocol) 
      * entire remaining pbuf, so trim UDP padding only on this handoff. */
     if(protocol==IPPROTO_UDP && header+8+t.payload<p->tot_len)
         pbuf_realloc(p,(u16_t)(header+8+t.payload));
-    refused_connection(i,p,header,protocol);
+    icmp_errors(i,link,p,header,protocol);
     /* Guest routing daemons see these through raw sockets. Do not let lwIP
      * create a second, unreported route/MTU configuration from the same RA. */
     if(protocol==IPPROTO_ICMPV6) {

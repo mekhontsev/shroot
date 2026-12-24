@@ -27,6 +27,7 @@ void md_network_raw6_detach(struct md_network_raw6 *s) {
     struct md_network_raw6 **at=&s->space->raw6;
     while (*at && *at!=s) at=&(*at)->next;
     if (*at) *at=s->next;
+    md_error_enable(&s->errors,0);
     md_network_multicast_destroy(&s->multicast);
 }
 int md_network_raw6_options(const struct md_network_raw6 *s) {
@@ -102,6 +103,8 @@ void md_network_raw6_receive(struct md_network_namespace *n,struct md_network_in
     } else if (checksum(&h,data,size) || packet_policy(n,link,&h,data,size,1)) return;
     md_network_raw6_observe(n,link,source,destination,h.ip6_nxt,h.ip6_hlim,data,size);
     if (h.ip6_nxt!=IPPROTO_ICMPV6) return;
+    if (data[0]<128 && n->raw6)
+        md_network_icmp_error(n,link,source,destination,data,size,NULL,NULL);
     if (data[0]==ICMP6_ECHO_REQUEST && !data[1] && local && !md_ip_unspecified(source)) {
         reply(n,link,ether,&h,ICMP6_ECHO_REPLY,data,size,destination);
     } else if (data[0]==ND_NEIGHBOR_SOLICIT && !data[1] && h.ip6_hlim==255 && size>=24) {
@@ -224,7 +227,8 @@ static long send_packet(struct md_network_raw6 *s,const void *data,size_t size,c
             || (use_group && !md_network_device_matches(s->multicast.output,link))) return -ENODEV;
     if (!(link->info.flags&IFF_UP)) return -ENETDOWN;
     if (link->ipv6.disabled) return -EADDRNOTAVAIL;
-    if (size+sizeof(struct ip6_hdr)>link->info.mtu || size+sizeof(struct ip6_hdr)>link->ipv6.mtu) return -EMSGSIZE;
+    unsigned mtu=link->info.mtu<link->ipv6.mtu ? link->info.mtu : link->ipv6.mtu;
+    if (size+sizeof(struct ip6_hdr)>mtu) return md_error_mtu(&s->errors,destination,link->info.index,mtu);
     struct md_ip_address source=ip(IN6_IS_ADDR_UNSPECIFIED(&options.info.ipi6_addr) ? &s->local : &options.info.ipi6_addr);
     if (md_ip_unspecified(source)) source=multicast ? md_network_interface_source(link,destination)
         : md_network_route_source(s->space,link,&route,destination);
@@ -308,16 +312,17 @@ long md_network_raw6_call(struct md_network_raw6 *s,long nr,const unsigned long 
     }
     int set=nr==SYS_setsockopt;
     if (!set && nr!=SYS_getsockopt) return -EOPNOTSUPP;
+    if (a[1]==IPPROTO_IPV6 && a[2]==IPV6_RECVERR)
+        return md_error_option(&s->errors,AF_INET6,set,data,set ? size : capacity);
     if (a[1]==IPPROTO_ICMPV6 && a[2]==ICMP6_FILTER) {
         if (s->protocol!=IPPROTO_ICMPV6) return -ENOPROTOOPT;
-        if (set) { if (size<sizeof(s->filter)) return -EINVAL; memcpy(&s->filter,data,sizeof(s->filter)); return 0; }
-        if (capacity<sizeof(s->filter)) return -EINVAL;
-        memcpy(data,&s->filter,sizeof(s->filter)); return sizeof(s->filter);
+        return md_raw_option_bytes(&s->filter,sizeof(s->filter),set,data,set ? size : capacity);
     }
-    if (a[1]==IPPROTO_IPV6 && a[2]==IPV6_CHECKSUM) {
-        if (!set) { if (capacity<sizeof(int)) return -EINVAL; memcpy(data,&s->checksum,sizeof(int)); return sizeof(int); }
+    if ((a[1]==IPPROTO_IPV6 || a[1]==IPPROTO_RAW) && a[2]==IPV6_CHECKSUM) {
+        if (!set) return md_raw_option_bytes(&s->checksum,sizeof(s->checksum),0,data,capacity);
+        /* RFC 3542 restricts ICMPv6 writes at SOL_IPV6, not Linux SOL_RAW. */
+        if (size<sizeof(int) || (a[1]==IPPROTO_IPV6 && s->protocol==IPPROTO_ICMPV6)) return -EINVAL;
         int value;
-        if (s->protocol==IPPROTO_ICMPV6 || size<sizeof(value)) return -EINVAL;
         memcpy(&value,data,sizeof(value));
         if (value>=0 && (value&1)) return -EINVAL;
         s->checksum=value<0 ? -1 : value; return 0;

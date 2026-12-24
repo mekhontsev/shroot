@@ -476,7 +476,9 @@ local echo, scope, interface membership, traffic class and ancillary metadata. I
 Android raw sockets. Userspace networkd can process advertisements and install
 SLAAC addresses/routes. This is not a kernel RA client: unsupported `accept_ra`
 modes and unimplemented controls still fail explicitly.
-It also supports raw UDPv6, including `IPV6_CHECKSUM`, on that fabric.
+It also supports raw UDPv6 on that fabric. `SOL_RAW` and `SOL_IPV6` expose
+the same `IPV6_CHECKSUM` offset. As on Linux, ICMPv6 defaults to offset 2
+and only `SOL_RAW` permits changing it.
 `network_raw4` provides raw IPv4 transport, `IP_HDRINCL`, checksums, source
 selection and broadcast permission. Raw UDP and ordinary UDP share endpoint
 lookup, live filtering and retained reverse NAT; replies reach both ordinary
@@ -827,6 +829,15 @@ quotes can complete a pending packet-side TCP connection, including its existing
 readiness and `SO_ERROR` path. Tuple and SYN-sequence checks reject unrelated
 errors. Responses exclude multicast/broadcast, unspecified sources, corrupt
 packets and ICMP errors, with a per-namespace limit of 32 refusals per second.
+
+Managed raw IP sockets support `IP_RECVERR` and `IPV6_RECVERR`. ICMP errors
+are matched by the quoted packet, address bindings and interface, independently
+of ordinary receive filters. `recvmsg(MSG_ERRQUEUE)` returns the quoted data,
+destination and extended error with the reporting address. Local MTU failures
+report the link MTU and an unspecified offender. Duplicated descriptors share
+the bounded queue (256 KiB including metadata). Reading `SO_ERROR` clears
+the pending errno, not the queue. Disabling the option discards the queue.
+The queue does not independently wake a native poll or epoll waiter.
 
 The scope is logical socket admission and managed packet transport, not host
 ICMP injection. UID 2000 cannot send arbitrary host ICMP errors to external

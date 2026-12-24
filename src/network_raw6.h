@@ -3,6 +3,7 @@
 #include "network_namespace.h"
 #include "network_multicast.h"
 #include "network_raw_observe.h"
+#include "network_error.h"
 #include <netinet/icmp6.h>
 struct md_network_namespace;
 struct md_network_interface;
@@ -15,6 +16,7 @@ struct md_network_raw6 {
     struct icmp6_filter filter;
     struct in6_addr local, remote;
     int peer, bound, connected, overflow, protocol, checksum, broadcast;
+    struct md_error_queue errors;
     int unicast_hops, receive_hops, receive_info, traffic_class;
     struct md_network_device device, local_scope, remote_scope;
 };
