@@ -3,11 +3,13 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -163,11 +165,82 @@ static void cancellation(shroot_store *store) {
     puts("PASS launch registry: route operands cannot override the program or cwd");
     puts("PASS owner FDs: caller flags retained, guest isolation, whole-tree custody and cancellation release");
 }
+static void catalog_lifetime(shroot_context *context,const char *archive,const char *base) {
+    char path[PATH_MAX],backup[PATH_MAX],lock[PATH_MAX];
+    assert(snprintf(path,sizeof(path),"%s/library",base)<(int)sizeof(path));
+    assert(snprintf(backup,sizeof(backup),"%s/named.tar.zst",base)<(int)sizeof(backup));
+    assert(snprintf(lock,sizeof(lock),"%s/library.lock",path)<(int)sizeof(lock));
+    shroot_library *lib;
+    assert(!shroot_library_open(context,path,&lib));
+    shroot_job *job,*other;
+    struct shroot_install_options install={.kind=SHROOT_SOURCE_ROOTFS,.source=archive,.name="a"};
+    assert(!shroot_environment_install(lib,&install,NULL,&job)); success(job);
+    install.name="b";
+    assert(!shroot_environment_install(lib,&install,NULL,&job)); success(job);
+
+    /* Hold the same catalog write lock as a download, for the whole test
+     * interval rather than relying on scheduling two short-lived launches. */
+    int catalog=open(lock,O_RDWR|O_CLOEXEC); assert(catalog>=0);
+    struct flock exclusive={.l_type=F_WRLCK,.l_whence=SEEK_SET};
+    assert(!fcntl(catalog,F_SETLK,&exclusive));
+    const char *argv[]={"/bin/client-guest","exit42",NULL};
+    struct shroot_launch_options launch={.arguments=argv,.cwd="/",.kind=SHROOT_RUN};
+    assert(!shroot_environment_launch(lib,"a",&launch,NULL,&job));
+    launch.kind=SHROOT_EXEC;
+    assert(!shroot_environment_launch(lib,"b",&launch,NULL,&other));
+    struct shroot_result first=wait_job(job,"named run"), second=wait_job(other,"named exec");
+    assert(!first.error && first.exit_code==42 && !second.error && second.exit_code==42);
+    launch.kind=SHROOT_LOGIN;
+    assert(!shroot_environment_launch(lib,"a",&launch,NULL,&job));
+    first=wait_job(job,"named login");
+    assert(!first.error && first.exit_code==42);
+    assert(!shroot_environment_resolver(lib,"a","nameserver 192.0.2.1\n",1,NULL,&job)); success(job);
+    assert(!shroot_environment_backup(lib,"b",backup,NULL,&job)); success(job);
+    assert(!shroot_environment_remove(lib,"a",NULL,&job));
+    assert(wait_job(job,"catalog mutation").error==-EBUSY);
+    close(catalog);
+
+    int pipefd[2]; assert(!pipe2(pipefd,O_CLOEXEC));
+    struct shroot_io io={-1,pipefd[1],-1,NULL};
+    assert(!shroot_environment_path(lib,"a",&io,&job)); close(pipefd[1]);
+    FILE *stream=fdopen(pipefd[0],"r"); assert(stream);
+    char selected[PATH_MAX+1];
+    assert(fgets(selected,sizeof(selected),stream) && strchr(selected,'\n'));
+    *strchr(selected,'\n')=0;
+    fclose(stream); success(job);
+    shroot_store *previous;
+    assert(!shroot_store_open(context,selected,&previous));
+    int live=open(selected,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(live>=0 && !flock(live,LOCK_SH|LOCK_NB));
+    assert(!shroot_environment_resolver(lib,"a","test",1,NULL,&job));
+    assert(wait_job(job,"live resolver").error==-EBUSY);
+    char unused[PATH_MAX];
+    assert(snprintf(unused,sizeof(unused),"%s/unpublished",base)<(int)sizeof(unused));
+    assert(!shroot_environment_backup(lib,"a",unused,NULL,&job));
+    assert(wait_job(job,"live backup").error==-EBUSY);
+    assert(!shroot_relocate_library(context,path,unused,NULL,&job));
+    assert(wait_job(job,"live relocation").error==-EBUSY);
+    assert(access(unused,F_OK)<0 && errno==ENOENT);
+    assert(!shroot_environment_remove(lib,"a",NULL,&job));
+    assert(wait_job(job,"live removal").error==-EBUSY);
+    close(live);
+    assert(!shroot_environment_remove(lib,"a",NULL,&job)); success(job);
+    assert(!shroot_environment_restore(lib,backup,"a",NULL,&job)); success(job);
+    /* Admission of a previously resolved path must not find the replacement. */
+    assert(!shroot_launch(previous,&launch,NULL,&job));
+    assert(wait_job(job,"retired store").error==-ENOENT);
+    shroot_store_close(previous);
+    assert(!shroot_environment_launch(lib,"a",&launch,NULL,&job));
+    assert(wait_job(job,"replacement").exit_code==42);
+    shroot_library_close(lib);
+    puts("PASS catalog writers coexist with named store operations; store leases and replacement stay independent");
+}
 int main(int argc, char **argv) {
     assert(argc == 4);
     shroot_context *context = NULL;
     assert(!shroot_context_open(argv[1], &context));
     failed_output(context);
+    catalog_lifetime(context,argv[2],argv[3]);
     char image[4096], first[4096], second[4096], restored[4096], backup[4096];
     assert(snprintf(image, sizeof(image), "%s/image ' literal", argv[3]) < (int)sizeof(image));
     assert(snprintf(first, sizeof(first), "%s/first", argv[3]) < (int)sizeof(first));

@@ -370,16 +370,20 @@ int md_library_command(mode_t caller_mask, int argc, char **argv) {
         if (argc!=4) return -EINVAL;
         options.source=argv[2]; options.name=argv[3];
     }
-    if (!strcmp(operation,"init") && argc!=2) return -EINVAL;
+    int init=!strcmp(operation,"init"),prune=!strcmp(operation,"prune"),remove=!strcmp(operation,"remove");
+    if (init && argc!=2) return -EINVAL;
     struct md_library lib;
     int path_only=!strcmp(operation,"path"), resolve=path_only || !strcmp(operation,"resolve");
-    int locked=strcmp(operation,"list") && !resolve;
-    r=open_library(argv[0],install_command || restore || !strcmp(operation,"init"),locked,&lib);
+    /* Serialize catalog writers, not users of an already published record.
+     * Selection reads one atomic record; the store lease arbitrates admission.
+     * A removed store can disappear, but its UUID is never reassigned. */
+    int create=init || install_command || restore;
+    r=open_library(argv[0],create,create || remove || prune,&lib);
     if (r) fprintf(stderr,"shroot: library %s: %s\n",argv[0],strerror(-r));
-    if (!r && argc==2 && !strcmp(operation,"init")) { }
+    if (!r && init) { }
     else if (!r && (install_command || restore)) r=install(&lib,&options,restore);
     else if (!r && argc==2 && !strcmp(operation,"list")) r=list(&lib);
-    else if (!r && argc==2 && !strcmp(operation,"prune")) r=md_library_prune(&lib);
+    else if (!r && argc==2 && prune) r=md_library_prune(&lib);
     else if (!r && argc>=3) {
         struct md_environment item;
         r=md_library_read(&lib,argv[2],&item);
@@ -390,13 +394,11 @@ int md_library_command(mode_t caller_mask, int argc, char **argv) {
             if (fd<0) r=-errno;
             else { close(fd); r=path_only ? (puts(store)<0 ? -EIO : 0) : output_record(&lib,&item); }
         }
-        else if (!r && argc==3 && !strcmp(operation,"remove")) r=remove_environment(&lib,&item);
+        else if (!r && argc==3 && remove) r=remove_environment(&lib,&item);
         else if (!r && argc==4 && !strcmp(operation,"backup")) r=md_image_backup(store,argv[3]);
         else if (!r && (argc==4 || (argc==5 && !strcmp(argv[4],"--replace"))) && !strcmp(operation,"resolver"))
             r=md_image_resolver(store,argv[3],argc==5);
         else if (!r && (!strcmp(operation,"run") || !strcmp(operation,"exec") || !strcmp(operation,"login"))) {
-            /* Resolve once under the catalog lock; native runtime admission
-             * owns subsequent store lifetime, without a second name lookup. */
             argv[2]=store;
             enum md_image_command kind = !strcmp(operation,"run") ? MD_IMAGE_RUN :
                 !strcmp(operation,"exec") ? MD_IMAGE_EXEC : MD_IMAGE_LOGIN;

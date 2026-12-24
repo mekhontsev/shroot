@@ -240,9 +240,10 @@ Android's system resolver; this does not change guest execution helpers.
 ## Lifetime And Recovery
 
 Catalog mutations take a nonblocking POSIX lock, shared with library relocation.
-Concurrent mutation reports busy. Listing and resolution can read committed
-records during installation. Store use and removal retain the native lifetime
-leases; a running environment prevents removal. Launch resolves a name to its
+Concurrent mutation reports busy. Listing, resolution, launch, backup and
+resolver updates can use published records even during installation. Backup
+and resolver updates require exclusive use of the selected store, not the
+whole catalog. A running environment prevents removal. Launch resolves a name to its
 immutable storage key once. Runtime admission may fail if the selected store
 becomes unavailable before its own lease is acquired; it never switches to a
 replacement environment of the same name.
