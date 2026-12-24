@@ -48,8 +48,8 @@ def main():
                                   ('fs_dispatch', suite.base + '/dispatch')):
             if entry_only and name not in ('service', 'cooperative_guest'):
                 continue
-            suite.upload(args.build / ('libshroot_guest_' + name + '.so'), destination)
-            suite.chmod('700', destination)
+            suite.stage_binary(args.build / ('libshroot_guest_' + name + '.so'), destination,
+                               guest_only=name == 'cooperative_guest')
         if not entry_only:
             suite.command([suite.base + '/mapping-reader'], timeout=10)
             suite.command([suite.base + '/task-memory'], timeout=10)

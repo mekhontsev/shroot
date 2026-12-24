@@ -66,12 +66,13 @@ print('PASS foreign x86-64 ELF through packaged QEMU, fixed interpreter and orig
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True)
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--name', default='alpine')
     parser.add_argument('--store', help='Existing store accessible to the selected executor; required for local runs')
     parser.add_argument('--systemd', action='store_true')
     parser.add_argument('--qemu', type=Path, help='x86-64 ELF fixture, built from fixtures/binfmt-x86_64.S; requires guest qemu-x86_64')
     args = parser.parse_args()
-    suite = Suite(args.build, args.build)
+    suite = Suite(args.output or args.build, args.build)
     target = '/tmp/md-binfmt-' + suite.report['id']
     try:
         info = suite.installed_environment(args.name, args.store)
@@ -101,7 +102,7 @@ def main():
                         target + '/foreign-elf'), timeout=100)
         suite.report['passed'] = True
     finally:
-        suite.finish()
+        suite.finish_scratch()
 
 
 if __name__ == '__main__':

@@ -31,6 +31,10 @@ child stacks/TLS, signal dispositions and delivery, selected PIDs, cgroup
 placement and pidfds. The C fixture reports completed phases and progress during
 the repeated signal case. Launchers own the overall watchdog; the fixture does
 not insert a separate alarm or alter its workload for nesting depth.
+If the isolated native fork/wait probe cannot use clone3, both guest modes
+must still agree. An ENOSYS result requires a real fork/wait fallback in
+each mode and reports the full ABI as unavailable (exit 77), not passed.
+A guest SIGSYS, a later control failure or loss of a working ABI is an error.
 
 ## Thread Identity And Owner Death
 
@@ -130,7 +134,10 @@ and `--kernel-profile linux-5.15` select independent admission checks.
 The epoll fixture also runs mixed/native readiness, signal masks, shared-table races and denied
 retirement through guest strace. Cold-admission cases add a first virtual interest
 to an already-blocked finite or infinite epoll wait, including protected callers
-and epoll_pwait2. Native-ready cases cover one-shot consumption, invalid output
+and epoll_pwait2. The file-waiter stress case interleaves 16 rounds each of
+open, mmap, metadata and IPC in one launch. The external deadlock watchdog
+budgets all four series together; individual readiness deadlines stay fixed.
+Native-ready cases cover one-shot consumption, invalid output
 pointers and argument-sensitive application filters. `--base` selects the same
 cases without lazy entry. `test_debugger_runtime.py` also accepts
 `--machine-entry`; `--case strace-detach-socket` verifies that detaching does not

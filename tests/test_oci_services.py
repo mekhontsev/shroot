@@ -225,12 +225,12 @@ class Suite(FixtureWatchdog):
             self.finish()
             raise
 
-    def stage_file(self, source, target, *, expected=None):
+    def stage_file(self, source, target, *, expected=None, guest_only=False):
         with source.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         if expected is not None and digest != expected:
             raise ValueError(f'Unexpected SHA-256 for {source}: {digest}; expected {expected}')
-        receipt = self.upload(source, target)
+        receipt = self.upload(source, target, guest_only=guest_only)
         # LocalExecutor hashes the destination after copying. Remote upload
         # receipts need not describe the bytes readable by the executor.
         actual = (receipt['sha256'] if self.executor.mode == 'local' else
@@ -238,8 +238,8 @@ class Suite(FixtureWatchdog):
         assert actual == digest, (target, actual, digest)
         return digest
 
-    def stage_binary(self, source, target, mode='700'):
-        digest = self.stage_file(source, target)
+    def stage_binary(self, source, target, mode='700', *, guest_only=False):
+        digest = self.stage_file(source, target, guest_only=guest_only)
         self.chmod(mode, target)
         return digest
 
@@ -398,11 +398,11 @@ class Suite(FixtureWatchdog):
     def record_entry(self, output):
         record_machine_entry(self.report.get('machineEntry'), output)
 
-    def finish_scratch(self):
-        """Release one-shot staging only. A failed transport may still have live users."""
+    def finish_scratch(self, *, completed=False):
+        """Release owned staging after a confirmed outcome, never on transport uncertainty."""
         try:
             if self.executor.mode != 'local':
-                if self.report['passed']:
+                if self.report['passed'] or completed:
                     if self.base != self.executor.root:
                         raise ValueError('Staging directory does not belong to this executor')
                     self.command(['rm', '-rf', '--', self.base], quiet=True)

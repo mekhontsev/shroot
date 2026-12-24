@@ -428,7 +428,7 @@ static void signal_wait(int ep) {
     assert(!sigprocmask(SIG_SETMASK,&saved,NULL));
     puts("PASS mixed epoll: atomic signal mask, EINTR and restoration");
 }
-static void interrupted_poll_clone(int fd) {
+static void interrupted_poll_clone(int fd,int ep) {
     sigset_t blocked,saved,after;
     sigemptyset(&blocked); sigaddset(&blocked,SIGUSR1);
     assert(!sigprocmask(SIG_BLOCK,&blocked,&saved));
@@ -442,10 +442,20 @@ static void interrupted_poll_clone(int fd) {
     assert(!sigprocmask(SIG_SETMASK,NULL,&after) && sigismember(&after,SIGUSR1)==1);
     assert(!sigprocmask(SIG_SETMASK,&saved,NULL));
     struct clone_args args={.exit_signal=SIGCHLD};
-    pid_t child=syscall(SYS_clone3,&args,sizeof(args)); assert(child>=0);
+    pid_t child=syscall(SYS_clone3,&args,sizeof(args));
+    int fallback=child<0;
+    if (fallback) {
+        /* When the host traps clone3, fork alone would not exercise the
+         * prepared buffer. A mixed epoll wait needs that same buffer. */
+        assert(errno==ENOSYS);
+        struct epoll_event event;
+        assert(epoll_wait(ep,&event,1,0)==0);
+        child=fork(); assert(child>=0);
+    }
     if (!child) _exit(0);
     int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
-    puts("PASS interrupted poll: signal mask, buffer retirement and following clone3");
+    printf("PASS interrupted poll: signal mask, buffer retirement and following %s\n",
+        fallback ? "epoll and fork" : "clone3");
 }
 static void signal_ready(int ep) {
     sigset_t blocked,saved,after;
@@ -786,7 +796,7 @@ static void mixed(int filtered,int shared) {
     signal_ready(ep);
     signal_descriptor(ep);
     native_wait_signals();
-    interrupted_poll_clone(fd);
+    interrupted_poll_clone(fd,ep);
     if (shared) {
         byte_write(holder_pipe[1]);
         assert(waitpid(holder,&status,0)==holder && WIFEXITED(status) && !WEXITSTATUS(status));

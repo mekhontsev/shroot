@@ -97,7 +97,7 @@ def main():
         suite.command(['mkdir', binaries])
         for fixture in sorted({item[1] for item in selected}):
             binary = 'libshroot_guest_' + fixture + '.so'
-            suite.stage_binary(args.build / binary, binaries + '/' + binary, mode='755')
+            suite.stage_binary(args.build / binary, binaries + '/' + binary, mode='755', guest_only=True)
         directories = nullcontext() if args.scratch else suite.guest_directories(
             suite.guest(store, '--user', '0:0'), mount, quiet=True)
         with directories:

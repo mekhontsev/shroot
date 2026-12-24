@@ -21,6 +21,8 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
     from kernel_profile import KernelProfile
     from test_oci_services import Server, Suite
     import test_cooperative_libc
+    import test_clone3
+    import test_epoll_runtime
     from build_svc_glibc import stock_inputs
     import build_prepared
     import test_debugger_runtime
@@ -45,6 +47,29 @@ with patch.object(sys, 'path', [str(lab), *sys.path]):
 
 
 class GuestFixtureTest(unittest.TestCase):
+    def test_epoll_file_waiters_need_their_own_completion_within_the_outer_watchdog(self):
+        mode = 'admission-file-waiters'
+        complete = 'PASS mixed epoll: cold admission progresses with queued open, mmap, metadata and IPC peers'
+        for output in ('PASS mixed epoll: concurrent cold admission drains earlier readiness turns', complete):
+            suite = Mock(base='/work', report={'id': 'probe', 'passed': False})
+            suite.guest.return_value = ['guest']
+            suite.guest_directories.return_value = unittest.mock.MagicMock()
+            suite.command.return_value = output
+            args = ['epoll', '--build', 'build', '--store', 'store', '--mode', mode]
+            with patch.object(sys, 'argv', args), patch.object(test_epoll_runtime, 'Suite', return_value=suite):
+                if output == complete:
+                    test_epoll_runtime.main()
+                else:
+                    with self.assertRaisesRegex(AssertionError, mode):
+                        test_epoll_runtime.main()
+            self.assertEqual(suite.report['passed'], output == complete)
+            command = suite.command.call_args_list[0]
+            argv, = command.args
+            deadline = int(argv[argv.index('--deadline-seconds') + 1])
+            self.assertEqual(deadline, 4 * test_epoll_runtime.launch_contract('mixed')[0])
+            self.assertGreater(command.kwargs['timeout'], deadline)
+            suite.finish.assert_called_once()
+
     def test_x11_smoke_owns_only_its_mountpoint_on_failure(self):
         for conflict in (False, True):
             with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as work:
@@ -913,7 +938,7 @@ class GuestFixtureTest(unittest.TestCase):
         source = Path(__file__)
         with self.assertRaisesRegex(AssertionError, 'wrong'):
             suite.stage_binary(source, '/fixture/test')
-        suite.executor.upload.assert_called_once_with(source, '/fixture/test')
+        suite.executor.upload.assert_called_once_with(source, '/fixture/test', guest_only=False)
         suite.executor.chmod.assert_not_called()
 
     def test_pinned_input_rejected_before_upload(self):
@@ -950,6 +975,21 @@ class GuestFixtureTest(unittest.TestCase):
             self.assertFalse(suite.report['passed'])
             suite.finish_scratch()
             suite.command.assert_not_called()
+
+    def test_completed_preflight_can_release_scratch_without_a_pass(self):
+        for completed in (True, False):
+            suite = self.suite('app')
+            suite.finish, suite.command = Mock(), Mock()
+            suite.report['passed'] = False
+            suite.base = suite.executor.root = '/test/scratch'
+            suite.finish_scratch(completed=completed)
+            self.assertFalse(suite.report['passed'])
+            if completed:
+                suite.command.assert_called_once_with(['rm', '-rf', '--', suite.base], quiet=True)
+                self.assertTrue(suite.report['workspaceRemoved'])
+            else:
+                suite.command.assert_not_called()
+                self.assertEqual(suite.base, suite.report['workspaceRetained'])
 
     def test_command_requires_the_expected_exit(self):
         suite = self.suite(code=19)
@@ -1026,6 +1066,18 @@ class GuestFixtureTest(unittest.TestCase):
         for code in (1, 124, 134, 139):
             with self.subTest(code=code), self.assertRaises(AssertionError):
                 self.suite(code=code).native_capability('/fixture/test', 'openat2')
+
+    def test_clone3_block_requires_an_independent_native_denial_and_guest_fallback(self):
+        fallback = dict(exitCode=77, output='PASS clone3 unavailable: ENOSYS and fork/wait\n')
+        full = dict(exitCode=0, output='PASS clone3 fork, TIDs, pidfd, protected callers and namespace lifecycle\n')
+        self.assertFalse(test_clone3.guest_abi(fallback, False))
+        with self.assertRaises(AssertionError):
+            test_clone3.guest_abi(fallback, True)
+        for native in (True, False):
+            self.assertTrue(test_clone3.guest_abi(full, native))
+            for code in (0, 77, 159, 134, 124):
+                with self.subTest(native=native, code=code), self.assertRaises(AssertionError):
+                    test_clone3.guest_abi(dict(exitCode=code, output=''), native)
 
     def test_probe_watchdog_belongs_to_the_observer(self):
         for timeout in (30, None):

@@ -8,9 +8,18 @@ from test_oci_services import Suite, add_machine_entry_argument
 MODES = ('exclusive', 'exclusive-filtered', 'mixed', 'filtered', 'shared', 'shared-filtered', 'concurrent-admission', 'admission-file-waiters', 'cold-admission', 'native-ready', 'native-capacity', 'close-filtered', 'retire-filtered',
          'poll-sandbox', 'poll-sandbox-protected', 'wait-fence', 'pidfd-exit')
 
+def launch_contract(mode):
+    # Keep the four 16-round stress series interleaved in one supervisor.
+    # Only the outer watchdog accounts for their combined work.
+    if mode == 'admission-file-waiters':
+        return 4 * 20, 'PASS mixed epoll: cold admission progresses with queued open, mmap, metadata and IPC peers'
+    return 20, 'PASS poll sandbox' if mode.startswith('poll-sandbox') else 'PASS mixed epoll'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, required=True)
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--store', required=True)
     parser.add_argument('--repetitions', type=int, default=1)
     parser.add_argument('--trace', action='store_true', help='Exercise guest strace across readiness and signals')
@@ -21,7 +30,7 @@ def main():
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error('--repetitions must be positive')
-    suite = Suite(args.build, args.build, machine_entry=args.machine_entry)
+    suite = Suite(args.output or args.build, args.build, machine_entry=args.machine_entry)
     target = '/md-epoll-' + suite.report['id']
     prefix = suite.guest(args.store, '--user', '0:0')
     if args.diagnostics:
@@ -33,22 +42,24 @@ def main():
             for repetition in range(args.repetitions):
                 for mode in args.mode or MODES:
                     command = [target + '/readiness', '--' + mode]
+                    deadline, marker = launch_contract(mode)
                     trace = f'trace-{repetition}-{mode}.log'
                     if args.trace:
                         command = ['/usr/bin/strace', '-f', '-qq', '-o', target + '/' + trace] + command
                     try:
-                        output = suite.command(prefix + ['--statistics', '--bind', suite.base, target, '--deadline-seconds', '20',
-                                                         '--'] + command, timeout=35, expected=0)
+                        output = suite.command(prefix + ['--statistics', '--bind', suite.base, target,
+                                                         '--deadline-seconds', str(deadline), '--'] + command,
+                                               timeout=deadline + 15, expected=0)
                     finally:
                         if args.trace:
                             path = suite.base + '/' + trace
                             found = suite.command([suite.executor.shell, '-c',
                                                    '[ ! -f "$1" ] || printf %s "$1"', 'fixture', path], quiet=True)
                             if found:
-                                artifact = args.build / ('epoll-' + suite.report['id'] + '-' + trace)
+                                artifact = suite.output.parent / ('epoll-' + suite.report['id'] + '-' + trace)
                                 suite.download(path, artifact)
                                 suite.report.setdefault('traces', []).append(str(artifact))
-                    assert ('PASS poll sandbox' if mode.startswith('poll-sandbox') else 'PASS mixed epoll') in output
+                    assert marker in output, mode
                     if mode in ('mixed', 'filtered', 'shared', 'shared-filtered') and args.machine_entry is not False and not args.trace:
                         stops = re.search(r'MD_EXECUTION_STOP reason=wait calls=(\d+)', output)
                         assert not stops or int(stops[1]) < 128, output

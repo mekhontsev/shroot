@@ -548,7 +548,7 @@ int main(int argc,char **argv) {
     sigemptyset(&block); sigaddset(&block,SIGUSR2);
     assert(!sigprocmask(SIG_BLOCK,&block,&previous));
     assert(!syscall(SYS_rt_sigprocmask,SIG_SETMASK,NULL,&expected_mask,sizeof(expected_mask)));
-    int probe=argc==2 && !strcmp(argv[1],"--probe");
+    int probe=argc==2 && !strcmp(argv[1],"--probe-clone3");
     int native=argc==2 && !strcmp(argv[1],"--native");
     struct clone_args args={.exit_signal=SIGCHLD};
     long child=syscall(SYS_clone3,&args,sizeof(args));
@@ -556,7 +556,14 @@ int main(int argc,char **argv) {
     if (child<0) {
         int error=errno;
         printf("clone3: errno=%d (%s)\n",error,strerror(error));
-        return probe ? 0 : 1;
+        if (error!=ENOSYS || native) return 1;
+        if (!probe) {
+            pid_t fallback=fork(); assert(fallback>=0);
+            if (!fallback) _exit(0);
+            reaped(fallback);
+            puts("PASS clone3 unavailable: ENOSYS and fork/wait");
+        }
+        return 77;
     }
     reaped((pid_t)child);
     if (probe) { puts("PASS clone3 fork/wait"); return 0; }
