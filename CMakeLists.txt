@@ -283,7 +283,7 @@ set(supervisor_owners
     ${src}/supervisor_fs.c ${src}/supervisor_proc.c
     ${src}/supervisor_notifications.c ${src}/supervisor_io.c
     ${src}/supervisor_debug.c ${src}/supervisor_robust.c ${src}/supervisor_image.c)
-target_sources(supervisor PRIVATE ${supervisor_owners})
+target_sources(supervisor PRIVATE ${supervisor_owners} ${src}/launch_activity.c)
 target_sources(bootstrap PRIVATE ${src}/network_calls.c ${src}/network_packet.c)
 target_sources(supervisor PRIVATE ${capsules})
 target_sources(supervisor PRIVATE ${src}/task_wait.c ${src}/task_inbox.c ${src}/pending.c)
@@ -320,7 +320,7 @@ target_compile_options(shroot-image-http PRIVATE -std=c17 -O2 -Wall -Wextra -Wer
 target_compile_definitions(shroot-image-http PRIVATE SHROOT_VERSION="${SHROOT_VERSION}")
 target_link_libraries(shroot-image-http PRIVATE CURL::libcurl_static guest-sha256)
 guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/client_worker.c ${src}/arguments.c ${src}/process_owner.c ${src}/image_io.c ${src}/image_json.c ${src}/launch_registry.c ${src}/image_launches.c ${src}/image_applications.c ${src}/image_files.c
-    ${src}/image_presentation.c ${src}/image_tar_reader.c ${src}/image_host_archive.c
+    ${src}/image_presentation.c ${src}/image_tar_reader.c ${src}/image_host_archive.c ${src}/launch_observer.c
     ${src}/image_import.c ${src}/image_library.c ${src}/image_library_gc.c ${src}/image_registry.c ${src}/image_oci.c ${src}/image_oci_archive.c ${src}/image_layer.c ${src}/image_pool.c ${src}/image_backup.c ${src}/image_maintenance.c ${src}/image_relocate.c
     ${src}/image_acl.c ${src}/image_publish.c ${src}/image_launch.c ${src}/image_prepare.c ${src}/image_export.c ${src}/guest_accounts.c ${src}/socket_routes.c ${inodes}
     ${namespace_engine} ${mounts} ${src}/image_catalogue.c ${src}/elf_admission.c ${identity} ${src}/proc_paths.c
@@ -636,7 +636,7 @@ if(SHROOT_BUILD_TESTS)
         ${src}/namespace_broker.c ${src}/entry_wakeup.c ${src}/notification_result.c ${src}/watch_broker.c ${src}/fd_install.c
         ${src}/interception_buffers.c ${src}/fs_buffer_service.c ${src}/file_open_job.c ${src}/task_wait.c ${src}/file_snapshot.c ${src}/command_image.c ${src}/exec_prepare.c
         ${src}/fs_worker.c ${src}/fs_service.c ${src}/ipc_peer_service.c ${src}/ipc_peer.c ${src}/ipc_origins.c)
-    target_sources(fs_dispatch PRIVATE ${capsules})
+    target_sources(fs_dispatch PRIVATE ${capsules} ${src}/launch_activity.c)
     target_sources(fs_dispatch PRIVATE ${src}/control_epoll.c)
     target_sources(fs_dispatch PRIVATE ${device_sessions})
     target_sources(fs_dispatch PRIVATE ${src}/network_resolver.c ${src}/host_identity.c)
@@ -689,7 +689,8 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(test_render_guest PRIVATE -UNDEBUG)
     target_compile_options(test_elf PRIVATE -iquote ${src} -UNDEBUG)
     target_compile_definitions(test_elf PRIVATE MD_NO_START MD_USE_LIBC)
-    guest_executable(test_launch_registry tests/test_launch_registry.c ${src}/launch_registry.c)
+    guest_executable(test_launch_registry tests/test_launch_registry.c ${src}/launch_registry.c
+        ${src}/launch_activity.c ${src}/launch_observer.c ${src}/entry_wakeup.c ${src}/process_signals.c)
     guest_executable(test_native_mounts tests/test_native_mounts.c ${src}/native_mounts.c)
     target_compile_options(test_native_mounts PRIVATE -iquote ${src} -UNDEBUG)
     target_link_options(test_native_mounts PRIVATE -Wl,--wrap=open -Wl,--wrap=lseek -Wl,--wrap=fdopen -Wl,--wrap=poll)

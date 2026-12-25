@@ -144,6 +144,7 @@ static int submit(const struct cli_context *cli, int argc, char **argv, shroot_j
     if (argc == 3 && !strcmp(name, "create")) r = shroot_clone(store, argv[2], NULL, out);
     else if (argc == 3 && !strcmp(name, "backup")) r = shroot_backup(store, argv[2], NULL, out);
     else if (argc == 3 && !strcmp(name, "stop")) r = shroot_stop(store, argv[2], NULL, out);
+    else if (argc == 3 && !strcmp(name, "observe")) r = shroot_observe(store, argv[2], NULL, out);
     else if (argc >= 5 && !strcmp(name, "files")) {
         struct md_file_query query;
         r = md_file_query_parse(&query, argv[2], argv[3], argc - 4, argv + 4);
@@ -238,7 +239,7 @@ static int probe_runtime(const char *directory) {
 static void usage(void) {
     puts("Usage: shroot [--library DIR] [--runtime DIR] [--parent-pid PID] COMMAND [ARGS]\n"
         "\nEnvironment library:\n"
-        "  --print-library | init | list | prune | resolve NAME | path NAME | remove NAME\n"
+        "  --print-library | init | list [--launches] | prune | resolve NAME | path NAME | remove NAME\n"
         "  install SOURCE [--rootfs|--oci|--proot-distro] --name NAME [--resolver CONTENTS | --replace-resolver CONTENTS]\n"
         "      [--sha256 HEX] (required for HTTPS rootfs) [--ca-file FILE] [--ca-directory DIRECTORY]\n"
         "  backup NAME ARCHIVE | restore ARCHIVE --name NAME\n"
@@ -250,7 +251,8 @@ static void usage(void) {
         "      [--reference TAG] [--layers DIR] [--blobs DIR]\n"
         "  create IMAGE NEW_INSTANCE | restore ARCHIVE NEW_INSTANCE\n"
         "  inspect STORE | os-info STORE | prepare STORE | maintain STORE | remove STORE\n"
-        "  backup STORE NEW_ARCHIVE | sources STORE | launches STORE | stop STORE ID\n"
+        "  backup STORE NEW_ARCHIVE | sources STORE | launches STORE\n"
+        "  observe STORE ID | stop STORE ID\n"
         "  resolver STORE CONTENTS [--replace] | relative-sources STORE\n"
         "  applications STORE | application-roots STORE | export-tree STORE GUEST_PATH HOST_DEST\n"
         "  files STORE read|list BYTE_LIMIT PATH... [--next PATH...]\n"

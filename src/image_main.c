@@ -11,6 +11,7 @@
 #include "image_prepare.h"
 #include "image_export.h"
 #include "launch_registry.h"
+#include "launch_observer.h"
 #include "image_files.h"
 #include "image_presentation.h"
 #include "inode_internal.h"
@@ -86,6 +87,7 @@ static int execute(int argc, char **argv) {
     else if (argc == 3 && !strcmp(argv[1], "inspect")) r = md_image_inspect(argv[2]);
     else if (argc == 3 && !strcmp(argv[1], "recover-staging")) r = md_image_publish_recover(argv[2]);
     else if (argc == 3 && !strcmp(argv[1], "launches")) r = md_image_launches(argv[2]);
+    else if (argc == 4 && !strcmp(argv[1], "observe")) r = md_launch_observe(argv[2], argv[3], STDOUT_FILENO);
     else if (argc == 4 && !strcmp(argv[1], "stop")) r = md_launch_stop(argv[2], argv[3]);
     else if (argc == 3 && !strcmp(argv[1], "applications")) r = md_image_applications(argv[2], 0);
     else if (argc == 3 && !strcmp(argv[1], "application-roots")) r = md_image_applications(argv[2], 1);

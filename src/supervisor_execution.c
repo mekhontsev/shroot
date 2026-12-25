@@ -13,6 +13,7 @@
 #include "elf_admission.h"
 #include "entry_route.h"
 #include "event_wait.h"
+#include "launch_activity.h"
 #include "fd_client.h"
 #include "fd_object.h"
 #include "fd_origins.h"
@@ -265,8 +266,9 @@ int machine_observe(struct thread *t,uintptr_t pc,long number) {
      * eligibility. The common entry checks arguments, policy and ownership on
      * every call; original-context operations retain their Base owners. */
     const struct md_private_memory_access *access=md_memory_private_access(t->memory);
-    unsigned sites=diagnostics ? registry->count : 0, misses=diagnostics ? registry->deferred_count : 0;
+    unsigned sites=registry->count, misses=diagnostics ? registry->deferred_count : 0;
     int published=md_svc_registry_direct(registry,t->pid,access ? access->memory : -1,pc-4,number);
+    if (registry->count>sites && md_activity_enabled()) md_activity_record(ACT_PATCH,t->pid,registry->count-sites);
     if (diagnostics) {
         if (registry->count>sites)
             SUPERVISOR_TRACE("PROBE machine-entry pid=%d svc=%#lx nr=%ld publication=%s\n",
@@ -2141,6 +2143,7 @@ void execution_seccomp_event(struct thread *t,pid_t pid,int status,const struct 
         if (!tracee_request(t,PTRACE_GET_SYSCALL_INFO,(void *)sizeof(info),&info,"seccomp-call")) return;
         if (info.op==PTRACE_SYSCALL_INFO_SECCOMP) {
             cookie=info.seccomp.ret_data; observed=&info;
+            md_activity_event(ACT_TRACE,pid);
             if (info.seccomp.nr==SYS_epoll_pwait2) readiness_pwait2_admitted();
             if (t->seccomp.trace.stage!=GUEST_TRACE_EXECUTION
                     && t->seccomp.trace.stage!=GUEST_TRACE_ADMISSION && memory_observed(t,&info)) return;

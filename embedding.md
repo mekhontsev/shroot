@@ -381,6 +381,47 @@ Never treat a saved numeric PID as cancellation authority. Cancellation can
 interrupt an import; existing staging recovery remains responsible for an
 unpublished partial store. No new persisted format is introduced.
 
+### Observing a launch
+
+`shroot list --launches` (`shroot_library_list_launches()`) adds
+`activeLaunches` to each catalog entry. The number counts owners validated
+by the same registry as `shroot launches STORE`. A failed observation is
+`null`, not a partial count. Each store is sampled independently. Plain
+`shroot list` keeps its original fields and does not scan launch registries.
+
+`shroot_launches()` reports `activity: 1` for a live owner that supports
+observation. Pass its full launch ID to `shroot_observe()` or use
+`shroot observe STORE ID`. Read stdout as JSON lines, not as one document.
+There is one observer per launch. Cancel the observation job to disconnect;
+it neither owns the guest nor requests cancellation of the launch.
+
+Version 1 frames contain a monotonic timestamp `us`, live tasks `live`,
+tasks created `tasks` and image transitions `images`. The remaining counters
+advance during observation. Use differences between frames of the same
+attachment, starting with the first frame as a baseline:
+
+| Key | Event |
+| --- | --- |
+| `trace` | Seccomp trace stop decoded by ptrace |
+| `notify` | Notification received by the namespace broker |
+| `channel`, `reply` | Shared-channel requests admitted for processing (including control messages), and replies published |
+| `files`, `fileUs` | Completed broker file execution or continuation steps, and their aggregate elapsed microseconds |
+| `svc` | New entries published in the lazy site registry |
+
+`tid` holds a last observed task ID per lane in the order trace, notify,
+channel, reply, files, svc. Treat a lane without a count change as inactive.
+Counters are sampled independently, not an atomic trace or a sum of distinct
+syscalls. Direct operations outside these owners are not counted. Each
+supervisor describes its own work only.
+
+The observer pins the registered owner using the same validation as stop,
+listens on a launch-specific abstract Unix socket and sends a SIGURG wake
+through the pidfd. The supervisor reserves the wake after guest fork and
+checks peer PID and UID, as does the observer. The observer requests a frame
+about every 100 ms. The supervisor never waits for the reader. There is no
+observer socket, timer, per-event clock read or counter update while detached.
+The stream excludes addresses, paths, arguments and guest data.
+
 A frontend using the CLI can pass `--parent-pid PID` to bind its command to the
 spawning thread's lifetime. The CLI verifies its actual parent before submitting
 work and forwards parent death through ordinary job cancellation. Use a stable

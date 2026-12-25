@@ -28,7 +28,7 @@ static void reaped(pid_t child) {
 }
 static struct md_launch_registration registration(const char *path) {
     struct md_launch_registration r;
-    assert(!md_launch_register(&r,path,"/fixture","/",0)); return r;
+    assert(!md_launch_register(&r,path,"/fixture","/",0, MD_LAUNCH_BASIC)); return r;
 }
 static int accept_peer(int listener) {
     ready(listener);

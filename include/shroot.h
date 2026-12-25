@@ -108,6 +108,8 @@ int shroot_remove(shroot_store *, const struct shroot_io *, shroot_job **);
 int shroot_sources(shroot_store *, const struct shroot_io *, shroot_job **);
 int shroot_relative_sources(shroot_store *, const struct shroot_io *, shroot_job **);
 int shroot_launches(shroot_store *, const struct shroot_io *, shroot_job **);
+/* Stream numeric activity snapshots as JSON lines. Cancelling this job only detaches the observer. */
+int shroot_observe(shroot_store *, const char *launch_id, const struct shroot_io *, shroot_job **);
 int shroot_stop(shroot_store *, const char *launch_id, const struct shroot_io *, shroot_job **);
 int shroot_applications(shroot_store *, const struct shroot_io *, shroot_job **);
 /* Offline os-release metadata: optional prettyName, versionId and logo name. */
@@ -147,6 +149,8 @@ struct shroot_install_options {
 };
 int shroot_library_initialize(shroot_library *, const struct shroot_io *, shroot_job **);
 int shroot_library_list(shroot_library *, const struct shroot_io *, shroot_job **);
+/* Add activeLaunches to each record: a live owner count or null if unavailable. */
+int shroot_library_list_launches(shroot_library *, const struct shroot_io *, shroot_job **);
 int shroot_library_prune(shroot_library *, const struct shroot_io *, shroot_job **);
 int shroot_environment_resolve(shroot_library *, const char *name, const struct shroot_io *, shroot_job **);
 int shroot_environment_path(shroot_library *, const char *name, const struct shroot_io *, shroot_job **);

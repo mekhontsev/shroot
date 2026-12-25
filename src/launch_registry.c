@@ -37,7 +37,7 @@ static int directory(const char *store, int create) {
     close(root); return r ? r : fd;
 }
 int md_launch_register(struct md_launch_registration *owner, const char *store,
-        const char *program, const char *cwd, uint32_t guest_uid) {
+        const char *program, const char *cwd, uint32_t guest_uid, unsigned version) {
     owner->directory = owner->record = -1;
     if (strlen(program) >= 4096 || strlen(cwd) >= 4096) return -ENAMETOOLONG;
     int fd = directory(store, 1);
@@ -51,7 +51,7 @@ int md_launch_register(struct md_launch_registration *owner, const char *store,
     owner->record = openat(fd, temporary, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     r = retain(&owner->record);
     if (!r && flock(owner->record, LOCK_EX | LOCK_NB)) r = -errno;
-    struct md_launch_info info = {.version=1, .executor_uid=getuid(), .guest_uid=guest_uid,
+    struct md_launch_info info = {.version=version, .executor_uid=getuid(), .guest_uid=guest_uid,
         .pid=getpid(), .descriptor=owner->record};
     strcpy(info.program, program); strcpy(info.cwd, cwd);
     const char *label = getenv("SHROOT_GUEST_LABEL");
@@ -91,7 +91,8 @@ static int acquire(int dir, const char *id, struct md_launch_info *info) {
         r = -ESRCH;
     } else if (!r && errno != EWOULDBLOCK) r = -errno;
     if (!r && (record.st_size != sizeof(*info) || pread(fd, info, sizeof(*info), 0) != sizeof(*info))) r = -EIO;
-    if (!r && (info->version != 1 || info->executor_uid != getuid() || info->pid <= 0 || info->descriptor < 3
+    if (!r && ((info->version != MD_LAUNCH_BASIC && info->version != MD_LAUNCH_OBSERVABLE)
+            || info->executor_uid != getuid() || info->pid <= 0 || info->descriptor < 3
             || !memchr(info->program, 0, sizeof(info->program)) || !memchr(info->cwd, 0, sizeof(info->cwd))
             || !memchr(info->label, 0, sizeof(info->label)))) r = -EIO;
     int process = -1;
@@ -134,13 +135,27 @@ int md_launch_list(const char *store, md_launch_visitor visit, void *context) {
     }
     closedir(dir); return r;
 }
-int md_launch_stop(const char *store, const char *id) {
+static int count_launch(const char *id, const struct md_launch_info *info, void *context) {
+    (void)id; (void)info;
+    ++*(int *)context;
+    return 0;
+}
+int md_launch_count(const char *store) {
+    int live = 0;
+    int r = md_launch_list(store, count_launch, &live);
+    return r ? r : live;
+}
+int md_launch_open(const char *store, const char *id, struct md_launch_info *info) {
     if (!md_hex_id(id)) return -EINVAL;
     int dir = directory(store, 0);
     if (dir < 0) return dir;
-    struct md_launch_info info;
-    int process = acquire(dir, id, &info);
+    int process = acquire(dir, id, info);
     close(dir);
+    return process;
+}
+int md_launch_stop(const char *store, const char *id) {
+    struct md_launch_info info;
+    int process = md_launch_open(store, id, &info);
     if (process < 0) return process;
     int r = syscall(SYS_pidfd_send_signal, process, SIGTERM, NULL, 0) ? -errno : 0;
     close(process); return r;

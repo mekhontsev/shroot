@@ -1436,14 +1436,14 @@ static void direct_wake_transport(void) {
             /* EVENT_WAIT: the exact native endpoint receives queued caller
              * hints; bounded failure catches coalescing or lost delivery. */
             assert(poll(&ready,1,5000)==1);
-            int callers[32],count=md_entry_wakeup_read(fd,callers,32);
+            int callers[32],count=md_entry_wakeup_read(fd,callers,32,NULL);
             assert(count>0);
             for (int i=0;i<count;++i) assert(callers[i]==(int)++received);
         }
         int status;
         assert(waitpid(sender,&status,0)==sender && WIFEXITED(status) && !WEXITSTATUS(status));
         int caller;
-        assert(!md_entry_wakeup_read(fd,&caller,1));
+        assert(!md_entry_wakeup_read(fd,&caller,1,NULL));
         assert(md_entry_wakeup_send(INT_MAX,owner)==-ESRCH);
         struct rlimit previous,empty;
         assert(!getrlimit(RLIMIT_SIGPENDING,&previous));
@@ -1452,7 +1452,7 @@ static void direct_wake_transport(void) {
         assert(md_entry_wakeup_send(owner,owner)==-EAGAIN);
         assert(!setrlimit(RLIMIT_SIGPENDING,&previous));
         assert(!md_entry_wakeup_send(owner,owner));
-        assert(md_entry_wakeup_read(fd,&caller,1)==1 && caller==owner);
+        assert(md_entry_wakeup_read(fd,&caller,1,NULL)==1 && caller==owner);
         assert(!close(fd)); _exit(0);
     }
     int status;

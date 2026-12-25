@@ -10,8 +10,8 @@ struct md_process_signals {
 };
 long md_process_signals_open(struct md_process_signals *);
 long md_process_signals_restore(const struct md_process_signals *);
-/* Reserve one signal until process exit, rolling back a failed reservation. */
-int md_process_signal_reserve(int number);
+/* Reserve supervisor wake signals until exit, rolling back a failed reservation. */
+int md_process_signal_reserve(const int *numbers, unsigned count);
 struct signalfd_siginfo;
 /* One nonblocking batch. Remaining records keep the descriptor readable. */
 int md_process_signal_batch(int fd,struct signalfd_siginfo *records,unsigned capacity);

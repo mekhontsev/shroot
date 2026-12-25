@@ -46,11 +46,12 @@ long md_process_signals_open(struct md_process_signals *state) {
 long md_process_signals_restore(const struct md_process_signals *state) {
     return restore(watched,WATCH_COUNT,state->previous,&state->previous_mask);
 }
-int md_process_signal_reserve(int number) {
-    if (number<1 || number>64) return -EINVAL;
-    struct md_kernel_action saved;
+int md_process_signal_reserve(const int *numbers, unsigned count) {
+    if (!count || count>WATCH_COUNT) return -EINVAL;
+    for (unsigned i=0;i<count;++i) if (numbers[i]<1 || numbers[i]>64) return -EINVAL;
+    struct md_kernel_action saved[WATCH_COUNT];
     uint64_t previous;
-    return (int)watch(&number,1,&saved,&previous);
+    return (int)watch(numbers,count,saved,&previous);
 }
 int md_process_signal_batch(int fd,struct signalfd_siginfo *records,unsigned capacity) {
     if (!capacity) return -EINVAL;

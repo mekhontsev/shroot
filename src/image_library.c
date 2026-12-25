@@ -12,6 +12,7 @@
 #include "image_maintenance.h"
 #include "image_prepare.h"
 #include "image_launch.h"
+#include "launch_registry.h"
 #include "inode_store.h"
 #include "storage_paths.h"
 #include "storage_database.h"
@@ -179,26 +180,37 @@ static int output_record(struct md_library *lib, const struct md_environment *it
     if (!r && puts(json)==EOF) r=-EIO;
     free(json); return r;
 }
+struct listing { sqlite3_stmt *insert; int launches; };
 static int collect_record(struct md_library *lib,const struct md_environment *item,void *opaque) {
-    sqlite3_stmt *q=opaque;
+    const struct listing *listing=opaque;
+    sqlite3_stmt *q=listing->insert;
     char path[PATH_MAX];
     int r=md_library_path(lib,"instances",item->key,path);
     if (!r) r=bind_record(q,item,path);
+    if (!r && listing->launches) {
+        int count=md_launch_count(path);
+        /* Failed observations leave the parameter NULL; the environment is still usable. */
+        if (count>=0) r=md_database_result(sqlite3_bind_int(q,6,count));
+    }
     if (!r) r=md_database_result(sqlite3_step(q));
     sqlite3_reset(q); sqlite3_clear_bindings(q);
     return r;
 }
-static int list(struct md_library *lib) {
+static int list(struct md_library *lib,int launches) {
     int r=md_database_result(sqlite3_exec(lib->json,
-        "CREATE TABLE records(name TEXT PRIMARY KEY,id,store,image,source) WITHOUT ROWID",NULL,NULL,NULL));
+        "CREATE TABLE records(name TEXT PRIMARY KEY,id,store,image,source,active) WITHOUT ROWID",NULL,NULL,NULL));
     sqlite3_stmt *q=NULL;
     if (!r) r=md_database_result(sqlite3_prepare_v2(lib->json,
-        "INSERT INTO records VALUES(?1,?2,?3,?4,?5)",-1,&q,NULL));
-    if (!r) r=md_library_records(lib,collect_record,q);
+        "INSERT INTO records VALUES(?1,?2,?3,?4,?5,?6)",-1,&q,NULL));
+    struct listing listing={q,launches};
+    if (!r) r=md_library_records(lib,collect_record,&listing);
     sqlite3_finalize(q); q=NULL;
-    if (!r) r=md_database_result(sqlite3_prepare_v2(lib->json,
+    const char *sql=launches ?
+        "SELECT json_group_array(json_object('name',name,'id',id,'store',store,'image',image,'source',source,"
+        "'activeLaunches',active)) FROM (SELECT * FROM records ORDER BY name)" :
         "SELECT json_group_array(json_object('name',name,'id',id,'store',store,'image',image,'source',source)) "
-        "FROM (SELECT * FROM records ORDER BY name)",-1,&q,NULL));
+        "FROM (SELECT * FROM records ORDER BY name)";
+    if (!r) r=md_database_result(sqlite3_prepare_v2(lib->json,sql,-1,&q,NULL));
     if (!r && sqlite3_step(q)!=SQLITE_ROW) r=-EIO;
     if (!r) {
         const char *text=(const char *)sqlite3_column_text(q,0);
@@ -382,7 +394,10 @@ int md_library_command(mode_t caller_mask, int argc, char **argv) {
     if (r) fprintf(stderr,"shroot: library %s: %s\n",argv[0],strerror(-r));
     if (!r && init) { }
     else if (!r && (install_command || restore)) r=install(&lib,&options,restore);
-    else if (!r && argc==2 && !strcmp(operation,"list")) r=list(&lib);
+    else if (!r && !strcmp(operation,"list")) {
+        if (argc==2 || (argc==3 && !strcmp(argv[2],"--launches"))) r=list(&lib,argc==3);
+        else r=-EINVAL;
+    }
     else if (!r && argc==2 && prune) r=md_library_prune(&lib);
     else if (!r && argc>=3) {
         struct md_environment item;

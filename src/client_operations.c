@@ -41,6 +41,7 @@ STORE_OPERATION(shroot_os_info, "os-info")
 STORE_ARGUMENT(shroot_clone, "create")
 STORE_ARGUMENT(shroot_backup, "backup")
 STORE_ARGUMENT(shroot_stop, "stop")
+STORE_ARGUMENT(shroot_observe, "observe")
 #undef STORE_ARGUMENT
 int shroot_query_files(shroot_store *store,enum shroot_file_query op,unsigned limit,
         const struct shroot_file_group *groups,size_t count,const struct shroot_io *io,shroot_job **out) {
@@ -219,6 +220,9 @@ LIBRARY_OPERATION(shroot_library_initialize,"init")
 LIBRARY_OPERATION(shroot_library_list,"list")
 LIBRARY_OPERATION(shroot_library_prune,"prune")
 #undef LIBRARY_OPERATION
+int shroot_library_list_launches(shroot_library *lib,const struct shroot_io *io,shroot_job **out) {
+    return library_command(lib,"list","--launches",NULL,io,out);
+}
 #define ENVIRONMENT_OPERATION(function,operation) \
     int function(shroot_library *lib,const char *name,const struct shroot_io *io,shroot_job **out) { \
         if (!name || !*name) { if (out) *out=NULL; return -EINVAL; } \

@@ -101,7 +101,8 @@ int cli_library_submit(const struct cli_context *cli, const char *selected, int 
     if (!cli_named_command(argc, argv)) return -EINVAL;
     const char *op = argv[0];
     int install = !strcmp(op, "install"), init = argc == 1 && !strcmp(op, "init");
-    int restore = argc == 4 && !strcmp(op, "restore"), list = argc == 1 && !strcmp(op, "list");
+    int launches = argc == 2 && !strcmp(argv[1],"--launches");
+    int restore = argc == 4 && !strcmp(op, "restore"), list = (argc == 1 || launches) && !strcmp(op, "list");
     struct shroot_install_options options = {0};
     int r = install ? install_options(argc, argv, &options) : 0;
     if (r) return r;
@@ -118,7 +119,7 @@ int cli_library_submit(const struct cli_context *cli, const char *selected, int 
     shroot_library *library = NULL;
     if ((r = shroot_library_open(cli->runtime, selected, &library))) return r;
     if (init) r = shroot_library_initialize(library, NULL, job);
-    else if (list) r = shroot_library_list(library, NULL, job);
+    else if (list) r = launches ? shroot_library_list_launches(library, NULL, job) : shroot_library_list(library, NULL, job);
     else if (install) r = shroot_environment_install(library, &options, NULL, job);
     else if (restore) r = shroot_environment_restore(library, argv[1], argv[3], NULL, job);
     else if (argc == 1 && !strcmp(op, "prune")) r = shroot_library_prune(library, NULL, job);

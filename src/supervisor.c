@@ -10,6 +10,7 @@
 #include "event_signal.h"
 #include "event_wait.h"
 #include "entry_wakeup.h"
+#include "launch_activity.h"
 #include "fd_exchange.h"
 #include "fd_native_pin.h"
 #include "fd_object.h"
@@ -120,6 +121,7 @@ int result;
 static int signal_fd=-1;
 int shm_residency_fd=-1;
 static int entry_wake_fd=-1;
+static int activity_fd=-1;
 int listener = -1;
 static struct {
     int socket, peer, pending;
@@ -273,6 +275,7 @@ void cleanup(void) {
     ipc_events=-1;
     if (socket_events>=0) close(socket_events);
     socket_events=-1;
+    md_activity_detach(&activity_fd);
     md_launch_unregister(&registration);
     md_task_quiesce_destroy(memory_barrier); memory_barrier=NULL;
     md_task_quiesce_destroy(task_action_barrier); task_action_barrier=NULL;
@@ -497,10 +500,10 @@ static void drain(void) {
 
 enum {
     SOURCE_SIGNAL, SOURCE_LISTENER, SOURCE_FS, SOURCE_FD, SOURCE_IPC,
-    SOURCE_SOCKET, SOURCE_CANCEL, SOURCE_ENTRY, EVENT_SOURCES
+    SOURCE_SOCKET, SOURCE_CANCEL, SOURCE_ENTRY, SOURCE_ACTIVITY, EVENT_SOURCES
 };
 
-static void event_sources(struct pollfd events[EVENT_SOURCES]) {
+static unsigned event_sources(struct pollfd events[EVENT_SOURCES]) {
     const struct pollfd current[EVENT_SOURCES] = {
         [SOURCE_SIGNAL]={signal_fd,POLLIN,0},
         [SOURCE_LISTENER]={broker ? -1 : listener,POLLIN,0},
@@ -509,17 +512,23 @@ static void event_sources(struct pollfd events[EVENT_SOURCES]) {
         [SOURCE_IPC]={ipc_events,POLLIN,0},
         [SOURCE_SOCKET]={socket_events,POLLIN,0},
         [SOURCE_CANCEL]={cancellation_timer,POLLIN,0},
-        [SOURCE_ENTRY]={entry_wake_fd,POLLIN,0}
+        [SOURCE_ENTRY]={entry_wake_fd,POLLIN,0},
+        [SOURCE_ACTIVITY]={activity_fd,POLLIN,0}
     };
     memcpy(events,current,sizeof(current));
+    return activity_fd<0 ? SOURCE_ACTIVITY : EVENT_SOURCES;
 }
 
 static void progress_events(const struct pollfd *events) {
     if (events[SOURCE_SIGNAL].revents) drain();
+    if (events[SOURCE_ACTIVITY].revents && events[SOURCE_ACTIVITY].fd==activity_fd)
+        md_activity_sample(&activity_fd,live,total,images);
     if (events[SOURCE_ENTRY].revents) {
-        int callers[32];
-        int count=md_entry_wakeup_read(entry_wake_fd,callers,32); CHECK(count>=0);
+        int callers[32], observer=0;
+        int count=md_entry_wakeup_read(entry_wake_fd,callers,32,&observer); CHECK(count>=0);
         for (int i=0;i<count;++i) md_broker_entry_wake(broker,callers[i]);
+        if (observer>0 && activity_fd<0 && registration.record>=0)
+            activity_fd=md_activity_attach(registration.id,observer);
     }
     if (events[SOURCE_CANCEL].revents) cancellation_expired();
     if (events[SOURCE_FS].revents) { CHECK(!md_fs_worker_dispatch(filesystem)); adapter_progress(); }
@@ -654,9 +663,9 @@ static pid_t wait_event(int *status, struct rusage *usage) {
          * shared event wait, which also replenishes this event-count budget. */
         if (!progress_budget) {
             if (wait_timers && wait_timers->timer.deadline<=md_event_now()) wait_timer_expire(wait_timers);
-            event_sources(events);
+            unsigned sources=event_sources(events);
             if (statistics) ++statistics->event_polls;
-            long ready = md_event_poll(events, EVENT_SOURCES);
+            long ready = md_event_poll(events, sources);
             CHECK(ready >= 0);
             if (ready) progress_events(events);
             progress_budget=PROGRESS_BATCH;
@@ -723,10 +732,10 @@ static pid_t wait_event(int *status, struct rusage *usage) {
         int64_t bound=wait_bound<memory_bound ? wait_bound : memory_bound;
         /* Dispatch may retire a source, notably bootstrap's listener on HUP.
          * A readiness snapshot cannot outlive its callbacks' descriptor owners. */
-        event_sources(events);
+        unsigned sources=event_sources(events);
         if (statistics) ++statistics->event_waits;
         int64_t sleep_start=md_cost_begin(statistics ? &statistics->event_sleep : NULL);
-        long outcome = md_event_wait(events, EVENT_SOURCES, bound);
+        long outcome = md_event_wait(events, sources, bound);
         md_cost_end(statistics ? &statistics->event_sleep : NULL,sleep_start);
         if (outcome==-ETIMEDOUT) {
             if (bound==wait_bound) { CHECK(wait_timers); wait_timer_expire(wait_timers); }
@@ -1086,7 +1095,8 @@ int main(int argc, char **argv) {
         md_fs_buffer_exec_capture(buffer_service,executable_capture);
         md_fs_buffer_path_capture(buffer_service,proc_path_capture);
         CHECK(!md_mount_copy_service_create(filesystem,mount_copy_complete,&mount_copy_service));
-        CHECK(!md_launch_register(&registration,store,plan.command[0],plan.cwd,launch_identity.uid.effective));
+        CHECK(!md_launch_register(&registration,store,plan.command[0],plan.cwd,launch_identity.uid.effective,
+            entry_wake_fd>=0 ? MD_LAUNCH_OBSERVABLE : MD_LAUNCH_BASIC));
     } else {
         direct_root=plan.root;
         CHECK(!md_resources_init(&initial->resources,NULL));

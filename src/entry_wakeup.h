@@ -15,5 +15,5 @@ static inline long md_entry_wakeup_send(int supervisor,int caller) {
 /* Call after forking the guest, before creating native workers. The signal
  * remains reserved until supervisor exit; no guest inherits its disposition. */
 int md_entry_wakeup_open(void);
-int md_entry_wakeup_read(int fd,int *callers,unsigned capacity);
+int md_entry_wakeup_read(int fd,int *callers,unsigned capacity,int *observer);
 #endif

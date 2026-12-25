@@ -243,7 +243,7 @@ int test_message_route_child(int argc, char **argv) {
         close(app[0]); close(app[1]); close(fd); md_ipc_credentials_close(s); return 0;
     }
     struct md_launch_registration local;
-    assert(!md_launch_register(&local,argv[2],"/route-receiver","/",0));
+    assert(!md_launch_register(&local,argv[2],"/route-receiver","/",0, MD_LAUNCH_BASIC));
     struct md_ipc_binding destination=binding(s,fd);
     ready(fd); char bytes[32]; struct md_fs_rights rights={0};
     assert(md_fs_receive(fd,bytes,sizeof(bytes),&rights)==11 && !memcmp(bytes,"application",11) && rights.count==1);
@@ -265,7 +265,7 @@ int test_message_route_child(int argc, char **argv) {
 static void independent(const char *path) {
     unsigned before=md_test_open_fds(); struct md_ipc_credentials *s=authority(path);
     struct md_launch_registration local;
-    assert(!md_launch_register(&local,path,"/message-custodian","/",0));
+    assert(!md_launch_register(&local,path,"/message-custodian","/",0, MD_LAUNCH_BASIC));
     int listener=md_launch_peer_listen(&local); assert(listener>=0);
     int channel[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0,channel));
     pid_t creator=child_start("--route-creator",path,channel[1]); close(channel[1]);

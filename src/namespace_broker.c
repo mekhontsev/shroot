@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "launch_activity.h"
 #include "task_memory.h"
 #include "namespace_broker.h"
 #include "notification_addfd.h"
@@ -313,6 +314,7 @@ static void channel_reply(struct md_namespace_broker *b,struct md_entry_channel 
         uint64_t sequence,enum md_entry_outcome outcome,long result) {
     unsigned kind=c->call.reserved;
     md_entry_record_reply(c,sequence,outcome,result);
+    md_activity_event(ACT_REPLY,c->owner);
     if (md_entry_publish_response(c,MD_ENTRY_RESPONSE))
         syscall(SYS_futex,&c->state,FUTEX_WAKE,1,NULL,NULL,0);
     if (b->counts) {
@@ -633,10 +635,12 @@ static void execute(struct operation *op,
         .continuation=&op->continuation};
     if (valid(op)) {
         atomic_store_explicit(&op->executed,1,memory_order_relaxed);
+        uint64_t observed_at=md_activity_enabled() ? md_activity_now() : 0;
         struct md_fs_continuation *previous=op->continuation;
         if (previous) md_fs_context_resume(&op->context,previous,&op->result,&output);
         else md_fs_context_execute(&op->context, &op->request, &op->result, &output);
         md_fs_continuation_pending(previous,&op->continuation,&op->result);
+        if (observed_at) md_activity_files(observed_at,op->notification.pid);
         /* Read-scope admission has not performed the open. A signal before
          * its unscoped attempt must retain EINTR/restart, not a saved errno. */
         if (op->result.error==-EAGAIN && op->result.open_completion.kind==MD_OPEN_NEEDS_WRITE)
@@ -1844,6 +1848,7 @@ __attribute__((noinline)) static int control_burst(struct md_namespace_broker *b
         int admitted=!t->recovering && md_entry_next_sequence(t->sequence,sequence);
         t->sequence=sequence; t->control_active=1; ++t->borrowed;
         atomic_store_explicit(&c->state,MD_ENTRY_RUNNING,memory_order_release);
+        md_activity_event(ACT_CHANNEL,t->pid);
         int receipt=c->call.reserved==MD_ENTRY_FD_CONTROL && c->call.number==MD_FD_CLOSE_TICKET_DONE;
         if (receipt && atomic_load_explicit(&c->descriptor.close_ticket,memory_order_acquire)==MD_TICKET_DONE
                 && md_fd_close_ticket_detach(&t->close_ticket)) abort();
@@ -1963,6 +1968,7 @@ static int cooperative_progress(struct md_namespace_broker *b,struct md_filesyst
         t->sequence=op->sequence;
         atomic_store_explicit(&t->channel->state,MD_ENTRY_RUNNING,memory_order_release);
         op->notification=(struct seccomp_notif){.pid=t->pid,.data={.nr=call.number}};
+        md_activity_event(ACT_CHANNEL,t->pid);
         memcpy(op->notification.data.args,call.args,sizeof(call.args));
         if (admitted && native) op->native_plan=NATIVE_PLAN;
         op->syscall=(struct md_fs_syscall){0}; op->request=(struct md_fs_request){0};
@@ -2065,6 +2071,7 @@ static int receive_one(struct md_namespace_broker *b,struct md_filesystem *fs,
     }
     struct counters *count = b->counts && (unsigned)q.data.nr < 512 ? &b->counts[q.data.nr] : NULL;
     if (count) count->received++;
+    md_activity_event(ACT_NOTIFY,q.pid);
     pthread_mutex_lock(&b->lock);
     int admitted=0, available=0, watch=0;
     struct task *task = find_task(b, (int)q.pid);

@@ -271,7 +271,7 @@ static void independent(const char *path, struct md_ipc_credentials *s) {
     unsigned before=md_test_open_fds(); int app[2], ready[2]; pair(s,SOCK_STREAM,app);
     assert(!pipe2(ready,O_CLOEXEC));
     struct md_launch_registration registration;
-    assert(!md_launch_register(&registration,path,"/peer-client","/",0));
+    assert(!md_launch_register(&registration,path,"/peer-client","/",0, MD_LAUNCH_BASIC));
     pid_t parent=getpid(), child=fork(); assert(child>=0);
     if (!child) {
         assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==parent);
@@ -304,7 +304,7 @@ int main(int argc, char **argv) {
         int application=atoi(argv[3]), ready=atoi(argv[4]);
         assert(!fcntl(application,F_SETFD,FD_CLOEXEC));
         struct md_launch_registration registration;
-        assert(!md_launch_register(&registration,argv[2],"/peer-server","/",0));
+        assert(!md_launch_register(&registration,argv[2],"/peer-server","/",0, MD_LAUNCH_BASIC));
         int listener=md_launch_peer_listen(&registration); assert(listener>=0);
         assert(write(ready,registration.id,sizeof(registration.id))==sizeof(registration.id)); close(ready);
         int64_t deadline=md_event_now()+5000000000LL;
