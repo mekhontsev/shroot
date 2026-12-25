@@ -13,7 +13,7 @@ if(NOT SHROOT_VERSION_SUFFIX STREQUAL "")
     string(APPEND SHROOT_VERSION "${SHROOT_VERSION_SUFFIX}")
 endif()
 # Embedders request the client API version, independently of the CLI release.
-set(SHROOT_CLIENT_VERSION "1.4.0")
+set(SHROOT_CLIENT_VERSION "1.5.0")
 string(REGEX MATCH "^[0-9]+" SHROOT_CLIENT_ABI "${SHROOT_CLIENT_VERSION}")
 add_library(shroot-client OBJECT src/client.c src/client_operations.c)
 set_target_properties(shroot-client PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
@@ -320,7 +320,7 @@ target_compile_options(shroot-image-http PRIVATE -std=c17 -O2 -Wall -Wextra -Wer
 target_compile_definitions(shroot-image-http PRIVATE SHROOT_VERSION="${SHROOT_VERSION}")
 target_link_libraries(shroot-image-http PRIVATE CURL::libcurl_static guest-sha256)
 guest_executable(image HOST_LIBC ${src}/image_main.c ${src}/client_worker.c ${src}/arguments.c ${src}/process_owner.c ${src}/image_io.c ${src}/image_json.c ${src}/launch_registry.c ${src}/image_launches.c ${src}/image_applications.c ${src}/image_files.c
-    ${src}/image_presentation.c ${src}/image_tar_reader.c
+    ${src}/image_presentation.c ${src}/image_tar_reader.c ${src}/image_host_archive.c
     ${src}/image_import.c ${src}/image_library.c ${src}/image_library_gc.c ${src}/image_registry.c ${src}/image_oci.c ${src}/image_oci_archive.c ${src}/image_layer.c ${src}/image_pool.c ${src}/image_backup.c ${src}/image_maintenance.c ${src}/image_relocate.c
     ${src}/image_acl.c ${src}/image_publish.c ${src}/image_launch.c ${src}/image_prepare.c ${src}/image_export.c ${src}/guest_accounts.c ${src}/socket_routes.c ${inodes}
     ${namespace_engine} ${mounts} ${src}/image_catalogue.c ${src}/elf_admission.c ${identity} ${src}/proc_paths.c
@@ -669,6 +669,11 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(kernel_contract PRIVATE -UNDEBUG)
     guest_executable(test_elf tests/test_elf.c ${src}/elf.c ${src}/elf_entry.c ${raw})
     native_elf_executable(test_elf_native tests/test_elf_native.c)
+    native_elf_executable(test_host_loader tests/test_host_loader.c)
+    guest_executable(test_host_interpreter tests/test_host_interpreter.c)
+    target_compile_options(test_host_interpreter PRIVATE -UNDEBUG)
+    target_link_libraries(test_host_interpreter PRIVATE shroot-static)
+    add_dependencies(test_host_interpreter test_host_loader bootstrap supervisor shroot-cli)
     guest_executable(test_input_devices tests/test_input_devices.c ${src}/input_devices.c)
     target_compile_options(test_input_devices PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_input_uinput tests/test_input_uinput.c ${src}/input_devices.c ${src}/input_uinput.c ${src}/event_wait.c)

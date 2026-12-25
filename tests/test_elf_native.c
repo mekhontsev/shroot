@@ -23,7 +23,8 @@ void md_boot(uintptr_t *stack) {
     md_decimal(mode,RAW1(prctl,PR_GET_SECCOMP));
     size_t expected=launch.auxc;
     for (size_t i=0;i<launch.auxc;++i)
-        if (launch.auxv[i].a_type==AT_EXECFD || launch.auxv[i].a_type==MD_AT_COOPERATIVE) --expected;
+        if (launch.auxv[i].a_type==AT_EXECFD || launch.auxv[i].a_type==MD_AT_COOPERATIVE
+                || launch.auxv[i].a_type==MD_AT_INTERPRETER) --expected;
     md_decimal(count,expected);
     if (launch.argc!=1) {
         if (launch.auxc!=expected || launch.argc!=6 || !md_equal(launch.argv[0],"native entry") || *launch.argv[1]

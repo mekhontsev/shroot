@@ -122,12 +122,15 @@ long md_guest_execat(const struct md_fs *fs, int base, const char *program, char
         md_command_close_images(&c);
     }
     if (r < 0) { md_command_close(&c); return r; }
-    char *next[24 + MD_SOCKET_ROUTES_MAX * 3];
+    char *next[24 + MD_SOCKET_ROUTES_MAX * 3 + SHROOT_INTERPRETER_LIMIT * 3];
     next[0] = md_bootstrap;
     next[1] = "--resume";
     unsigned n=2;
     if (c.object[0]) { next[n++] = "--program-object"; next[n++] = c.object; }
-    if (loader) next[n++]="--retained-loader";
+    if (c.mapped_loader[0]) {
+        next[n++]="--mapped-loader";
+        next[n++]=c.mapped_loader;
+    } else if (loader) next[n++]="--retained-loader";
     if (execfd) next[n++]="--retained-execfd";
     // AT_EXECFN is the caller's spelling, not the canonical executable or the
     // final shebang interpreter. Linux uses /dev/fd/N for descriptor exec.
@@ -142,6 +145,15 @@ long md_guest_execat(const struct md_fs *fs, int base, const char *program, char
     }
     if(fs->endpoint[0]) { next[n++]="--namespace"; next[n++]=(char *)fs->endpoint; }
     else next[n++]=(char *)(fs->host_files ? md_host_option(fs->host_files) : fs->root);
+    if (fs->interpreters) {
+        for (unsigned i=0;i<fs->interpreters->count;++i) {
+            const struct shroot_interpreter *entry=&fs->interpreters->entries[i];
+            next[n++]=MD_INTERPRETER_OPTION;
+            next[n++]=(char *)entry->requested;
+            next[n++]=(char *)entry->loader;
+        }
+    }
+    if (fs->host_files && c.path[0]=='-') next[n++]="--";
     next[n++]=c.path;
     r=md_arguments_reserve(&c.args,n+c.args.count+1);
     if (!r) {

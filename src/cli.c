@@ -104,6 +104,10 @@ static int submit(const struct cli_context *cli, int argc, char **argv, shroot_j
     shroot_context *context = cli->runtime;
     if (!argc) return -EINVAL;
     const char *name = argv[0];
+    if (argc==4 && !strcmp(argv[1],"--host")) {
+        if (!strcmp(name,"backup")) return shroot_host_backup(context,argv[2],argv[3],NULL,out);
+        if (!strcmp(name,"restore")) return shroot_host_restore(context,argv[2],argv[3],NULL,out);
+    }
     if (argc == 1 && !strcmp(name, "format")) return shroot_storage_format(context, NULL, out);
     if (argc == 1 && !strcmp(name, "import-version")) return shroot_import_version(context, NULL, out);
     if (argc == 1 && !strcmp(name, "rootfs-formats")) return shroot_rootfs_formats(context, NULL, out);
@@ -167,7 +171,7 @@ static int runtime_directory(char path[PATH_MAX],const char *helper) {
     strcat(path, "/../libexec/shroot"); return 0;
 }
 static void host_usage(FILE *out,enum md_host_mode mode,const char *prefix) {
-    fprintf(out,"%sexec %s [--argv0 NAME] [--] PROGRAM [ARG...]\n    %s\n",
+    fprintf(out,"%sexec %s [--interpreter NAME LOADER]... [--argv0 NAME] [--] PROGRAM [ARG...]\n    %s\n",
             prefix,md_host_option(mode),mode==MD_HOST_FULL
             ? "Full host supervision, including nested Shroot and the program image in /proc."
             : "Follow program launches with native host file IO.");
@@ -175,9 +179,19 @@ static void host_usage(FILE *out,enum md_host_mode mode,const char *prefix) {
 static int host_command(const char *directory,int argc,char **argv,int at,enum md_host_mode mode) {
     int help = argc-at == 1 && !strcmp(argv[at],"--help");
     const char *name=NULL;
-    if (argc-at>=2 && !strcmp(argv[at],"--argv0")) {
-        name=argv[at+1];
-        at+=2;
+    struct md_interpreters map={0};
+    while (at<argc) {
+        if (argc-at>=2 && !name && !strcmp(argv[at],"--argv0")) {
+            name=argv[at+1];
+            at+=2;
+        } else if (argc-at>=3 && !strcmp(argv[at],MD_INTERPRETER_OPTION)) {
+            int error=md_interpreter_add(&map,argv[at+1],argv[at+2]);
+            if (error) {
+                fprintf(stderr,"shroot: invalid interpreter mapping: %s\n",strerror(-error));
+                return 2;
+            }
+            at+=3;
+        } else break;
     }
     int separator = at < argc && !strcmp(argv[at],"--");
     if (separator) ++at;
@@ -185,6 +199,7 @@ static int host_command(const char *directory,int argc,char **argv,int at,enum m
         FILE *out=help ? stdout : stderr;
         host_usage(out,mode,"Usage: shroot ");
         fputs("Run a trusted ARM64 executable by path. No store or sandbox.\n",out);
+        fputs("Match an absolute ELF interpreter name exactly and load an absolute replacement path throughout the tree.\n",out);
         return help ? 0 : 2;
     }
     char runtime[PATH_MAX];
@@ -194,7 +209,7 @@ static int host_command(const char *directory,int argc,char **argv,int at,enum m
     if (!r) {
         const char *program=argv[at];
         if (name) argv[at]=(char *)name;
-        r=shroot_host_exec(&paths,program,(const char *const *)(argv+at));
+        r=shroot_host_exec(&paths,&map,program,(const char *const *)(argv+at));
         free(paths.bootstrap);
         free(paths.worker);
     }
@@ -227,6 +242,7 @@ static void usage(void) {
         "  install SOURCE [--rootfs|--oci|--proot-distro] --name NAME [--resolver CONTENTS | --replace-resolver CONTENTS]\n"
         "      [--sha256 HEX] (required for HTTPS rootfs) [--ca-file FILE] [--ca-directory DIRECTORY]\n"
         "  backup NAME ARCHIVE | restore ARCHIVE --name NAME\n"
+        "  backup --host DIRECTORY NEW_ARCHIVE | restore --host ARCHIVE NEW_DIRECTORY\n"
         "  resolver NAME CONTENTS [--replace]\n"
         "\nStore and image tools:\n"
         "  rootfs ARCHIVE NEW_IMAGE\n"

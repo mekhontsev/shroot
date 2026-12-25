@@ -2,6 +2,7 @@
 #include "bootstrap.h"
 #include "bootstrap_arguments.h"
 #include "elf_entry.h"
+#include "elf_auxv.h"
 #include "namespace.h"
 #include "raw.h"
 #include "launch_identity.h"
@@ -89,6 +90,7 @@ void md_boot(uintptr_t *kernel_stack) {
     int inherited = argc > 1 && md_equal(argv[1], "--resume");
     unsigned root_arg = inherited ? 2 : 1;
     int retained_loader=0, retained_execfd=0;
+    const char *mapped_loader=NULL;
     const char *execfn = NULL;
     const char *object = "";
     if (inherited && root_arg + 1 < argc && md_equal(argv[root_arg], "--program-object")) {
@@ -101,6 +103,10 @@ void md_boot(uintptr_t *kernel_stack) {
     }
     if (inherited && root_arg<argc && md_equal(argv[root_arg],"--retained-loader")) {
         retained_loader=1; ++root_arg;
+    } else if (inherited && root_arg+1<argc && md_equal(argv[root_arg],"--mapped-loader")) {
+        retained_loader=1;
+        mapped_loader=argv[root_arg+1];
+        root_arg+=2;
     }
     if (inherited && root_arg<argc && md_equal(argv[root_arg],"--retained-execfd")) {
         retained_execfd=1; ++root_arg;
@@ -110,15 +116,18 @@ void md_boot(uintptr_t *kernel_stack) {
         if (!*execfn) md_die("missing executable invocation", -EINVAL);
         root_arg += 2;
     }
-    struct md_bootstrap_arguments plan;
+    static struct md_bootstrap_arguments plan;
     long r=md_bootstrap_arguments(&plan,argv+root_arg,inherited,install_route);
     if (r<0) md_die("invalid bootstrap arguments",r);
+    if (mapped_loader && (!plan.interpreters.count || mapped_loader[0]!='/'))
+        md_die("invalid interpreter origin",-EINVAL);
     int namespace=plan.namespaced;
     r = RAW4(readlinkat, AT_FDCWD, "/proc/self/exe", md_bootstrap, sizeof(md_bootstrap) - 1);
     if (r < 0) md_die("read bootstrap identity", r);
     md_bootstrap[r] = 0;
     if (!plan.root) {
         md_files.host_files=plan.host;
+        if (plan.interpreters.count) md_files.interpreters=&plan.interpreters;
     } else if (namespace) {
         if (md_copy(md_files.endpoint,sizeof(md_files.endpoint),plan.root) || !md_files.endpoint[0])
             md_die("invalid namespace endpoint",-EINVAL);
@@ -150,7 +159,7 @@ void md_boot(uintptr_t *kernel_stack) {
         r=RAW1(fchdir,root); RAW1(close,root);
         if(r<0) md_die("enter namespace root",r);
     }
-    struct md_command command;
+    static struct md_command command;
     if (!execfn) execfn = plan.command[0];
     r=md_command_arguments(&command,plan.command[0],plan.command+(inherited || !plan.root));
     if (r<0) md_die("guest arguments",r);
@@ -172,12 +181,15 @@ void md_boot(uintptr_t *kernel_stack) {
         r = md_interception_map_image(command.fd);
         if (r<0) md_die("admit guest program",r);
     }
-    Elf64_auxv_t extra[2];
+    if (command.mapped_loader[0]) mapped_loader=command.mapped_loader;
+    Elf64_auxv_t extra[3];
     size_t extra_count=0;
     if (cooperative) extra[extra_count++]=(Elf64_auxv_t){
         .a_type=MD_AT_COOPERATIVE, .a_un.a_val=(uintptr_t)&md_cooperative_entry};
     if (command.execfd>=0) extra[extra_count++]=(Elf64_auxv_t){
         .a_type=AT_EXECFD, .a_un.a_val=(unsigned)command.execfd};
+    if (mapped_loader) extra[extra_count++]=(Elf64_auxv_t){
+        .a_type=MD_AT_INTERPRETER, .a_un.a_val=(uintptr_t)mapped_loader};
     launch.argv = command.args.values;
     launch.argc = command.args.count;
     launch.execfn = execfn;

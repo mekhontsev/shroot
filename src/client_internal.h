@@ -1,7 +1,7 @@
 #ifndef SHROOT_CLIENT_INTERNAL_H
 #define SHROOT_CLIENT_INTERNAL_H
 #include "shroot.h"
-#include "launch_options.h"
+#include "host_interpreters.h"
 
 #define SHROOT_IMAGE_WORKER "libshroot_guest_image.so"
 #define SHROOT_NATIVE_WORKER "libshroot_guest_native.so"
@@ -9,7 +9,8 @@
 #define SHROOT_BOOTSTRAP "libshroot_guest_bootstrap.so"
 struct shroot_host_paths { char *worker, *bootstrap; enum md_host_mode mode; };
 int shroot_host_paths(const char *directory,enum md_host_mode,struct shroot_host_paths *);
-int shroot_host_exec(const struct shroot_host_paths *,const char *program,const char *const argv[]);
+int shroot_host_exec(const struct shroot_host_paths *,const struct md_interpreters *,
+    const char *program,const char *const argv[]);
 struct shroot_context { char *directory, *worker; };
 int shroot_worker_path(const char *directory, const char *name, char **out);
 struct shroot_store { shroot_context *context; char *path; };

@@ -12,6 +12,7 @@ struct md_fs {
     const struct md_socket_routes *connections;
     int managed_paths, project_ids;
     enum md_host_mode host_files;
+    const struct md_interpreters *interpreters;
 };
 static inline int md_fs_host_path(const struct md_fs *fs, const char *path) {
     return !fs->managed_paths && md_host_path(path);

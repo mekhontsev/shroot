@@ -5,6 +5,7 @@
 
 int md_command_arguments(struct md_command *c, const char *program, char *const argv[]) {
     c->fd=c->interpreter_fd=c->execfd=-1;
+    c->mapped_loader[0]=0;
     md_arguments_init(&c->args);
     long r=md_read_string(c->path,sizeof(c->path),program);
     if (r<0) return (int)r;

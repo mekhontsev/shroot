@@ -376,8 +376,48 @@ static void exercise(const char *proc,const char *directory,int native) {
     execute("exe",base,0); close(base);
     puts("PASS foreign executable selection");
 }
+static void copy_image(int fd) {
+    int source=open("/proc/self/exe",O_RDONLY|O_CLOEXEC); assert(source>=0);
+    char bytes[16384]; ssize_t n;
+    while ((n=read(source,bytes,sizeof(bytes)))>0) assert(write(fd,bytes,(size_t)n)==n);
+    assert(n==0); close(source);
+}
+static void nested_image(const char *directory) {
+    char dir[256],path[320];
+    snprintf(dir,sizeof(dir),"%s/build",directory);
+    assert(!mkdir(dir,0700));
+    int base=open(dir,O_DIRECTORY|O_RDONLY|O_CLOEXEC); assert(base>=0);
+    assert(!mkdirat(base,"private",0700));
+    int fd=openat(base,"private/probe",O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC,0700);
+    assert(fd>=0); copy_image(fd);
+    struct stat before,after;
+    assert(!fstat(fd,&before) && !close(fd));
+    snprintf(path,sizeof(path),"%s/private/probe",dir);
+    /* Nothing has published the new directories yet. The first pathname
+     * exec must retain both its guest path and the old dirfd's lookup. */
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        char *args[]={path,"proc-exec","nested-child",NULL};
+        execve(path,args,environ);
+        perror("first nested exec"); _exit(99);
+    }
+    int status;
+    /* EVENT_WAIT: the fixture alarm bounds a missing child completion. */
+    assert(waitpid(child,&status,0)==child && !status);
+    assert(!fstatat(base,"private/probe",&after,0));
+    assert(before.st_dev==after.st_dev && before.st_ino==after.st_ino);
+    assert(!unlinkat(base,"private/probe",0) && !unlinkat(base,"private",AT_REMOVEDIR));
+    close(base); assert(!rmdir(dir));
+    puts("PASS first nested exec: proc image and retained directory identity");
+}
 int test_proc_exec_guest(int argc, char **argv) {
     if (argc==3 && !strcmp(argv[2],"target")) return 37;
+    if (argc==3 && !strcmp(argv[2],"nested-child")) {
+        char image[320];
+        ssize_t n=readlink("/proc/self/exe",image,sizeof(image));
+        assert(n==(ssize_t)strlen(argv[0]) && !memcmp(image,argv[0],(size_t)n));
+        return 0;
+    }
     if (argc==5 && !strcmp(argv[2],"access-child")) {
         assert(prctl(PR_GET_DUMPABLE)==1);
         int output=atoi(argv[3]),input=atoi(argv[4]);
@@ -390,6 +430,7 @@ int test_proc_exec_guest(int argc, char **argv) {
     }
     setbuf(stdout,NULL); alarm(40);
     assert(argc==4);
+    if (!strcmp(argv[2],"nested")) { nested_image(argv[3]); return 0; }
     if (!strcmp(argv[2],"links")) {
         image_links("/proc",getpid(),0);
         pid_t parent=getpid(),child=fork(); assert(child>=0);
@@ -400,11 +441,8 @@ int test_proc_exec_guest(int argc, char **argv) {
     }
     exec_access();
     if (!strcmp(argv[2],"memfd")) {
-        int source=open("/proc/self/exe",O_RDONLY|O_CLOEXEC); assert(source>=0);
         int fd=memfd_create("proc-exec",MFD_CLOEXEC|MFD_ALLOW_SEALING); assert(fd>=0);
-        char bytes[16384]; ssize_t n;
-        while ((n=read(source,bytes,sizeof(bytes)))>0) assert(write(fd,bytes,(size_t)n)==n);
-        assert(n==0); close(source);
+        copy_image(fd);
         struct stat st; assert(!fstat(fd,&st) && (st.st_mode&0111));
         assert(!fcntl(fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL));
         char *args[]={"anonymous","proc-exec","direct",argv[3],NULL};

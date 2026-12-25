@@ -70,6 +70,21 @@ int shroot_native_tree_launch(shroot_context *, const char *const argv[], const 
  * the program. This is not a sandbox. Requires client API 1.3. */
 int shroot_tree_launch(shroot_context *, const char *const argv[], const struct shroot_io *, shroot_job **);
 
+/* Client API 1.5. Select a loader by exact absolute PT_INTERP name for
+ * this tree only. Both paths must be absolute. No rewriting of scripts,
+ * argv, environment or file access. Names must be unique. */
+enum shroot_host_profile { SHROOT_HOST_NATIVE, SHROOT_HOST_FULL };
+enum { SHROOT_INTERPRETER_LIMIT = 16 };
+struct shroot_interpreter { const char *requested, *loader; };
+struct shroot_host_options {
+    enum shroot_host_profile profile;
+    const char *program; /* NULL uses argv[0]; explicit path preserves argv[0]. */
+    const struct shroot_interpreter *interpreters;
+    size_t interpreter_count;
+};
+int shroot_host_launch(shroot_context *, const struct shroot_host_options *,
+    const char *const argv[], const struct shroot_io *, shroot_job **);
+
 enum shroot_archive_kind { SHROOT_ROOTFS, SHROOT_BACKUP };
 struct shroot_oci_import {
     const char *layout, *destination, *reference, *layers, *blobs;
@@ -80,6 +95,12 @@ int shroot_import_archive(shroot_context *, enum shroot_archive_kind, const char
     const char *destination, const struct shroot_io *, shroot_job **);
 int shroot_clone(shroot_store *, const char *destination, const struct shroot_io *, shroot_job **);
 int shroot_backup(shroot_store *, const char *destination, const struct shroot_io *, shroot_job **);
+/* Client API 1.5. Offline host directory, not an inode store or OCI image.
+ * Create a new zstd tar or restore into a new directory as the caller. */
+int shroot_host_backup(shroot_context *, const char *directory, const char *archive,
+    const struct shroot_io *, shroot_job **);
+int shroot_host_restore(shroot_context *, const char *archive, const char *directory,
+    const struct shroot_io *, shroot_job **);
 int shroot_inspect(shroot_store *, const struct shroot_io *, shroot_job **);
 int shroot_prepare(shroot_store *, const struct shroot_io *, shroot_job **);
 int shroot_maintain(shroot_store *, const struct shroot_io *, shroot_job **);

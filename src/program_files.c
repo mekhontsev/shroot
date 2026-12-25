@@ -2,6 +2,7 @@
 #include "command.h"
 #include "file_calls.h"
 #include "host_open.h"
+#include "host_interpreters.h"
 #include "open_request.h"
 #include "linux_abi.h"
 #include "raw.h"
@@ -57,6 +58,7 @@ int md_command_direct(const struct md_fs *fs, struct md_command *c, int base,
     struct md_command_images images=MD_COMMAND_IMAGES_EMPTY;
     enum md_command_file kind=MD_COMMAND_EXECUTABLE;
     char next[MD_INTERPRETER_MAX];
+    const char *mapped=NULL;
     for (;;) {
         struct md_program current={.fd=-1};
         long fd=*path ? acquire(fs,base,path,flags,&current) : capture(base,c->path,&current);
@@ -64,9 +66,22 @@ int md_command_direct(const struct md_fs *fs, struct md_command *c, int base,
         current.fd=(int)fd;
         int r=md_command_images_step(&recipe,&images,&current,kind,inaccessible,next,NULL,NULL);
         if (r<0) return r;
-        if (!r) break;
+        if (!r) {
+            /* The admitted descriptor, not a second pathname lookup, owns
+             * the origin used for the loader's relative dependencies. */
+            if (mapped) {
+                if (current.identity.path[0]!='/') {
+                    md_command_images_close(&images);
+                    return -EINVAL;
+                }
+                md_copy(c->mapped_loader,sizeof(c->mapped_loader),current.identity.path);
+            }
+            break;
+        }
         kind=(enum md_command_file)(r-1);
-        path=next; base=AT_FDCWD; flags=0;
+        if (kind==MD_COMMAND_INTERPRETER && fs->interpreters)
+            mapped=md_interpreter_find(fs->interpreters,next);
+        path=mapped ? mapped : next; base=AT_FDCWD; flags=0;
     }
     c->fd=images.program;
     c->interpreter_fd=images.loader;

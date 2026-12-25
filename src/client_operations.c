@@ -81,6 +81,16 @@ int shroot_import_oci(shroot_context *context, const struct shroot_oci_import *o
     }
     return shroot_client_start(context, &args, io, out);
 }
+int shroot_host_backup(shroot_context *context,const char *directory,const char *archive,
+        const struct shroot_io *io,shroot_job **out) {
+    if (!directory || !*directory || !archive || !*archive) { if (out) *out=NULL; return -EINVAL; }
+    return command(context,"host-backup",directory,archive,io,out);
+}
+int shroot_host_restore(shroot_context *context,const char *archive,const char *directory,
+        const struct shroot_io *io,shroot_job **out) {
+    if (!directory || !*directory || !archive || !*archive) { if (out) *out=NULL; return -EINVAL; }
+    return command(context,"host-restore",archive,directory,io,out);
+}
 int shroot_import_archive(shroot_context *context, enum shroot_archive_kind kind,
         const char *archive, const char *destination, const struct shroot_io *io, shroot_job **out) {
     if (!archive || !destination || !*archive || !*destination || (kind != SHROOT_ROOTFS && kind != SHROOT_BACKUP)) {

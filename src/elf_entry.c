@@ -49,7 +49,7 @@ static uintptr_t *copy_vector(uintptr_t *p, char *dest, char *const *values, siz
 static int inherited_auxiliary(const struct md_elf_launch *in,uintptr_t type) {
     /* Image-local handoffs expire even when there is no replacement.
      * Remove every inherited copy: libc may return the first occurrence. */
-    if (type==AT_EXECFD || type==MD_AT_COOPERATIVE) return 0;
+    if (type==AT_EXECFD || type==MD_AT_COOPERATIVE || type==MD_AT_INTERPRETER) return 0;
     for (size_t i=0;i<in->extra_count;++i)
         if (in->extra[i].a_type==type) return 0;
     return 1;

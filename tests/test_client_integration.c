@@ -51,6 +51,31 @@ static void success(shroot_job *job) {
         fprintf(stderr, "operation: error=%d exit=%d signal=%d\n", result.error, result.exit_code, result.signal);
     assert(!result.error && !result.exit_code && !result.signal);
 }
+static void host_archive(shroot_context *context,const char *directory) {
+    int root=open(directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(root>=0 && !mkdirat(root,"native",0700) && !mkdirat(root,"native/usr",0700));
+    assert(!mkdirat(root,"native/home",0700) && !symlinkat("../usr/tool",root,"native/home/link"));
+    int fd=openat(root,"native/usr/tool",O_CREAT|O_EXCL|O_WRONLY,0700);
+    assert(fd>=0 && write(fd,"hello",5)==5 && !close(fd));
+    char src[PATH_MAX],tar[PATH_MAX],out[PATH_MAX];
+    assert(snprintf(src,sizeof(src),"%s/native",directory)<(int)sizeof(src));
+    assert(snprintf(tar,sizeof(tar),"%s/native.tar.zst",directory)<(int)sizeof(tar));
+    assert(snprintf(out,sizeof(out),"%s/moved",directory)<(int)sizeof(out));
+    shroot_job *job=NULL;
+    assert(!shroot_host_backup(context,src,tar,NULL,&job));
+    success(job);
+    assert(!shroot_host_restore(context,tar,out,NULL,&job));
+    success(job);
+    char text[32]={0};
+    assert(readlinkat(root,"moved/home/link",text,sizeof(text))==11 && !strcmp(text,"../usr/tool"));
+    fd=openat(root,"moved/home/link",O_RDONLY);
+    struct stat st;
+    assert(fd>=0 && !fstat(fd,&st) && (st.st_mode&07777)==0700 && st.st_uid==getuid());
+    assert(read(fd,text,sizeof(text))==5 && !memcmp(text,"hello",5) && !close(fd));
+    assert(!shroot_host_restore(context,tar,out,NULL,&job));
+    assert(wait_job(job,"existing home").error==-EEXIST);
+    assert(!unlinkat(root,"native.tar.zst",0) && !close(root));
+}
 static void failed_output(shroot_context *context) {
     int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     assert(fd >= 0);
@@ -304,6 +329,7 @@ int main(int argc, char **argv) {
     shroot_context *context = NULL;
     assert(!shroot_context_open(argv[1], &context));
     failed_output(context);
+    host_archive(context,argv[3]);
     catalog_lifetime(context,argv[2],argv[3]);
     char image[4096], first[4096], second[4096], restored[4096], backup[4096];
     assert(snprintf(image, sizeof(image), "%s/image ' literal", argv[3]) < (int)sizeof(image));

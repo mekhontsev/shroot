@@ -36,12 +36,13 @@ static const struct md_launch_option md_socket_options[]={
     {"--socket-resource-abstract",MD_SOCKET_RESOURCES|MD_SOCKET_ABSTRACT},
     {"--socket-host-path",MD_SOCKET_HOST_PATH}};
 #define MD_SOCKET_KINDS (sizeof(md_socket_options)/sizeof(md_socket_options[0]))
+static inline int md_launch_equal(const char *a,const char *b) {
+    while (*a && *a==*b) { ++a; ++b; }
+    return *a==*b;
+}
 static inline int md_launch_option_kind(const struct md_launch_option *options,unsigned count,const char *name) {
-    for (unsigned i=0;i<count;++i) {
-        const char *a=name,*b=options[i].option;
-        while (*a && *a==*b) { ++a; ++b; }
-        if (*a==*b) return (int)i;
-    }
+    for (unsigned i=0;i<count;++i)
+        if (md_launch_equal(name,options[i].option)) return (int)i;
     return -1;
 }
 static inline enum md_host_mode md_host_mode(const char *name) {

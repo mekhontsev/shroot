@@ -38,6 +38,7 @@ int cli_default_library(char path[PATH_MAX]) {
 int cli_named_command(int argc, char **argv) {
     if (argc < 1) return 0;
     const char *op = argv[0];
+    if (argc>=2 && (!strcmp(op,"backup") || !strcmp(op,"restore")) && !strcmp(argv[1],"--host")) return 0;
     if (!strcmp(op, "init") || !strcmp(op, "list") || !strcmp(op, "prune") ||
         !strcmp(op, "resolve") || !strcmp(op, "path") || !strcmp(op, "install")) return 1;
     if (!strcmp(op, "restore")) return argc >= 3 && !strcmp(argv[2], "--name");

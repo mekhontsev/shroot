@@ -262,17 +262,24 @@ int shroot_client_start(shroot_context *context, struct shroot_arguments *args,
     return start_worker(context ? context->worker : NULL, args, io, out);
 }
 static void host_arguments(struct shroot_arguments *args,const struct shroot_host_paths *paths,
-        const char *program,const char *const argv[]) {
+        const struct md_interpreters *map,const char *program,const char *const argv[]) {
     if (paths->bootstrap) {
         shroot_argument(args,paths->bootstrap);
         shroot_argument(args,md_host_option(paths->mode));
+        for (unsigned i=0;map && i<map->count;++i) {
+            shroot_argument(args,MD_INTERPRETER_OPTION);
+            shroot_argument(args,map->entries[i].requested);
+            shroot_argument(args,map->entries[i].loader);
+        }
+        if (*program=='-') shroot_argument(args,"--");
         shroot_argument(args,program);
     }
     for (size_t i=0;argv[i] && !args->error;++i) shroot_argument(args,argv[i]);
 }
-int shroot_host_exec(const struct shroot_host_paths *paths,const char *program,const char *const argv[]) {
+int shroot_host_exec(const struct shroot_host_paths *paths,const struct md_interpreters *map,
+        const char *program,const char *const argv[]) {
     struct shroot_arguments args={0};
-    host_arguments(&args,paths,program,argv);
+    host_arguments(&args,paths,map,program,argv);
     int r=args.error;
     if (!r) {
         /* CLI replacement needs only argv[0], not the job admission prefix. */
@@ -283,16 +290,29 @@ int shroot_host_exec(const struct shroot_host_paths *paths,const char *program,c
     if (args.values!=args.local) free(args.values);
     return r;
 }
-static int host_launch(shroot_context *context,enum md_host_mode mode,const char *const argv[],
+static int host_launch(shroot_context *context,enum md_host_mode mode,
+        const struct shroot_host_options *options,const char *const argv[],
         const struct shroot_io *io, shroot_job **out) {
     if (!out) return -EINVAL;
     *out = NULL;
-    if (!context || !argv || !argv[0] || !*argv[0]) return -EINVAL;
+    if (!context || !argv || !argv[0]) return -EINVAL;
+    const char *program=options && options->program ? options->program : argv[0];
+    if (!*program) return -EINVAL;
+    struct md_interpreters map={0};
+    if (options && options->interpreter_count) {
+        if (!options->interpreters) return -EINVAL;
+        if (options->interpreter_count>SHROOT_INTERPRETER_LIMIT) return -E2BIG;
+        for (size_t i=0;i<options->interpreter_count;++i) {
+            const struct shroot_interpreter *entry=&options->interpreters[i];
+            int r=md_interpreter_add(&map,entry->requested,entry->loader);
+            if (r) return r;
+        }
+    }
     struct shroot_host_paths paths;
     int r=shroot_host_paths(context->directory,mode,&paths);
     if (r) return r;
     struct shroot_arguments args = {.launch=1};
-    host_arguments(&args,&paths,argv[0],argv);
+    host_arguments(&args,&paths,&map,program,argv);
     r=start_worker(paths.worker,&args,io,out);
     free(paths.bootstrap);
     free(paths.worker);
@@ -300,15 +320,24 @@ static int host_launch(shroot_context *context,enum md_host_mode mode,const char
 }
 int shroot_native_launch(shroot_context *context,const char *const argv[],
         const struct shroot_io *io,shroot_job **out) {
-    return host_launch(context,MD_HOST_NONE,argv,io,out);
+    return host_launch(context,MD_HOST_NONE,NULL,argv,io,out);
 }
 int shroot_native_tree_launch(shroot_context *context,const char *const argv[],
         const struct shroot_io *io,shroot_job **out) {
-    return host_launch(context,MD_HOST_NATIVE,argv,io,out);
+    return host_launch(context,MD_HOST_NATIVE,NULL,argv,io,out);
 }
 int shroot_tree_launch(shroot_context *context,const char *const argv[],
         const struct shroot_io *io,shroot_job **out) {
-    return host_launch(context,MD_HOST_FULL,argv,io,out);
+    return host_launch(context,MD_HOST_FULL,NULL,argv,io,out);
+}
+int shroot_host_launch(shroot_context *context,const struct shroot_host_options *options,
+        const char *const argv[],const struct shroot_io *io,shroot_job **out) {
+    if (!options || (options->profile!=SHROOT_HOST_NATIVE && options->profile!=SHROOT_HOST_FULL)) {
+        if (out) *out=NULL;
+        return -EINVAL;
+    }
+    return host_launch(context,options->profile==SHROOT_HOST_FULL ? MD_HOST_FULL : MD_HOST_NATIVE,
+        options,argv,io,out);
 }
 int shroot_job_fd(const shroot_job *job) { return job ? job->process : -EINVAL; }
 pid_t shroot_job_pid(const shroot_job *job) { return job ? job->pid : -1; }

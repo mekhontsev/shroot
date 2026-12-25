@@ -135,7 +135,15 @@ features. Neither changes how the calling shell runs other commands.
 Pass an executable path, not a command to search for in `PATH`. Insert
 `--` before a path beginning with a dash.
 The file must have execute permission. A dynamically linked program needs
-its interpreter and libraries on the host. This is not a guest or sandbox:
+its interpreter and libraries on the host. To use a compatible replacement
+for an exact ELF interpreter name throughout the tree:
+
+```sh
+shroot exec --host --interpreter /lib/ld-linux-aarch64.so.1 "$HOME/runtime/ld.so" ./tool
+```
+
+The loader must be executable and able to find its libraries. This does
+not rewrite paths, scripts or dependencies. This is not a guest or sandbox:
 the program uses your real credentials, files and kernel restrictions.
 See [native execution](embedding.md#native-execution) for process semantics.
 

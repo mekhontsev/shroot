@@ -71,6 +71,8 @@ static int execute(int argc, char **argv) {
     }
     else if (argc == 4 && !strcmp(argv[1], "create")) r = md_image_create(argv[2], argv[3]);
     else if (argc == 4 && !strcmp(argv[1], "backup")) r = md_image_backup(argv[2], argv[3]);
+    else if (argc == 4 && !strcmp(argv[1], "host-backup")) r = md_image_host_backup(argv[2], argv[3]);
+    else if (argc == 4 && !strcmp(argv[1], "host-restore")) r = md_image_host_restore(argv[2], argv[3]);
     else if (argc == 4 && !strcmp(argv[1], "restore")) r = md_image_archive_import(argv[2], argv[3], MD_ARCHIVE_BACKUP);
     else if (argc == 4 && !strcmp(argv[1], "rootfs")) r = md_image_archive_import(argv[2], argv[3], MD_ARCHIVE_ROOTFS);
     else if (argc == 3 && !strcmp(argv[1], "remove")) r = md_image_remove(argv[2], 0);
@@ -100,6 +102,8 @@ static int execute(int argc, char **argv) {
         "       image create IMAGE NEW_INSTANCE\n"
         "       image rootfs ARCHIVE NEW_IMAGE\n"
         "       image backup STORE NEW_ARCHIVE\n"
+        "       image host-backup DIRECTORY NEW_ARCHIVE\n"
+        "       image host-restore ARCHIVE NEW_DIRECTORY\n"
         "       image restore ARCHIVE NEW_INSTANCE\n"
         "       image remove STORE | remove-layer LAYER (caller verifies persistent dependents)\n"
         "       image sources STORE (dependency paths without runtime schema admission)\n"

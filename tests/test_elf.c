@@ -99,6 +99,7 @@ static void interpreter_entry(const char *path,int transfer_fd) {
         {.a_type=key,.a_un.a_val=13},
         /* The new image has no cooperative channel at all. */
         {.a_type=MD_AT_COOPERATIVE,.a_un.a_val=14},
+        {.a_type=MD_AT_INTERPRETER,.a_un.a_val=16},
         {.a_type=MD_AT_COOPERATIVE,.a_un.a_val=15}};
     Elf64_auxv_t extra[] = {{.a_type=key,.a_un.a_val=41},{.a_type=AT_EXECFD,.a_un.a_val=42}};
     struct md_elf_launch launch = {.argv=args,.argc=2,.execfn="/original",

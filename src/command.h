@@ -5,6 +5,7 @@
 /* Storage remains live until the loader takes ownership of argv strings. */
 struct md_command {
     char path[PATH_MAX], object[33];
+    char mapped_loader[PATH_MAX];
     char scripts[MD_SCRIPT_DEPTH][PATH_MAX];
     char lines[MD_SCRIPT_DEPTH][MD_BINFMT_REGISTER_MAX];
     struct md_arguments args;

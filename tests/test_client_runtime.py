@@ -198,7 +198,7 @@ def main():
                     assert result.returncode == 42, result
                 for help_args in (['--help'], ['exec', '--help'], ['exec', mode, '--help']):
                     help_text = subprocess.check_output([*cli, *help_args], text=True, timeout=wall(10))
-                    assert f'exec {mode} [--argv0 NAME] [--] PROGRAM' in help_text, help_text
+                    assert f'exec {mode} [--interpreter NAME LOADER]... [--argv0 NAME] [--] PROGRAM' in help_text, help_text
                 for argv, code in (([], 2), (['--'], 2), (['--unknown'], 2),
                                    (['./missing'], 127), ([str(archive)], 126)):
                     result = subprocess.run([*host, *argv], capture_output=True, timeout=wall(10))

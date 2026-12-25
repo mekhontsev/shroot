@@ -147,6 +147,8 @@ foreach(mode exit kill exec exec-fault exec-real-first exec-private-first exec-d
 endforeach()
 shroot_component(elf test_elf @WORK@/elf)
 shroot_component(elf_native test_elf_native)
+shroot_component(host_interpreter test_host_interpreter @WORK@
+    $<TARGET_FILE_DIR:supervisor> $<TARGET_FILE:test_host_loader> $<TARGET_FILE:shroot-cli>)
 shroot_component(paths test_paths @WORK@)
 shroot_component(openat2 test_openat2 @WORK@)
 shroot_component(process_context test_process_context @WORK@/files)

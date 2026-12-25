@@ -68,6 +68,23 @@ By default the program path is also `argv[0]`. A shell that has already
 resolved a name can use `--argv0 NAME -- PATH [ARG...]` after either mode
 to preserve the invocation name independently of the executable path.
 The C API takes the path in `argv[0]` as for native execution.
+For separate file and invocation names or interpreter selection, use
+`shroot_host_launch` (client API 1.5) with `shroot_host_options`.
+Choose `SHROOT_HOST_NATIVE` or `SHROOT_HOST_FULL`. A non-NULL `program`
+selects the executable without changing `argv[0]`.
+
+Each `shroot_interpreter` entry corresponds to one CLI
+`--interpreter NAME LOADER` before the program (up to 16 unique names).
+Both paths are absolute. The rule matches the final ELF's PT_INTERP
+literally, not a script's #! line or a filename prefix. Only a match
+opens the replacement. Failure does not fall back to the original.
+Rules apply to each execve and execveat, even with a fresh environment.
+They neither rewrite the ELF file nor set a library search path.
+The selected interpreter receives its absolute descriptor name at admission
+as a NUL-terminated string via auxiliary key `0x4d440002`. This optional
+per-image entry does not change AT_EXECFN or persist into unrelated images.
+An ordinary loader may ignore it. The loader owns dependency lookup.
+
 The initial working directory, files and authority are the host's. No
 distribution, catalog, filesystem service or guest root identity is created.
 
@@ -82,6 +99,18 @@ This is supervised execution, not a sandbox. Both modes use Base entry.
 An inner runtime under `--host=full` selects its entry mode independently.
 For temporary file requirements and namespace behavior, see
 [interception](interception.md).
+
+### Host Directory Transfer
+
+`shroot_host_backup` and `shroot_host_restore` (client API 1.5) operate on
+an offline directory, without opening a distribution or following symlinks.
+The CLI equivalents are `shroot backup --host DIRECTORY NEW_ARCHIVE` and
+`shroot restore --host ARCHIVE NEW_DIRECTORY`. The result is a zstd-compressed
+PAX tar, not an OCI image. Stop writers before export. Regular files, directories
+and links transfer under the receiving UID. Sockets are skipped; device nodes
+and FIFOs are unsupported. Privileged mode bits, ownership and extended attributes
+are not transferred. Restore requires a new destination and publishes it only
+after extraction succeeds. Only restore trusted software.
 
 ## Build And Link
 

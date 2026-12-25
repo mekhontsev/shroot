@@ -534,6 +534,7 @@ def main():
         if native_capability('openat2'):
             check("native foreign executable", executable("resource_guest") + " proc-exec native " + root + "/native",
                   "PASS foreign executable selection")
+        check_guest_modes(("proc-exec nested /tmp", "PASS first nested exec:"))
         for entry in (0, 1):
             for image in ("direct", "memfd", "pid"):
                 check(f"guest foreign executable {image} entry={entry}", guest_run
