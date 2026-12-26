@@ -296,7 +296,9 @@ it does not execute open/create again. Group-stop cancellation retains the open
 description and repeats only admission on kernel-internal restart results, not
 on a final errno such as EINTR. A denied replay retains the filter's action.
 Optional mapping-backing capture is omitted when its clone/sendmsg
-helpers would introduce additional calls after filter installation.
+helpers would introduce additional calls after a guest filter installation.
+An inherited launcher filter does not by itself prevent this fallback when
+direct descriptor capture is unavailable. The helper remains subject to it.
 
 The destination of a publication is part of the evidence. A kernel-assigned
 number (open, allocating dup, delivery without a fixed target) proves that

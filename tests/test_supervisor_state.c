@@ -3465,6 +3465,13 @@ static void machine_context_admission(void) {
     assert(!ipc_requires_broker(&t));
     launch_entry=entry_admission(SECCOMP_MODE_FILTER,1,1);
     assert(effective_filter(&t) && machine_discovery(&t) && !guest_service_gates_bound(&t));
+    assert(!memory_backing_export_pending(&t));
+    t.memory_op.backing_pending=1;
+    assert(memory_backing_export_pending(&t));
+    t.seccomp.guest_filter_count=1;
+    assert(!memory_backing_export_pending(&t));
+    t.seccomp.guest_filter_count=0;
+    t.memory_op.backing_pending=0;
     launch_entry=entry_admission(SECCOMP_MODE_DISABLED,1,1);
     assert(!effective_filter(&t));
     t.seccomp.guest_filter_count=1;

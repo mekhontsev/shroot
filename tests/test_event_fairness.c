@@ -134,7 +134,10 @@ int main(int argc, char **argv) {
             unsigned char *memory=mmap(NULL,page,PROT_READ|PROT_WRITE,MAP_PRIVATE,fd,0);
             assert(memory!=MAP_FAILED && !close(fd));
             memory[0]=(unsigned char)i;
-            assert(!mprotect(memory,page,PROT_READ|PROT_EXEC) && memory[0]==i);
+            int result=mprotect(memory,page,PROT_READ|PROT_EXEC);
+            if (result) perror("fair-helper mprotect");
+            assert(!result);
+            assert(memory[0]==i);
             assert(!munmap(memory,page));
         }
     }

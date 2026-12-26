@@ -965,6 +965,18 @@ static void memory_entry_complete(struct thread *t,long value) {
     entry_complete(t,value);
 }
 
+/* An inherited launcher filter still governs the helper's actual calls.
+ * Only a guest policy makes adding optional clone/sendmsg after a successful
+ * mmap unsafe: the guest could request a fatal action on those calls. */
+static int memory_backing_export_pending(const struct thread *t) {
+    return t->memory_op.backing_pending && !t->seccomp.guest_filter_count;
+}
+
+static void memory_backing_result(const struct thread *t,int result,const char *method) {
+    SUPERVISOR_TRACE("PROBE memory-backing pid=%d fd=%d retained=%d result=%d method=%s\n",
+        t->pid,(int)t->execution.request.args[4],!!t->memory_op.change.backing,result,method);
+}
+
 static void memory_entry_context(struct thread *t) {
     /* No native effect has run. Release preparation before replaying at the
      * original kernel boundary; do not abandon it as an unknown mapping. */
@@ -1113,13 +1125,12 @@ void memory_start(struct thread *t) {
             }
             /* This optional authority cannot fail native mmap or relax noexec.
              * Denied direct access uses task-affine capture after native mmap. */
-            SUPERVISOR_TRACE("PROBE memory-backing pid=%d fd=%d retained=%d result=%d\n",
-                t->pid,number,!!t->memory_op.change.backing,captured);
+            memory_backing_result(t,captured,"direct");
         }
         if (shared) {
             if (error) {
                 memory_kernel_release(t,error); t->phase=IDLE; entry_complete(t,error);
-            } else if (t->memory_op.backing_pending && !effective_filter(t)) {
+            } else if (memory_backing_export_pending(t)) {
                 memory_entry_context(t);
             } else {
                 uint64_t args[6]; memcpy(args,call->args,sizeof(args));
@@ -1193,7 +1204,7 @@ static void memory_capture_complete(void *context,struct md_task_helper_result r
         int error=(int)result.value;
         if (!error && result.received && result.received->count==1)
             error=md_memory_mapping_backing(t->memory,&t->memory_op.change,result.received->fds[0],t->execution.request.args[5]);
-        SUPERVISOR_TRACE("PROBE memory-backing-export pid=%d retained=%d result=%d\n",t->pid,!!t->memory_op.change.backing,error);
+        memory_backing_result(t,error,"export");
         memory_kernel_complete(t,(long)capture->returned.regs[0]);
         t->memory_op.capture=NULL; t->kernel_stopped=1; t->phase=IDLE;
         if (set_registers(t->pid,&capture->returned)
@@ -1212,10 +1223,7 @@ static void memory_captured(void *context) {
 }
 
 int memory_capture_begin(struct thread *t,const struct user_pt_regs *returned) {
-    /* Optional backing capture must not add clone/sendmsg requirements to an
-     * already successful mmap. A filter can kill, not merely reject, the
-     * helper's creation. Retain the ordinary memory path in that domain. */
-    if (effective_filter(t) || !t->memory_op.backing_pending || (long)returned->regs[0]<0
+    if (!memory_backing_export_pending(t) || (long)returned->regs[0]<0
             || t->memory_op.change.backing || t->memory_op.change.restrictions
             || t->execution.request.nr!=SYS_mmap || (t->execution.request.args[3]&MAP_ANONYMOUS)
             || (t->execution.request.args[3]&MAP_TYPE)!=MAP_PRIVATE || !md_memory_private_access(t->memory)) return 0;
