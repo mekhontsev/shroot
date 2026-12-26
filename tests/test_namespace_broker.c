@@ -1206,7 +1206,7 @@ static void registration_delegate(const struct seccomp_notif *request) {
             atomic_store_explicit(&primer.state,MD_ENTRY_REQUEST,memory_order_release);
             md_broker_resumed(registration.broker,registration.owner);
         }
-        assert(!!md_broker_entry_progress(registration.broker)==(registration.control==2));
+        assert(!!md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN)==(registration.control==2));
         assert(!atomic_load(&c->control_awake));
         if (registration.control==2) {
             assert(atomic_load(&primer.state)==MD_ENTRY_RESPONSE && primer.receipt==1);
@@ -1271,7 +1271,7 @@ static void registration_retirement(const char *store,int control) {
     struct md_entry_channel *c=&registration.channel;
     assert(c->control_target==parent);
     for (;;) {
-        if (control) md_broker_entry_progress(registration.broker);
+        if (control) md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN);
         unsigned state=atomic_load(&c->state);
         if (state==MD_ENTRY_RESPONSE) break;
         assert(state==MD_ENTRY_REQUEST || state==MD_ENTRY_RUNNING);
@@ -1284,6 +1284,7 @@ static void registration_retirement(const char *store,int control) {
     assert(atomic_load(&c->state)==MD_ENTRY_RESPONSE && c->receipt==1
         && c->outcome==MD_ENTRY_COMPLETED && !c->result);
     if (control) for (unsigned update=0;update<2;++update) {
+        enum md_entry_poll mode=update ? MD_ENTRY_READY_ONLY : MD_ENTRY_ALLOW_SPIN;
         assert(!atomic_load(&c->control_awake));
         int stopped=(PTRACE_EVENT_STOP<<16)|(SIGTRAP<<8)|0x7f;
         assert(!md_broker_hold_event(registration.broker,child,stopped,NULL));
@@ -1291,23 +1292,23 @@ static void registration_retirement(const char *store,int control) {
         atomic_store(&c->state,MD_ENTRY_REQUEST);
         assert(!md_broker_task(registration.broker,child,MD_BROKER_COOPERATIVE,0,0,NULL,0));
         md_broker_entry_wake(registration.broker,child);
-        assert(!md_broker_entry_progress(registration.broker));
+        assert(!md_broker_entry_progress(registration.broker,mode));
         assert(atomic_load(&c->state)==MD_ENTRY_REQUEST);
         if (update) assert(!md_broker_task(registration.broker,child,MD_BROKER_COOPERATIVE,0,0,NULL,1));
         else md_broker_resumed(registration.broker,child);
         /* Resumption alone must target the supervisor, not the worker. */
-        assert(md_broker_entry_progress(registration.broker));
+        assert(md_broker_entry_progress(registration.broker,mode));
         assert(atomic_load(&c->state)==MD_ENTRY_RESPONSE && c->receipt==update+2
             && c->outcome==MD_ENTRY_COMPLETED && !c->result);
         /* A dispatched callback requires one resource-owner progress pass,
          * but an idle channel must not keep the supervisor spinning. */
-        assert(!md_broker_entry_progress(registration.broker));
+        assert(!md_broker_entry_progress(registration.broker,mode));
     }
     if (control) {
         pthread_t publisher;
         assert(!pthread_create(&publisher,NULL,registration_publish,NULL));
         for (;;) {
-            int progress=md_broker_entry_progress(registration.broker);
+            int progress=md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN);
             if (atomic_load_explicit(&c->state,memory_order_acquire)==MD_ENTRY_RESPONSE && c->receipt==131) break;
             if (progress) continue;
             /* EVENT_WAIT: either a cold enrollment or a retained hot request
@@ -1321,16 +1322,16 @@ static void registration_retirement(const char *store,int control) {
             c->sequence=132+2*blocking; c->call.reserved=MD_ENTRY_BUFFER_CONTROL;
             assert(md_entry_publish_request(c,MD_ENTRY_REQUEST));
             md_broker_resumed(registration.broker,c->owner);
-            assert(md_broker_entry_progress(registration.broker));
+            assert(md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
             assert(atomic_load(&c->state)==MD_ENTRY_NATIVE && !atomic_load(&c->control_awake));
-            assert(!md_broker_entry_progress(registration.broker));
+            assert(!md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
             /* Completion after park must enroll the exact control owner,
              * whether the native operation blocked or returned immediately. */
             c->native.result=0; atomic_store(&c->native.state,MD_NATIVE_DONE);
             ++c->sequence; c->call.reserved=MD_ENTRY_EFFECT_DONE;
             assert(md_entry_publish_request(c,MD_ENTRY_REQUEST));
             md_broker_resumed(registration.broker,c->owner);
-            assert(md_broker_entry_progress(registration.broker));
+            assert(md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
             assert(atomic_load(&c->state)==MD_ENTRY_RESPONSE && c->receipt==c->sequence);
         }
         registration.native=0;
@@ -1340,13 +1341,13 @@ static void registration_retirement(const char *store,int control) {
             c->sequence=136+i; c->call.reserved=MD_ENTRY_BUFFER_CONTROL;
             assert(md_entry_publish_request(c,MD_ENTRY_REQUEST));
             md_broker_entry_wake(registration.broker,INT_MAX);
-            assert(!md_broker_entry_progress(registration.broker));
+            assert(!md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
             md_broker_entry_wake(registration.broker,c->owner);
             md_broker_entry_wake(registration.broker,c->owner);
-            assert(md_broker_entry_progress(registration.broker));
+            assert(md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
             assert(c->receipt==136+i && atomic_load(&c->state)==MD_ENTRY_RESPONSE);
             md_broker_entry_wake(registration.broker,c->owner);
-            assert(!md_broker_entry_progress(registration.broker));
+            assert(!md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
         }
     }
     if (control) {
@@ -1354,9 +1355,9 @@ static void registration_retirement(const char *store,int control) {
         ++c->sequence; c->call.reserved=MD_ENTRY_BUFFER_CONTROL;
         assert(md_entry_publish_request(c,MD_ENTRY_REQUEST));
         md_broker_resumed(registration.broker,c->owner);
-        assert(md_broker_entry_progress(registration.broker));
+        assert(md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
         assert(atomic_load(&c->state)==MD_ENTRY_RUNNING && !atomic_load(&c->control_awake));
-        assert(!md_broker_entry_progress(registration.broker));
+        assert(!md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
         registration.retained=0;
         md_broker_entry_reply(registration.broker,c,MD_ENTRY_COMPLETED,0);
         registration.handoff=1;
@@ -1364,11 +1365,11 @@ static void registration_retirement(const char *store,int control) {
         ++c->sequence;
         assert(md_entry_publish_request(c,MD_ENTRY_REQUEST));
         md_broker_resumed(registration.broker,c->owner);
-        assert(md_broker_entry_progress(registration.broker));
+        assert(md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
         /* A burst may hit its fairness bound between the two requests. */
-        if (atomic_load(&c->state)==MD_ENTRY_REQUEST) assert(md_broker_entry_progress(registration.broker));
+        if (atomic_load(&c->state)==MD_ENTRY_REQUEST) assert(md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
         assert(atomic_load(&c->state)==MD_ENTRY_RESPONSE && c->receipt==final);
-        assert(!md_broker_entry_progress(registration.broker));
+        assert(!md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
     }
     assert(write(sockets[0],"c",1)==1); int status;
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
@@ -1388,7 +1389,7 @@ static void registration_retirement(const char *store,int control) {
     }
     md_broker_forget(registration.broker,child);
     md_broker_entry_wake(registration.broker,child);
-    assert(!md_broker_entry_progress(registration.broker));
+    assert(!md_broker_entry_progress(registration.broker,MD_ENTRY_ALLOW_SPIN));
     assert(!md_fs_worker_stop(registration.worker)); md_broker_destroy(registration.broker);
     close(registration.listener); close(sockets[0]);
     md_task_registry_destroy(tasks); md_domain_release(resources.fs);

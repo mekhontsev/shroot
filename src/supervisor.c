@@ -673,7 +673,11 @@ static pid_t wait_event(int *status, struct rusage *usage) {
         }
         --progress_budget;
         progress_start=md_cost_begin(statistics ? &statistics->entry_progress : NULL);
-        int entry_progress=md_broker_entry_progress(broker);
+        /* Do not spend the gap between calls waiting for a guest while
+         * outstanding kernel stops still need collection or delivery. */
+        enum md_entry_progress entry_progress=md_broker_entry_progress(broker,
+            md_task_wait_idle(&task_wait) ? MD_ENTRY_ALLOW_SPIN : MD_ENTRY_READY_ONLY);
+        if (entry_progress==MD_ENTRY_YIELD) progress_budget=0;
         md_cost_end(statistics ? &statistics->entry_progress : NULL,progress_start);
         /* Progress callbacks can finish the last private task without leaving
          * another kernel event. The outer loop uses this same lifetime owner. */

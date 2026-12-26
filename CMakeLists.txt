@@ -648,7 +648,7 @@ if(SHROOT_BUILD_TESTS)
     target_sources(fs_dispatch PRIVATE tests/test_fuse_filesystem.c)
     target_sources(fs_dispatch PRIVATE tests/test_notification_result.c)
     target_sources(fs_dispatch PRIVATE tests/test_broker_identity.c)
-    target_link_options(fs_dispatch PRIVATE -Wl,--wrap=realloc)
+    target_link_options(fs_dispatch PRIVATE -Wl,--wrap=realloc -Wl,--wrap=clock_gettime)
     target_sources(fs_dispatch PRIVATE tests/test_mount_copy_service.c ${src}/mount_copy_service.c
         tests/test_fs_deferred.c)
     target_link_options(fs_dispatch PRIVATE -Wl,--wrap=calloc -Wl,--wrap=flock -Wl,--wrap=md_fs_send_fds -Wl,--wrap=md_received_fds_annotate -Wl,--wrap=process_vm_writev -Wl,--wrap=ioctl -Wl,--wrap=md_fd_order_begin)

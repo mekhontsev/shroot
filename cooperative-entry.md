@@ -496,9 +496,12 @@ request. Registration does not enroll an idle channel. The existing atomic
 park/request handshake removes inactive channels; retirement and resume enroll
 the precise pending caller before waking its owner. Both owners share this
 watch-set implementation and remove membership before task identity reuse.
-Control bursts retain the existing 32-operation/100-microsecond fairness bound
-and round-robin channel selection. Idle spinning is adaptive and bounded; no
-additional service thread is created and native event handling keeps its turn.
+Control bursts select channels round-robin. When clients compete, the supervisor
+checks the other event sources more frequently without forcing active clients
+to wake it again. Idle spinning is adaptive and bounded.
+While child status collection is outstanding or collected stops or exits remain
+queued, the supervisor still services ready control requests but does not spin
+for the next one. This handoff neither consumes nor penalizes spin feedback.
 During an idle control burst the supervisor polls only atomic channel states
 from a snapshot, without the broker mutex. The supervisor owns mapping release;
 no snapshot crosses an entry callback. A worker enrolling another control
@@ -1198,8 +1201,20 @@ after its immediate work (or resource-queue admission), avoiding a redundant
 client wake/park. This is local feedback, not CPU-affinity or scheduler policy.
 When an FD request is already visible, an idle worker yields to its listener
 instead of spending the remaining spin budget waiting for another memory request.
-The worker withdraws its scan at the actual poll boundary; the supervisor
-withdraws its scan when releasing a channel or leaving its bounded burst.
+The worker withdraws its scan at the actual poll boundary. The supervisor
+normally withdraws its scan at the end of a burst. Multiple enrolled control
+channels or a change of the sole client shorten control bursts to four requests
+until 32 consecutive single-client turns have passed. The TID is a scheduling
+hint only. It never authorizes a request or retains a channel mapping.
+
+At this shorter limit or the time bound under contention, the supervisor
+returns to the event loop for a nonblocking check of other sources. Only
+channels served in that turn can retain their active scan. Other channels
+use the normal park handshake. A retained scan obliges the supervisor to
+recheck the live watch list before sleeping; it never reuses a snapshot
+across dispatch. Time away from the channel counts against the original
+25 us idle budget. Only another serviced request can start a new budget.
+
 The shared request/native-result check and producer's wake check form a
 sequentially consistent handshake: work observed during parking forces a
 nonblocking poll, which still services other sources before the next burst.

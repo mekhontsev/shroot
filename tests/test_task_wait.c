@@ -105,9 +105,11 @@ static void terminal_handoff(void) {
     }
     done();
     for (int pid=75;pid<=76;++pid) {
+        assert(!md_task_wait_idle(&w));
         assert(md_task_wait_ready(&w,&status,&usage,0)==pid && WIFEXITED(status) && WEXITSTATUS(status)==37);
         assert(usage.ru_utime.tv_usec==1234);
     }
+    assert(md_task_wait_idle(&w));
     assert(!md_task_wait_ready(&w,&status,NULL,0)); done();
     batch_usage=exit_status=exit_code=0;
 }
@@ -117,9 +119,12 @@ static void drained_bursts(void) {
     int status;
     expect(-1,100,0); expect(-1,101,0); expect(-1,0,0);
     assert(md_task_wait_ready(&w,&status,NULL,0)==100 && w.drained && w.batch);
+    assert(!md_task_wait_idle(&w));
     assert(md_task_wait_ready(&w,&status,NULL,0)==101);
+    assert(md_task_wait_idle(&w));
     assert(!md_task_wait_ready(&w,&status,NULL,0)); done();
     md_task_wait_hint(&w,100);
+    assert(!md_task_wait_idle(&w));
     expect(-1,100,0); expect(-1,101,0); expect(-1,0,0);
     assert(md_task_wait_ready(&w,&status,NULL,1)==100 && w.drained && w.batch);
     assert(md_task_wait_ready(&w,&status,NULL,1)==101); done();
@@ -127,6 +132,7 @@ static void drained_bursts(void) {
     for (unsigned i=0;i<32;++i) expect(-1,200+i,0);
     assert(md_task_wait_ready(&w,&status,NULL,0)==200 && !w.drained && !w.batch);
     for (unsigned i=1;i<32;++i) assert(md_task_wait_ready(&w,&status,NULL,0)==200+(pid_t)i);
+    assert(!md_task_wait_idle(&w));
     done();
     expect(231,231,0);
     assert(md_task_wait_ready(&w,&status,NULL,0)==231 && !w.batch); done();

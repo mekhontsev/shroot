@@ -49,6 +49,7 @@
 #include "fs_continuation.h"
 
 enum { EXECUTION_BURST_CALLS=32, EXECUTION_BURST_NS=100000 };
+enum { CONTROL_SHARED_CALLS=4, CONTROL_QUIET_TURNS=32, CONTROL_SPIN_NS=25000 };
 enum { DISCOVERY_RECENT=16 };
 
 struct operation {
@@ -116,9 +117,14 @@ struct md_namespace_broker {
     } watching[2];
     atomic_uint control_pending;
     pid_t control_target;
-    /* A protocol continuation and the next application syscall have different
-     * arrival patterns. Short internal exchanges must not erase idle misses. */
-    struct md_spin_policy control_spin[2];
+    struct control_schedule {
+        pid_t last;
+        unsigned shared;
+        /* Internal exchanges must not erase application idle misses. Only
+         * this broker's spin history, never a task, survives a yield. */
+        struct md_spin_policy spin[2], *resume;
+        uint64_t idle;
+    } schedule;
     struct {
         struct md_entry_channel **channels;
         size_t capacity;
@@ -155,7 +161,7 @@ struct md_namespace_broker {
 struct task {
     struct task *next;
     struct task *watch_next[2], *watch_previous[2];
-    unsigned watched[2];
+    enum { WATCH_NONE, WATCH_ENROLLED, WATCH_SERVED } watched[2];
     struct task *indexed;
     int pid, eligible, process, borrowed;
     int native_signal_query;
@@ -263,7 +269,7 @@ static void channel_watch(struct task *t,enum md_entry_owner owner) {
     t->watch_next[owner]=w->first;
     if (w->first) w->first->watch_previous[owner]=t;
     w->first=t; ++w->count;
-    t->watched[owner]=1;
+    t->watched[owner]=WATCH_ENROLLED;
 }
 static void channel_unwatch(struct task *t,enum md_entry_owner owner) {
     if (!t->watched[owner]) return;
@@ -273,7 +279,7 @@ static void channel_unwatch(struct task *t,enum md_entry_owner owner) {
     else w->first=next;
     if (next) next->watch_previous[owner]=previous;
     t->watch_next[owner]=t->watch_previous[owner]=NULL;
-    t->watched[owner]=0; --w->count;
+    t->watched[owner]=WATCH_NONE; --w->count;
     if (w->cursor==t) w->cursor=NULL;
 }
 static unsigned pending_target(struct task *t) {
@@ -1736,10 +1742,20 @@ static int channel_finish_scan(struct task *t,enum md_entry_owner owner) {
     channel_unwatch(t,owner);
     return 0;
 }
-static int finish_scan(struct md_namespace_broker *b,enum md_entry_owner owner) {
+static int finish_scan(struct md_namespace_broker *b,enum md_entry_owner owner,int yielding) {
     int pending=0;
     for (struct task *t=b->watching[owner].first,*next;t;t=next) {
         next=t->watch_next[owner];
+        /* Only clients served in this slice can retain a scan across the
+         * event poll. Even continuous traffic must retire idle peers. */
+        if (owner==MD_ENTRY_SUPERVISOR_OWNER && t->watched[owner]==WATCH_SERVED) {
+            t->watched[owner]=WATCH_ENROLLED;
+            if (yielding && channel_available(t)
+                    && atomic_load_explicit(&t->channel->control_awake,memory_order_acquire)) {
+                pending=1;
+                continue;
+            }
+        }
         pending|=channel_finish_scan(t,owner);
     }
     return pending;
@@ -1797,10 +1813,24 @@ static int control_snapshot_ready(const struct md_namespace_broker *b,size_t cou
             return 1;
     return 0;
 }
+/* The same client may re-enroll many times between two slower peers. Use
+ * TIDs only as scheduling hints, never to identify a retained request. */
+static int shared_control_turn(struct control_schedule *s,const struct channel_watch *watch) {
+    if (watch->first) {
+        pid_t first=watch->first->pid;
+        if (watch->count>1 || (s->last && s->last!=first)) s->shared=CONTROL_QUIET_TURNS;
+        else if (s->shared) --s->shared;
+        s->last=first;
+    }
+    return s->shared!=0;
+}
 /* Kernel-only events should not construct the control burst's stack frame. */
-__attribute__((noinline)) static int control_burst(struct md_namespace_broker *b) {
+__attribute__((noinline)) static enum md_entry_progress control_burst(
+        struct md_namespace_broker *b,enum md_entry_poll mode) {
     pthread_mutex_lock(&b->lock);
     struct channel_watch *watch=&b->watching[MD_ENTRY_SUPERVISOR_OWNER];
+    int shared=shared_control_turn(&b->schedule,watch);
+    unsigned limit=shared ? CONTROL_SHARED_CALLS : EXECUTION_BURST_CALLS;
     for (struct task *t=watch->first;t;t=t->watch_next[MD_ENTRY_SUPERVISOR_OWNER]) {
         unsigned state=atomic_load_explicit(&t->channel->state,memory_order_acquire);
         if (state!=MD_ENTRY_NATIVE && state!=MD_ENTRY_PARKED)
@@ -1809,9 +1839,14 @@ __attribute__((noinline)) static int control_burst(struct md_namespace_broker *b
     pthread_mutex_unlock(&b->lock);
     uint64_t start=cooperative_clock(),idle=start;
     unsigned completed=0,checks=0,spin=0;
-    struct md_spin_policy *feedback=NULL;
-    int spinning=0;
-    while (completed<EXECUTION_BURST_CALLS) {
+    struct md_spin_policy *feedback=b->schedule.resume;
+    b->schedule.resume=NULL;
+    if (feedback) {
+        idle=b->schedule.idle;
+        if (start-idle>=CONTROL_SPIN_NS) feedback=NULL;
+    }
+    int spinning=0,yielding=0;
+    for (;;) {
         /* This scan consumes earlier enrollment hints. A later enrollment
          * either joins the locked scan or retains its wake for the next one. */
         atomic_store_explicit(&b->control_pending,0,memory_order_release);
@@ -1823,23 +1858,23 @@ __attribute__((noinline)) static int control_burst(struct md_namespace_broker *b
             t=t->watch_next[MD_ENTRY_SUPERVISOR_OWNER] ? t->watch_next[MD_ENTRY_SUPERVISOR_OWNER] : watch->first; --left;
         }
         if (!left || !t) {
-            spin=feedback ? md_spin_budget(feedback,25000) : 0;
-            size_t count=completed && spin ? control_snapshot(b) : 0;
+            spin=feedback && mode==MD_ENTRY_ALLOW_SPIN ? md_spin_budget(feedback,CONTROL_SPIN_NS) : 0;
+            size_t count=spin ? control_snapshot(b) : 0;
             pthread_mutex_unlock(&b->lock);
             if (!count) break;
             spinning=1;
-            int expired=0;
             for (;;) {
                 if (!(checks++%8)) {
                     uint64_t now=cooperative_clock();
                     if (!now || now-idle>=spin || now-start>=EXECUTION_BURST_NS) {
-                        md_spin_result(feedback,0); expired=1; break;
+                        yielding=shared && now && now-idle<spin;
+                        if (!yielding) md_spin_result(feedback,0);
+                        goto settled;
                     }
                 }
                 if (control_snapshot_ready(b,count)) break;
                 __asm__ volatile("yield" ::: "memory");
             }
-            if (expired) break;
             continue;
         }
         watch->cursor=t;
@@ -1847,6 +1882,7 @@ __attribute__((noinline)) static int control_burst(struct md_namespace_broker *b
         uint64_t sequence=c->sequence;
         int admitted=!t->recovering && md_entry_next_sequence(t->sequence,sequence);
         t->sequence=sequence; t->control_active=1; ++t->borrowed;
+        if (shared) t->watched[MD_ENTRY_SUPERVISOR_OWNER]=WATCH_SERVED;
         atomic_store_explicit(&c->state,MD_ENTRY_RUNNING,memory_order_release);
         md_activity_event(ACT_CHANNEL,t->pid);
         int receipt=c->call.reserved==MD_ENTRY_FD_CONTROL && c->call.number==MD_FD_CLOSE_TICKET_DONE;
@@ -1859,7 +1895,7 @@ __attribute__((noinline)) static int control_burst(struct md_namespace_broker *b
         else channel_reply(b,c,sequence,MD_ENTRY_DECLINED,0);
         /* Only this thread publishes execution_action. Guest request bytes may
          * already belong to the next sequence and cannot classify this reply. */
-        feedback=&b->control_spin[c->execution_action==MD_EXECUTION_GUEST];
+        feedback=&b->schedule.spin[c->execution_action==MD_EXECUTION_GUEST];
         pthread_mutex_lock(&b->lock);
         t->control_active=0;
         unsigned target=task_operation_retired(b,t);
@@ -1867,21 +1903,35 @@ __attribute__((noinline)) static int control_burst(struct md_namespace_broker *b
         pthread_mutex_unlock(&b->lock);
         wake_target(b,target);
         ++completed; idle=cooperative_clock(); checks=0;
-        if (!idle || idle-start>=EXECUTION_BURST_NS) break;
+        if (!idle) break;
+        if (completed==limit || idle-start>=EXECUTION_BURST_NS) {
+            yielding=shared;
+            break;
+        }
     }
+settled:
     pthread_mutex_lock(&b->lock);
-    if (finish_scan(b,MD_ENTRY_SUPERVISOR_OWNER))
+    if (finish_scan(b,MD_ENTRY_SUPERVISOR_OWNER,yielding)) {
+        if (yielding && mode==MD_ENTRY_ALLOW_SPIN) {
+            /* Other event sources consume the same idle budget. No task
+             * pointer or channel snapshot survives the return to dispatch. */
+            b->schedule.resume=feedback;
+            b->schedule.idle=idle;
+        }
         atomic_store_explicit(&b->control_pending,1,memory_order_release);
+    }
     pthread_mutex_unlock(&b->lock);
+    if (yielding) return MD_ENTRY_YIELD;
     /* A callback may enqueue work behind a resource owner whose progress ran
      * before this burst. Revisit those owners before sleeping, even when this
      * channel now waits for their response and has no further runnable call. */
-    return completed || atomic_load_explicit(&b->control_pending,memory_order_acquire)!=0;
+    return completed || atomic_load_explicit(&b->control_pending,memory_order_acquire)
+        ? MD_ENTRY_PROGRESS : MD_ENTRY_QUIET;
 }
-int md_broker_entry_progress(struct md_namespace_broker *b) {
+enum md_entry_progress md_broker_entry_progress(struct md_namespace_broker *b,enum md_entry_poll mode) {
     /* The scan consumes enrollment; an empty check is read-only. */
     return b && b->entry && atomic_load_explicit(&b->control_pending,memory_order_acquire)
-        ? control_burst(b) : 0;
+        ? control_burst(b,mode) : MD_ENTRY_QUIET;
 }
 /* The existing worker owns execution. A bounded burst cannot starve ordinary
  * notifications, resource turns, RPC peers, watches or shutdown. */
@@ -2050,7 +2100,7 @@ static int prepare_wait(void *context) {
     struct md_namespace_broker *b=context;
     if (!atomic_load_explicit(&b->cooperative_count,memory_order_acquire)) return 0;
     pthread_mutex_lock(&b->lock);
-    int pending=finish_scan(b,MD_ENTRY_WORKER_OWNER);
+    int pending=finish_scan(b,MD_ENTRY_WORKER_OWNER,0);
     pthread_mutex_unlock(&b->lock);
     return pending;
 }

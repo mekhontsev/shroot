@@ -27,6 +27,11 @@ struct md_task_wait {
     } pending[32];
     int drained, batch;
 };
+/* A general wait can drain the kernel and still leave collected stops or
+ * handed-off exits here. A directed miss cannot establish an idle queue. */
+static inline int md_task_wait_idle(const struct md_task_wait *w) {
+    return w->drained && !w->pending_count && !w->exit_first;
+}
 void md_task_wait_track(struct md_task_wait *, struct md_task_wait_member *, pid_t);
 void md_task_wait_untrack(struct md_task_wait *, struct md_task_wait_member *);
 /* A private child's final status proves it has dropped its mm. Leave it in

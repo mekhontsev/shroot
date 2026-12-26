@@ -40,9 +40,12 @@ void md_broker_entry_target(struct md_namespace_broker *,pid_t);
 /* Supervisor-thread hint only. Validates the current task/channel request;
  * stale hints cannot resume a stopped task or execute an old packet. */
 void md_broker_entry_wake(struct md_namespace_broker *,pid_t);
-/* Bounded supervisor-owned control dispatch. Returns progress or pending work;
- * revisit resource owners before sleeping when nonzero. Worker IO stays independent. */
-int md_broker_entry_progress(struct md_namespace_broker *);
+/* Both modes service ready requests. Only an otherwise idle supervisor may
+ * wait for a follow-up. Revisit resource owners before sleeping when nonzero. */
+enum md_entry_poll { MD_ENTRY_READY_ONLY, MD_ENTRY_ALLOW_SPIN };
+/* A yield also requires checking the other event sources before resuming. */
+enum md_entry_progress { MD_ENTRY_QUIET, MD_ENTRY_PROGRESS, MD_ENTRY_YIELD };
+enum md_entry_progress md_broker_entry_progress(struct md_namespace_broker *,enum md_entry_poll);
 struct md_fd_absence;
 struct md_fd_order;
 void md_broker_entry_absence(struct md_namespace_broker *,int,struct md_entry_channel *,const struct md_fd_absence *);
