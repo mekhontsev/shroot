@@ -4,6 +4,7 @@
 #include "fd_receipt.h"
 #include "command_image.h"
 #include "fd_channel.h"
+#include "fd_inbox.h"
 #include "received_info.h"
 #include <fcntl.h>
 
@@ -81,7 +82,7 @@ struct md_fs_buffer_frame {
     uint64_t source_device, source_inode;
     union {
         struct { uint64_t request; unsigned mask; int number; } export;
-        struct { uint64_t name; int recipient; } inbox;
+        struct md_fd_inbox_address inbox;
         unsigned open_limit;
     };
     char source[64+NAME_MAX];

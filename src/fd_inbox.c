@@ -37,6 +37,11 @@ int md_fd_inbox_open(uint64_t *name) {
     memcpy(name,address.sun_path+1,NAME_BYTES);
     return socket;
 }
+int md_fd_inbox_publish(struct md_fd_inbox_address *address) {
+    int listener=md_fd_inbox_open(&address->name);
+    if (listener>=0) address->recipient=(pid_t)RAW0(getpid);
+    return listener;
+}
 static int authenticate(int socket,pid_t expected) {
     pid_t actual=0;
     long error=md_fs_peer(socket,&actual);

@@ -13,6 +13,10 @@
  * kernel peer credentials authenticate both ends. No open channel survives
  * the handoff. A negative acknowledgement discards any queued right. */
 int md_fd_inbox_open(uint64_t *name);
+/* An exporting task needs both the route and the expected peer. The
+ * listener and the identity of the expected sender stay with the owner. */
+struct md_fd_inbox_address { uint64_t name; pid_t recipient; };
+int md_fd_inbox_publish(struct md_fd_inbox_address *);
 /* A cold scalar receiver publishes a private reply endpoint to a one-shot
  * mailbox. Only the authenticated endpoint receives the application right.
  * If temporary endpoints do not fit, the table owner can lend its turn. */

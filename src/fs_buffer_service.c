@@ -500,9 +500,8 @@ static int export_begin(struct md_fs_buffer_request *r) {
                 || r->request.operation==MD_FS_WATCH_READ || r->request.operation==MD_FS_WATCH_CONTAINS
                 || r->request.operation==MD_FS_WATCH_BYTES || r->request.operation==MD_FS_WATCH_REMOVE
                 || r->export_pins)) {
-        r->inbox=md_fd_inbox_open(&r->output->inbox.name);
+        r->inbox=md_fd_inbox_publish(&r->output->inbox);
         if (r->inbox<0) return r->inbox;
-        r->output->inbox.recipient=getpid();
         r->output->input.base[0]=r->request.directory[0];
         r->exporting=1;
         r->service->complete(r,r->actor,MD_FS_BUFFER_ONESHOT_EXPORT);
