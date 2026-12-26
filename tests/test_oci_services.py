@@ -170,7 +170,7 @@ class Suite(FixtureWatchdog):
         if session is not None and kernel_profile is None:
             kernel_profile = os.environ.get('SHROOT_TEST_KERNEL_PROFILE',
                 session.get('kernelProfile', {}).get('profile', 'native'))
-        self.kernel_profile = KernelProfile(kernel_profile)
+        self.kernel_profile = KernelProfile('native' if native_only and kernel_profile is None else kernel_profile)
         if self.kernel_profile.options and not build and session is None:
             raise ValueError('Kernel profiles require an explicit fixture build, not installed APK helpers')
         selected = executor or os.environ.get('SHROOT_TEST_EXECUTOR', 'local')
