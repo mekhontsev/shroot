@@ -7,6 +7,7 @@
 #include "test_capabilities.h"
 #include "test_private_files.h"
 #include "test_fd_count.h"
+#include "fd_inbox.h"
 #include "test_fd_flags.h"
 #include "test_robust_abi.h"
 #include "test_seized_child.h"
@@ -4097,6 +4098,43 @@ static void shared_table_capture(int unavailable) {
     assert(write(c.release[1],"x",1)==1 && !pthread_join(worker,NULL));
     close(file);
     for (unsigned i=0;i<2;++i) { close(c.ready[i]); close(c.release[i]); }
+}
+static void single_capture(void) {
+    unsigned before=md_test_open_fds();
+    enum { NO_SLOT, CANCEL_OFFER, CANCEL_RECEIPT, ACCEPT };
+    for (int step=NO_SLOT;step<=ACCEPT;++step) {
+        struct md_fd_capture capture={0};
+        struct md_fd_capture_frame frame;
+        int pair[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair));
+        assert(md_fd_capture_once(&capture,getpid(),&frame)==MD_FD_CAPTURE_ONCE);
+        if (step==NO_SLOT) {
+            assert(md_fd_capture_sent(&capture,-EMFILE)==-EMFILE);
+        } else {
+            assert(!md_fd_inbox_offer(frame.inbox.name,frame.inbox.recipient,pair[0]));
+            assert(md_test_open_fds()==before+3);
+            /* The queued right, not the current occupant of its source slot,
+             * must keep the original peer alive through acknowledgement. */
+            assert(dup3(pair[1],pair[0],O_CLOEXEC)==pair[0]);
+            if (step!=CANCEL_OFFER) {
+                assert(!md_fd_capture_sent(&capture,0));
+                assert(!md_fd_capture_progress(&capture,NULL,getpid(),1,MD_FD_CAPTURE_EXACT,&frame));
+                if (step==ACCEPT) {
+                    struct md_received_fds *v=md_fd_capture_take(&capture);
+                    assert(v && v->count==1 && (fcntl(v->fds[0],F_GETFD)&FD_CLOEXEC));
+                    char byte;
+                    assert(write(pair[1],"x",1)==1 && recv(v->fds[0],&byte,1,MSG_DONTWAIT)==1 && byte=='x');
+                    md_received_fds_release(v);
+                }
+            }
+        }
+        md_fd_capture_cancel(&capture);
+        close(pair[0]);
+        char byte;
+        assert(!recv(pair[1],&byte,1,MSG_DONTWAIT));
+        close(pair[1]);
+        assert(md_test_open_fds()==before);
+    }
+    puts("PASS one-shot capture: exact socket, slot reuse, rejection and cancellation");
 }
 static void native_capture(void) {
     int process=-1;
@@ -13236,6 +13274,7 @@ int main(int argc,char **argv) {
     processor_controls();
     svc_client_lifetime();
     receive_layouts();
+    single_capture();
     native_capture();
     duplicate_retirement_order();
     host_view_transitions();

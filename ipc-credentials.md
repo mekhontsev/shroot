@@ -559,7 +559,14 @@ Single-socket identity queries without an existing channel use a one-shot
 transfer when native capture is unavailable.
 
 Without native capture or an admitted channel, a potentially blocking receive
-exports just the socket before IO. The caller must remain interruptible: a
+exports just the socket before IO. The caller offers the open description
+through a one-shot Unix connection under the file-table turn. Both endpoints
+check the peer PID. The caller closes its temporary endpoint before acknowledging
+the offer, leaving the slot available for received rights. If the table is full
+or the internal transfer hits the in-flight quota, the same turn protects a
+private snapshot instead. Neither case replays application IO.
+
+The caller must remain interruptible: a
 signal sent to it cannot wake a helper blocked in its place. Only an unfiltered
 receive with a per-call nonblocking guarantee (MSG_DONTWAIT or MSG_ERRQUEUE)
 and no reduced descriptor limit can receive in a private-table helper.
@@ -588,8 +595,8 @@ Guest-filtered operations use brokered IO. Capturing the input socket and
 installing received rights are separate decisions. Without direct capture,
 an admitted, unambiguous table channel can export the socket, including a
 channel admitted by a CLONE_FILES peer. If a brokered receive can accept
-descriptors and has no such channel, a private snapshot exports just the
-socket before IO. This leaves the receiver's slots available. The caller's
+descriptors and has no such channel, it uses the same single-socket export
+before IO. This leaves the receiver's slots available. The caller's
 original control capacity, not private space for credentials, determines
 whether any entry can receive a descriptor.
 With a reduced descriptor limit, even an unfiltered nonblocking receive

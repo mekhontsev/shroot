@@ -1,6 +1,7 @@
 #include "socket_abi.h"
 #include "descriptor_capture.h"
 #include "fd_capture.h"
+#include "fd_inbox.h"
 #include "adapter_buffer.h"
 #include "raw.h"
 #include "interception.h"
@@ -28,6 +29,10 @@ long md_descriptor_capture_inputs(long state,struct md_fd_capture_frame *f,const
             fd=md_guest_channel_result(p->admit,fd,1);
             if (fd<0) return md_guest_buffer_control(p->sent,fd,0);
             state=md_guest_buffer_control(p->ready,0,0);
+        } else if (state==MD_FD_CAPTURE_ONCE) {
+            if (count!=1) return -EPROTO;
+            long sent=numbers[0]<0 ? -EBADF : md_fd_inbox_offer(f->inbox.name,f->inbox.recipient,numbers[0]);
+            state=md_guest_buffer_control(p->sent,sent,0);
         } else if (state==MD_FD_CAPTURE_CHECK) {
             struct md_fd_channel_observation *o=&f->observation;
             *o=(struct md_fd_channel_observation){.length=sizeof(o->cookie)};

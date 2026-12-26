@@ -646,6 +646,15 @@ static void ipc_capture_private_finish(struct thread *t,struct md_task_helper_re
     ipc_capture_finish(t,result);
 }
 
+static int ipc_capture_pending(const struct thread *t,unsigned command) {
+    const struct outgoing_owner *out=t->io.outgoing;
+    if (out) return out->brokered && out->stage==OUTGOING_CAPTURE;
+    const struct receive_owner *in=t->io.receive;
+    if (!in || !in->brokered || in->ready) return 0;
+    if (in->capture.sender) return command==MD_FS_BUFFER_IPC_CAPTURE_SENT;
+    return in->capture.channel!=NULL;
+}
+
 static void ipc_capture_step(struct thread *t, unsigned command, long value) {
     struct outgoing_owner *out=t->io.outgoing;
     struct receive_owner *in=t->io.receive;
@@ -656,14 +665,19 @@ static void ipc_capture_step(struct thread *t, unsigned command, long value) {
     struct md_fd_capture_frame *frame=error ? NULL : out
         ? &((struct md_task_outgoing_frame *)span.data)->scratch.capture.capture
         : &((struct md_task_receive_frame *)span.data)->capture;
-    if (!error && command==MD_FS_BUFFER_IPC_CAPTURE_SENT) error=md_fd_capture_sent(capture,value);
-    /* A receive or a payload-only send acquires the socket, not an
-     * application right. Never retry a guest SCM_RIGHTS send over quota. */
-    if (error==-ETOOMANYREFS && capture->packet.channel && (!out || out->input.count==1)) {
-        int socket=out ? out->input.keep[0] : in->request.socket;
-        error=task_export_retry(t,order,&socket,1,ipc_capture_private_finish);
-        if (error==MD_OPERATION_PENDING) {
-            md_fd_capture_cancel(capture); return;
+    if (!error && command==MD_FS_BUFFER_IPC_CAPTURE_SENT) {
+        error=md_fd_capture_sent(capture,value);
+        /* Only retry an internal socket export, before any application IO.
+         * A full sender table needs private space, not a higher rights quota. */
+        int no_slot=error==-EMFILE && capture->sender;
+        int quota=error==-ETOOMANYREFS && (capture->packet.channel || capture->sender)
+            && (!out || out->input.count==1);
+        if (no_slot || quota) {
+            int socket=out ? out->input.keep[0] : in->request.socket;
+            md_fd_capture_cancel(capture);
+            error=quota ? task_export_retry(t,order,&socket,1,ipc_capture_private_finish)
+                : task_export_private(t,order,&socket,1,ipc_capture_private_finish);
+            if (error==MD_OPERATION_PENDING) return;
         }
     }
     if (!error && command==MD_FS_BUFFER_IPC_CAPTURE_OBSERVED)
@@ -895,9 +909,14 @@ void receive_start(struct thread *t) {
         /* An ordinary IP send with control data needs the socket's true
          * domain, not a persistent FD for rights it cannot transfer. */
         if (!reuse && receive_needs_snapshot(t,owner)) {
-            /* A new channel would occupy a rights slot. Snapshot only
-             * the socket and release the table turn before waiting. */
+            /* The source turn ends before IO. A one-shot handoff returns
+             * its slot before any application rights can be installed. */
             owner->started=owner->brokered=1;
+            struct md_buffer_span span;
+            CHECK(!md_buffer_span(&t->fs.buffer,&span));
+            struct md_task_receive_frame *frame=span.data;
+            int next=md_fd_capture_once(&owner->capture,t->tgid,&frame->capture);
+            if (next>0) { buffer_reply(t,next); return; }
             error=task_export_private(t,&owner->files,&owner->request.socket,1,ipc_capture_private_finish);
             if (error==MD_OPERATION_PENDING) return;
         }
@@ -1016,9 +1035,7 @@ void io_buffer_control(struct thread *t,const struct supervisor_control_request 
     case MD_FS_BUFFER_IPC_CAPTURE_READY:
     case MD_FS_BUFFER_IPC_CAPTURE_SENT:
     case MD_FS_BUFFER_IPC_CAPTURE_OBSERVED:
-        if (control->args[1] || t->phase!=DISPATCHING
-                || !((t->io.outgoing && t->io.outgoing->brokered && t->io.outgoing->stage==OUTGOING_CAPTURE)
-                    || (t->io.receive && t->io.receive->brokered && !t->io.receive->ready && t->io.receive->capture.channel))) break;
+        if (control->args[1] || t->phase!=DISPATCHING || !ipc_capture_pending(t,control->command)) break;
         if (r) {
             if (t->io.outgoing) t->io.outgoing->continuation=*r;
             else t->io.receive->continuation=*r;

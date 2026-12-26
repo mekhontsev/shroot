@@ -1,4 +1,5 @@
 #include "fd_capture.h"
+#include "fd_inbox.h"
 #include "task_descriptor.h"
 #include <errno.h>
 #include <unistd.h>
@@ -21,14 +22,29 @@ int md_fd_capture_native(pid_t actor,int *process,const int *numbers,unsigned co
 }
 
 void md_fd_capture_cancel(struct md_fd_capture *c) {
+    if (c->sender) close(c->listener);
     md_fd_channel_capture_cancel(&c->packet);
     md_received_fds_release(c->result);
     md_fd_channel_release(c->channel);
     *c=(struct md_fd_capture){0};
 }
+int md_fd_capture_once(struct md_fd_capture *c,pid_t sender,struct md_fd_capture_frame *out) {
+    if (sender<=0 || c->channel || c->result) return -EINVAL;
+    int error=md_received_fds_reserve(&c->result,1);
+    if (error) return error;
+    c->listener=md_fd_inbox_publish(&out->inbox);
+    if (c->listener<0) {
+        error=c->listener;
+        md_fd_capture_cancel(c);
+        return error;
+    }
+    c->sender=sender; c->count=1;
+    return MD_FD_CAPTURE_ONCE;
+}
 int md_fd_capture_progress(struct md_fd_capture *c, struct md_fd_origins *files, pid_t group,
         unsigned count,enum md_fd_capture_mode mode,struct md_fd_capture_frame *out) {
-    if (!count || count>MD_FD_CAPTURE_MAX || c->packet.channel || (c->count && c->count!=count)) return -EINVAL;
+    if (!count || count>MD_FD_CAPTURE_MAX || c->packet.channel || c->sender || (c->count && c->count!=count)) return -EINVAL;
+    if (c->result && c->result->count==count) return 0;
     int error=0;
     if (!c->result) {
         error=md_received_fds_reserve(&c->result,count);
@@ -51,7 +67,6 @@ int md_fd_capture_progress(struct md_fd_capture *c, struct md_fd_origins *files,
     if (c->endpoint<0) return MD_FD_CAPTURE_ADMIT;
     if (c->result->truncated) return 0;
     unsigned n=md_fd_capture_chunk(count-offset);
-    if (!n) return 0;
     error=md_fd_channel_capture_vector_begin(c->channel,group,n,c->result,mode,&c->packet);
     if (error) return error;
     out->count=n; out->token=c->packet.request;
@@ -69,6 +84,14 @@ int md_fd_capture_admit(struct md_fd_capture *c,struct md_fd_origins *files,cons
 }
 int md_fd_capture_sent(struct md_fd_capture *c,long sent) {
     if (sent<0) return (int)sent;
+    if (c->sender) {
+        if (sent) return -EPROTO;
+        int fd=md_fd_inbox_take(c->listener,c->sender);
+        c->sender=0;
+        if (fd<0) return fd;
+        c->result->fds[c->result->count++]=fd;
+        return 0;
+    }
     if (!c->packet.channel) return -EINVAL;
     if (sent!=sizeof(uint64_t)) return -EPROTO;
     return md_fd_channel_capture_vector_finish(&c->packet);

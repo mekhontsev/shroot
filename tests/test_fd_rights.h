@@ -3,6 +3,7 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 
@@ -22,7 +23,9 @@ static inline void md_test_send_fds(int socket, const int *fds, unsigned count, 
     header->cmsg_type = SCM_RIGHTS;
     header->cmsg_len = CMSG_LEN(bytes);
     memcpy(CMSG_DATA(header), fds, bytes);
-    assert(sendmsg(socket, &msg, MSG_NOSIGNAL | flags) == 1);
+    ssize_t sent=sendmsg(socket, &msg, MSG_NOSIGNAL | flags);
+    if (sent!=1) perror("sendmsg rights");
+    assert(sent==1);
 }
 
 static inline void md_test_receive_fds(int socket, int *fds, unsigned count, int flags) {
