@@ -12,6 +12,9 @@ struct mdi_node;
 struct mdi_publication_watch {
     char parent[33],object[33],name[NAME_MAX+1];
     ino_t directory,child;
+    /* A path preflight retains its verified directory across one marker. */
+    ino_t ancestor;
+    char parent_name[NAME_MAX+1];
 };
 int mdi_publication_marker(struct mdi_publication_watch *,const char *);
 int mdi_publication_pin_marker(const char *,char object[33],ino_t *inode);

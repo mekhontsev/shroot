@@ -75,9 +75,16 @@ int mdi_publication_marker(struct mdi_publication_watch *watch,const char *name)
         }
         if (strlen(fields)<=96 || !md_hex_id_field(fields) || !md_hex_id_field(fields+32)
                 || !md_hex_id_field(fields+64)) return 0;
-        memcpy(watch->parent,fields,32); memcpy(watch->object,fields+32,32);
         char number[17]={0};
-        memcpy(number,fields+64,16); watch->directory=strtoull(number,NULL,16);
+        memcpy(number,fields+64,16);
+        ino_t directory=strtoull(number,NULL,16);
+        watch->ancestor=0;
+        if (directory==watch->child && !memcmp(watch->object,fields,32)) {
+            watch->ancestor=watch->directory;
+            strcpy(watch->parent_name,watch->name);
+        }
+        memcpy(watch->parent,fields,32); memcpy(watch->object,fields+32,32);
+        watch->directory=directory;
         memcpy(number,fields+80,16); watch->child=strtoull(number,NULL,16);
         strcpy(watch->name,fields+96);
         return 1;
@@ -472,7 +479,6 @@ void mdi_publication_close(struct md_inode_store *s) {
 static int prepare(struct md_inode_store *s,const struct mdi_node *parent,
         struct mdi_publication_entry *batch,size_t count,int chain,int watched) {
     int directory=-1,r=0;
-    const struct mdi_publication_entry *pin=NULL;
     for (size_t i=0;!r && i<count;++i) {
         struct mdi_publication_entry *p=batch+i;
         int nested=chain && i,continued=chain && i+1<count;
@@ -529,24 +535,11 @@ static int prepare(struct md_inode_store *s,const struct mdi_node *parent,
         if (!r && p->kind!=S_IFLNK) r=mdi_sync(s,fd);
         if (!r && !i) r=mdi_sync(s,directory);
         if (continued) {
-            int closed=pin ? close_path_pin(s,directory,pin->object,pin->inode,watched)
-                : (close(directory),0);
-            if (!r) r=closed;
-            pin=NULL;
+            close(directory);
             directory=fd;
-            if (!r && watched) {
-                directory=openat(fd,".",O_PATH|O_CLOEXEC|O_DIRECTORY);
-                if (directory<0) r=-errno;
-                else pin=p;
-                close(fd);
-            }
         } else close(fd);
     }
-    if (directory>=0) {
-        int closed=pin ? close_path_pin(s,directory,pin->object,pin->inode,watched)
-            : (close(directory),0);
-        if (!r) r=closed;
-    }
+    if (directory>=0) close(directory);
     return r;
 }
 static int promote(struct md_inode_store *s,const struct mdi_node *parent,

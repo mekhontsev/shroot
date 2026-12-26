@@ -29,7 +29,7 @@ struct subscription {
     struct subscription *next;
     int wd, native, native_kind, detached;
     ino_t watched_inode;
-    unsigned mask,provider_events,private_open;
+    unsigned mask,provider_events,private_self,private_child;
     char object[33];
     int64_t after;
     struct watch_source *source;
@@ -494,6 +494,18 @@ static int private_pair(unsigned *pending,unsigned mask) {
     if ((mask&IN_CLOSE_NOWRITE) && *pending) { *pending=0; return 1; }
     return 0;
 }
+static int private_open_event(struct subscription *p,const struct mdi_publication_watch *opening,
+        const struct inotify_event *event) {
+    /* During descent the same watch can see an open on itself and on its
+     * child before either closes. Only the previous edge may still close. */
+    int previous=(event->mask&IN_CLOSE_NOWRITE) && opening->ancestor;
+    if (!event->len)
+        return (p->watched_inode==opening->child || (previous && p->watched_inode==opening->directory))
+            && private_pair(&p->private_self,event->mask);
+    return ((p->watched_inode==opening->directory && !strcmp(event->name,opening->name)) ||
+            (previous && p->watched_inode==opening->ancestor && !strcmp(event->name,opening->parent_name)))
+        && private_pair(&p->private_child,event->mask);
+}
 static int native_event(struct md_inode_watches *w, struct watch_source *backend, const struct inotify_event *event) {
     struct md_inode_store *s=backend->store;
     if (event->mask & IN_Q_OVERFLOW) {
@@ -527,8 +539,7 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
             if (pin==2) { backend->private_pin[0]=0; return 0; }
         }
         if (event->len && mdi_publication_marker(&backend->promotion,event->name)) {
-            /* A sibling batch holds one open parent across body markers.
-             * A path closes each parent before opening the next one. */
+            /* A sibling batch holds one open parent across body markers. */
             if (backend->publishing!=PUBLICATION_BODY) backend->private_directory=0;
             backend->publishing=*backend->promotion.object ? PUBLICATION_BODY : PUBLICATION_SCAN;
             backend->private_body=0;
@@ -666,9 +677,7 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
                 if ((mask&IN_CLOSE_NOWRITE) && !event->len && *backend->private_pin &&
                         p->watched_inode==backend->private_pin_inode) mask=0;
                 if (p->provider) mask&=IN_ALL_EVENTS&~p->provider_events;
-                else if (opening && *p->object && (event->len ?
-                        p->watched_inode==opening->directory && !strcmp(event->name,opening->name) :
-                        p->watched_inode==opening->child) && private_pair(&p->private_open,mask)) mask=0;
+                else if (opening && *p->object && private_open_event(p,opening,event)) mask=0;
                 else if (p->native_kind) {
                     /* The store takes over self events at publication. A
                      * directory still owns the kernel watch on child names. */

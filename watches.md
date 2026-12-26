@@ -109,8 +109,12 @@ observable or the check is inconclusive, eligible ordinary non-truncating
 opens use the live descriptor slot for identity. The worker verifies the
 backing before opening and verifies the returned file itself. No events are
 removed from subscriber queues to compensate for internal opens.
-Publication brackets its own `O_PATH` close with object-specific markers on
-these kernels, so a close from a retained guest descriptor is still delivered.
+During path publication the verified directory stays open as the next
+parent. The reader matches self and named child opens separately and retains
+the previous path component for its delayed close. No second directory pin
+is needed. Publication brackets a regular file's private `O_PATH` close with
+object-specific markers on these kernels. A retained guest descriptor's
+close is still delivered.
 
 ## Descriptors And Delivery
 

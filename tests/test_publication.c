@@ -389,6 +389,30 @@ static void count_publications(enum md_inode_checkpoint point,void *context) {
     if (point==MD_PUBLICATION_INTENT || point==MD_PUBLICATION_CATALOGUED || point==MD_PUBLICATION_STAGED)
         ++count[point];
 }
+struct chain_observation {
+    unsigned count[MD_PUBLICATION_STAGED+1];
+    int retained;
+};
+static void observe_chain(enum md_inode_checkpoint point,void *context) {
+    struct chain_observation *o=context;
+    count_publications(point,o->count);
+    if (point==MD_PUBLICATION_INTENT && o->retained>=0) assert(!close(o->retained));
+}
+static void check_directory_close(struct md_inode_store *s,int observer,int parent,int child) {
+    char data[512];
+    ssize_t n=md_inode_watch_read(s,observer,data,sizeof(data),NULL,NULL);
+    assert(n>0);
+    unsigned named=0,self=0;
+    for (size_t at=0;at<(size_t)n;) {
+        struct md_test_watch_event e;
+        assert(md_test_watch_next(data,(size_t)n,&at,&e));
+        assert(e.mask==(IN_CLOSE_NOWRITE|IN_ISDIR));
+        if (e.wd==parent && !strcmp(e.name,"b")) ++named;
+        else if (e.wd==child && !*e.name) ++self;
+        else assert(0);
+    }
+    assert(named==1 && self==1 && !md_inode_watch_bytes(s,observer));
+}
 static void chain(const char *path,int interrupt,int cold) {
     struct md_inode_store *s;
     int root,other=setup(path,&s,&root);
@@ -405,17 +429,23 @@ static void chain(const char *path,int interrupt,int cold) {
         assert(!futimens(held[i],times) && !md_inode_fstat(s,held[i],&expected[i]));
     }
     if (interrupt<0) {
+        struct chain_observation io={.retained=-1};
+        if (interrupt==-2) {
+            io.retained=openat(held[0],"b",O_RDONLY|O_DIRECTORY);
+            assert(io.retained>=0);
+        }
         int observer=md_inode_watch_create(s,IN_NONBLOCK); assert(observer>=0);
+        int wd[3];
         for (int i=0;i<3;i++)
-            assert(md_inode_watch_add(s,observer,held[i],IN_OPEN|IN_CLOSE|IN_MOVE_SELF|IN_MOVE)>0);
+            assert((wd[i]=md_inode_watch_add(s,observer,held[i],IN_OPEN|IN_CLOSE|IN_MOVE_SELF|IN_MOVE))>0);
         assert(!md_inode_watch_bytes(s,observer));
-        unsigned count[MD_PUBLICATION_STAGED+1]={0};
-        md_inode_observe(s,count_publications,count);
+        md_inode_observe(s,observe_chain,&io);
         assert(!md_inode_link(s,-1,names[2],-1,"alias",0));
         md_inode_observe(s,NULL,NULL);
-        assert(count[MD_PUBLICATION_INTENT]==1 && count[MD_PUBLICATION_CATALOGUED]==1 &&
-            count[MD_PUBLICATION_STAGED]==1);
-        assert(!md_inode_watch_bytes(s,observer));
+        assert(io.count[MD_PUBLICATION_INTENT]==1 && io.count[MD_PUBLICATION_CATALOGUED]==1 &&
+            io.count[MD_PUBLICATION_STAGED]==1);
+        if (io.retained>=0) check_directory_close(s,observer,wd[0],wd[1]);
+        else assert(!md_inode_watch_bytes(s,observer));
         close(observer);
     } else {
         pid_t pid=fork(); assert(pid>=0);
@@ -897,7 +927,7 @@ static void overlay_sync_batch(const char *path) {
 int main(int argc,char **argv) {
     assert(argc==2 && argv[1][0]=='/' && !mkdir(argv[1],0700));
     char path[PATH_MAX];
-    for (int move=-1;move<3;++move) for (int cold=0;cold<=(move>=0);++cold) {
+    for (int move=-2;move<3;++move) for (int cold=0;cold<=(move>=0);++cold) {
         snprintf(path,sizeof(path),"%s/chain-%d-%d",argv[1],move,cold);
         chain(path,move,cold);
     }
