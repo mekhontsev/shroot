@@ -4,6 +4,7 @@ import argparse
 from contextlib import nullcontext
 from pathlib import Path
 
+from fixture_executor import FixtureExecutor
 from test_oci_services import Suite
 
 
@@ -23,8 +24,11 @@ def main():
     target.add_argument('--scratch', action='store_true', help='Use a disposable minimal guest')
     parser.add_argument('--host-without-clone3', action='store_true',
                         help='Exercise both guest entries with an inherited clone3 TRAP')
+    FixtureExecutor.add_argument(parser)
     args = parser.parse_args()
-    suite = Suite(args.output or args.build, args.build, executor='local' if args.host_without_clone3 else None)
+    if args.host_without_clone3 and args.executor != 'local':
+        parser.error('--host-without-clone3 requires the local launcher')
+    suite = Suite(args.output or args.build, args.build, executor=args.executor)
     mount = '/tmp/md-clone-' + suite.report['id']
     try:
         if args.scratch:

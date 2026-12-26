@@ -551,9 +551,10 @@ static int task_call_event(struct md_task_call *f,int status,int collect) {
 }
 static int checked_event(struct md_task_call *f,int status,int collect) {
     int result=task_call_event(f,status,collect);
-    if (result==-EPROTO) {
+    if (result==-EPROTO || result==-EIO) {
         int displaced=md_task_stop_displaced(f->trace,f->actor);
         if (displaced) return displaced>0 ? -ESRCH : displaced;
+        if (result==-EIO) return result;
         struct user_pt_regs current={0};
         struct ptrace_syscall_info observed={0};
         unsigned long cookie=0;

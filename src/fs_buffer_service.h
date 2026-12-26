@@ -119,6 +119,11 @@ int md_fs_buffer_pair_begin(struct md_fs_buffer_service *,pid_t,struct md_guest_
  * the caller. The ordinary receipt/cancellation owner retains the task context. */
 int md_fs_buffer_stat_begin(struct md_fs_buffer_service *,pid_t,struct md_guest_domain *,
     int descriptor,struct md_fs_buffer_request **);
+/* A provider selected the exact inode under the source descriptor turn.
+ * Keep that object alive until the worker finishes the independent open. */
+int md_fs_buffer_reopen(struct md_fs_buffer_service *,pid_t,struct md_guest_domain *,
+    const struct md_interception_buffer *,const struct md_fs_request *,struct md_fd_object *,
+    struct md_fs_buffer_request **);
 /* Snapshots use captured task identity, never guest path or descriptor inputs.
  * The worker consumes an owned copy or one chunk at a time from a pinned frame.
  * Both hand the finished description to the ordinary publication owner. */

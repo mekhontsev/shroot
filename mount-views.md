@@ -443,13 +443,17 @@ the origin-transfer owner, not this backing component.
 
 `fs_origin_transfer` exports a pinned, bound source message into one owned
 control-plane parcel. Its compact sealed manifest contains only used records:
-the exact message route, physical store identity, vector indices, unique O_PATH
+the exact message route, physical store identity, vector indices, unique
 anchors, mount slots/generations and spans identifying the graph/custody manifests. Repeated
 anchors and shared owners are emitted once; unknown entries remain unknown.
 Every known anchor carries a mount pin, including base-root origins created
 before a subsequent pivot. They retain the old mount rather than following the
 namespace's new root.
-No mount pointer, SQLite connection or application data OFD crosses this boundary.
+No mount pointer, SQLite connection or regular-file data OFD crosses this boundary.
+When a separate O_PATH pin would create an observable inotify event, a directory
+anchor instead carries a duplicate of the already-transferred directory OFD.
+Import accepts that description only for a directory with the recorded physical
+identity; mount-graph pins and other origin paths still require O_PATH.
 Publication is worker-only because graphs and loaded source catalogues are
 worker-owned. The event loop retains the immutable message through completion.
 

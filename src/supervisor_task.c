@@ -574,6 +574,31 @@ int birth_stop_pending(const struct thread *t) {
     return t->pid!=leader && t->born && !t->initial_stop;
 }
 
+/* Only substitute the executor's kernel IDs for a known guest sender.
+ * External peers and PTRACE_SETSIGINFO can supply unrelated credentials. */
+static void sender_ids(struct thread *observer,pid_t pid,uid_t *uid,gid_t *gid) {
+    if (pid>0 && *uid==native_uid && (!gid || *gid==native_gid)) {
+        const struct thread *live=find_thread(pid);
+        struct md_task_retired_view retired={0};
+        if (!live || !live->born) retired=md_task_registry_retired(tasks,pid);
+        const struct md_identity *id=live && live->born ? &live->identity : retired.identity;
+        if (id) {
+            *uid=id->uid.real;
+            if (gid) *gid=id->gid.real;
+        } else if (retired.sender) {
+            *uid=retired.sender->uid;
+            if (gid) *gid=retired.sender->gid;
+        }
+    }
+    *uid=md_identity_visible_id(&observer->identity,0,*uid);
+    if (gid) *gid=md_identity_visible_id(&observer->identity,1,*gid);
+}
+
+uid_t process_signal_uid(struct thread *observer,pid_t sender,uid_t fallback) {
+    sender_ids(observer,sender,&fallback,NULL);
+    return fallback;
+}
+
 void task_buffer_control(struct thread *t,const struct supervisor_control_request *control) {
     long result=-EINVAL;
     switch (control->command) {
@@ -594,6 +619,16 @@ void task_buffer_control(struct thread *t,const struct supervisor_control_reques
     case MD_BUFFER_PID_NUMBER:
         if (t->phase!=DISPATCHING || control->args[1]>1) break;
         result=control->args[1] ? native_pid(t,(pid_t)control->args[0]) : visible_pid(t,(pid_t)control->args[0]); break;
+    case MD_BUFFER_SENDER: {
+        if (t->phase!=DISPATCHING || !t->fs.buffer.pool) break;
+        struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));
+        struct ucred sender={.pid=(pid_t)control->args[0],.uid=(uid_t)control->args[1],
+            .gid=(gid_t)(control->args[1]>>32)};
+        sender_ids(t,sender.pid,&sender.uid,&sender.gid);
+        sender.pid=wait_visible_pid(t,sender.pid);
+        memcpy(span.data,&sender,sizeof(sender));
+        result=0; break;
+    }
     case MD_BUFFER_PROCESS_QUERY: {
         if (t->phase!=DISPATCHING || control->args[0] || control->args[1] || !t->fs.buffer.pool) break;
         struct md_buffer_span span; CHECK(!md_buffer_span(&t->fs.buffer,&span));

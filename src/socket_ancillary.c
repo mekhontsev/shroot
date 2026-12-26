@@ -291,6 +291,19 @@ static void append(struct md_rights_output *output, int type, int level, const v
     size_t step = MD_CMSG_SPACE(copied);
     output->used+=step < room ? step : room;
 }
+/* A direct write carries no sender token. Resolve its kernel PID and both
+ * real IDs in the same turn using the receive lease, never on the write path. */
+static long kernel_sender(struct md_rights_output *output,struct ucred *sender) {
+    unsigned long ids=md_owner_pair(sender->uid,sender->gid);
+    long result;
+    if (output->frame) result=md_guest_buffer_control(MD_BUFFER_SENDER,sender->pid,ids);
+    else {
+        struct md_adapter_input input=md_adapter_buffer_begin(MD_BUFFER_SENDER,sender->pid,ids);
+        output->frame=input.buffer; result=input.value;
+    }
+    if (!result) memcpy(sender,output->frame,sizeof(*sender));
+    return result;
+}
 static long publish_control(const struct md_fs *fs,struct md_msghdr m,unsigned receive_flags,
         struct md_rights_output *output) {
     struct ucred claimed={0}; int have_claim=0, sender=-1;
@@ -325,7 +338,7 @@ static long publish_control(const struct md_fs *fs,struct md_msghdr m,unsigned r
         if (h->cmsg_level==SOL_SOCKET && h->cmsg_type==SCM_CREDENTIALS && n==sizeof(claimed)) {
             if (!have_claim) {
                 memcpy(&claimed,data,sizeof(claimed));
-                long result=md_socket_visible_peer(fs,&claimed);
+                long result=claimed.pid>0 ? kernel_sender(output,&claimed) : md_socket_visible_peer(fs,&claimed);
                 if (result) return result;
             }
             data=&claimed;

@@ -142,6 +142,31 @@ static void source_close(struct source *s) {
     md_fs_mounts_close(&s->copy); md_fs_mounts_close(&s->fs); md_inode_store_close(s->fs.store);
     *s=(struct source){0};
 }
+static struct md_fs_origin_imports *imports(const char *base);
+static void directory_slot_origin(const char *base) {
+    struct source s=source(base,1);
+    struct md_fs_anchor *anchor=s.anchor[0];
+    int directory=openat(anchor->fd,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(directory>=0);
+    struct stat before,after;
+    assert(!fstat(anchor->fd,&before) && !fstat(directory,&after));
+    assert(before.st_dev==after.st_dev && before.st_ino==after.st_ino);
+    close(anchor->fd);
+    anchor->fd=directory;
+    assert(!(fcntl(anchor->fd,F_GETFL)&O_PATH));
+    struct md_fs_origin_parcel parcel={0};
+    assert(!md_fs_origin_export(s.message,&parcel));
+    struct md_fs_origin_imports *reader=imports(base);
+    struct md_fs_origin_vector *received=NULL;
+    assert(!md_fs_origin_import(NULL,reader,&s.route,&parcel,NULL,&received));
+    assert(received && md_fs_origin_vector_count(received)==1);
+    struct md_fs_anchor *result=md_fs_origin_vector_entries(received)[0];
+    assert(result && !md_fs_anchor_check_fd(result,directory));
+    md_fs_origin_vector_free(received);
+    md_fs_origin_imports_free(reader);
+    source_close(&s);
+    puts("PASS readable directory origin survives portable transfer");
+}
 static struct md_fs_origin_imports *imports(const char *base) {
     char name[PATH_MAX]; path(name,base,"store"); int fd=open(name,O_PATH|O_DIRECTORY|O_CLOEXEC); assert(fd>=0);
     struct md_fs_origin_imports *p=NULL; assert(!md_fs_origin_imports_new(fd,&p)); close(fd); return p;
@@ -1148,7 +1173,7 @@ void test_origin_transfer(const char *base) {
     const char *names[]={"origin-local","origin-faults","origin-processes","origin-unknown",
         "origin-capsules","origin-capsules-unknown","origin-capsules-discard","origin-storage","origin-mount-pins",
         "origin-typed-capsules","origin-anonymous-capsules","origin-private-view-capsules","origin-device",
-        "origin-placed-capsules","origin-bind-tmpfile"}; char name[PATH_MAX];
+        "origin-placed-capsules","origin-bind-tmpfile","origin-directory-slot"}; char name[PATH_MAX];
     for (unsigned n=0;n<sizeof(names)/sizeof(*names);++n) {
         path(name,base,names[n]); assert(!mkdir(name,0700));
         if (!n) local(name); else if (n==1) failures(name); else if (n==2) processes(name);
@@ -1158,6 +1183,7 @@ void test_origin_transfer(const char *base) {
         else if (n==12) device_origin(name);
         else if (n==13) typed_capsules(name,2);
         else if (n==14) tmpfile_origin(name);
+        else if (n==15) directory_slot_origin(name);
         else capsules(name,(int)n-4);
     }
     alarm(0); puts("PASS portable message origins");

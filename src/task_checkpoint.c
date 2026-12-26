@@ -231,7 +231,7 @@ static int checkpoint_event(struct md_task_checkpoints *m,pid_t pid,int *status)
 }
 int md_task_checkpoint_event(struct md_task_checkpoints *m,pid_t pid,int *status) {
     int result=checkpoint_event(m,pid,status);
-    if (result==-EPROTO) {
+    if (result==-EPROTO || result==-EIO) {
         int displaced=md_task_stop_displaced(m->trace,pid);
         if (displaced) return displaced>0 ? -ESRCH : displaced;
     }

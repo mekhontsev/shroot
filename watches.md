@@ -102,13 +102,15 @@ same object in one batch. Store markers bracket the private lease check and
 order DELETE_SELF and IN_IGNORED after queued IO. No per-open bookkeeping,
 periodic scan or change to the backing's lifetime is required.
 
-Some kernels also notify on private `O_PATH` opens and closes. On first
-interest in either event, the store checks a private file with a separate
-inotify instance. If pins are observable or the check is inconclusive,
-ordinary non-truncating regular-file opens in that worker use the live
-descriptor slot for identity while this interest exists. The worker verifies
-the backing before opening and verifies the returned file itself. No events
-are removed from subscriber queues to compensate for internal opens.
+Some kernels also notify on private `O_PATH` opens and closes. The store
+checks a private file with a separate inotify instance before deciding how
+to pin a descriptor, including one that may be watched later. If pins are
+observable or the check is inconclusive, eligible ordinary non-truncating
+opens use the live descriptor slot for identity. The worker verifies the
+backing before opening and verifies the returned file itself. No events are
+removed from subscriber queues to compensate for internal opens.
+Publication brackets its own `O_PATH` close with object-specific markers on
+these kernels, so a close from a retained guest descriptor is still delivered.
 
 ## Descriptors And Delivery
 

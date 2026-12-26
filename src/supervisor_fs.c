@@ -332,6 +332,25 @@ static void export_stat_begin(struct thread *t) {
     export_stat_complete(t,NULL,error);
 }
 
+static void export_captured(struct thread *t,int error,int fd) {
+    struct metadata_operation *op=&t->metadata;
+    if (!error) {
+        if (t->phase==PROC_OPENING && op->descriptor>=0) close(op->descriptor);
+        op->descriptor=fd;
+    }
+    op->error=op->step==METADATA_PROC_STAT && error==-EBADF ? -ENOENT : error;
+    if (op->error) replay(t);
+    else if (t->notification.data.nr==SYS_fstat || t->phase==PROC_OPENING) export_stat_begin(t);
+    else load_path(t);
+}
+
+static void export_private_complete(struct thread *t,struct md_task_helper_result result) {
+    int fd=-1,error=(int)result.value;
+    if (!error) error=md_received_fds_take_raw(result.received,&fd,1);
+    md_received_fds_release(result.received);
+    export_captured(t,error,fd);
+}
+
 static void export_finish(struct thread *t) {
     struct metadata_operation *op = &t->metadata;
     struct user_pt_regs regs;
@@ -346,21 +365,22 @@ static void export_finish(struct thread *t) {
             CHECK(!md_fd_origins_retire_slot(op->files.table,(int)sent,NULL));
         store_next(t); return;
     }
-    op->error = sent < 0 ? (int)sent : sent == sizeof(uint64_t) ? 0 : -EIO;
+    if (sent==-ETOOMANYREFS && export_admitting(t)) {
+        /* The sender's in-flight rights quota is not a metadata limit.
+         * Keep the original file-table turn until the exact slot is captured. */
+        int number=t->phase==PROC_OPENING ? op->proc_directory : (int)t->notification.data.args[0];
+        md_fd_channel_capture_cancel(&op->capture);
+        int error=task_export_retry_held(t,&op->files,number,export_private_complete);
+        if (error!=MD_OPERATION_PENDING) export_captured(t,error,-1);
+        return;
+    }
     struct md_fd_channel_input input={0};
     int error=md_fd_channel_capture_finish(&op->capture,&input);
-    if (!op->error) op->error=error;
-    if (!op->error) {
-        int fd=input.fd[0]; input.count=0;
-        if (t->phase==PROC_OPENING && op->descriptor>=0) close(op->descriptor);
-        op->descriptor=fd;
-    }
-    if (op->step==METADATA_PROC_STAT && op->error==-EBADF) op->error=-ENOENT;
+    if (sent!=sizeof(uint64_t)) error=sent<0 ? (int)sent : -EIO;
+    int fd=-1;
+    if (!error) { fd=input.fd[0]; input.count=0; }
     md_fd_channel_input_close(&input);
-    if (!op->error && (t->notification.data.nr==SYS_fstat || t->phase==PROC_OPENING)) {
-        export_stat_begin(t); return;
-    }
-    if (t->notification.data.nr == SYS_fstat || t->phase == PROC_OPENING) replay(t); else load_path(t);
+    export_captured(t,error,fd);
 }
 
 static void export_store_complete(struct thread *t,int error) {

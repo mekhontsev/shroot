@@ -52,10 +52,45 @@
 #include <unistd.h>
 
 static void put(int fd) { assert(write(fd, "x", 1) == 1); }
+
+static void directory_rights(const char *base) {
+    char path[PATH_MAX];
+    assert(snprintf(path,sizeof(path),"%s/md-rights-%ld",base,(long)getpid())<(int)sizeof(path));
+    assert(!mkdir(path,0700));
+    int source=open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(source>=0);
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,pair));
+    char byte='x';
+    struct iovec io={&byte,1};
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control={0};
+    struct msghdr message={.msg_iov=&io,.msg_iovlen=1,.msg_control=control.bytes,
+        .msg_controllen=sizeof(control.bytes)};
+    struct cmsghdr *header=CMSG_FIRSTHDR(&message);
+    assert(header);
+    *header=(struct cmsghdr){.cmsg_level=SOL_SOCKET,.cmsg_type=SCM_RIGHTS,
+        .cmsg_len=CMSG_LEN(sizeof(int))};
+    memcpy(CMSG_DATA(header),&source,sizeof(source));
+    assert(sendmsg(pair[0],&message,0)==1);
+    memset(&control,0,sizeof(control));
+    message.msg_controllen=sizeof(control.bytes);
+    assert(recvmsg(pair[1],&message,0)==1);
+    header=CMSG_FIRSTHDR(&message);
+    assert(header && header->cmsg_level==SOL_SOCKET && header->cmsg_type==SCM_RIGHTS
+        && header->cmsg_len==CMSG_LEN(sizeof(int)));
+    int received=-1;
+    memcpy(&received,CMSG_DATA(header),sizeof(received));
+    struct stat before,after;
+    assert(!fstat(source,&before) && !fstat(received,&after));
+    assert(before.st_dev==after.st_dev && before.st_ino==after.st_ino);
+    close(received); close(source); close(pair[0]); close(pair[1]);
+    assert(!rmdir(path));
+    puts("PASS directory SCM_RIGHTS transfer");
+}
 static void get(int fd) {
     char byte;
     /* EVENT_WAIT: pipe acknowledgement orders resource mutation/observation;
-     * the fixture's alarm terminates a missing peer, never implies success. */
+     * the runner's watchdog terminates a missing peer, never implies success. */
     assert(read(fd, &byte, 1) == 1);
 }
 static void reap(pid_t pid) {
@@ -1576,7 +1611,7 @@ static void terminal_custody(int guest, int protected, int call, int explicit_ba
     put(release[1]);
     int status;
     /* EVENT_WAIT: exact child termination precedes inspection of its surviving
-     * shared FD table. The fixture alarm is a failure bound, not a settling delay. */
+     * shared FD table. The runner watchdog is a failure bound, not a settling delay. */
     assert(waitpid(child,&status,0)==child);
     assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
     custody_check(&before,transport,0);
@@ -1805,7 +1840,7 @@ static void capture_terminal(int inherited) {
             pid_t child=md_test_clone(capture_terminal_child,(char *)stack+1024*1024,SIGCHLD|CLONE_FILES,&context);
             assert(child>0);
             int status;
-            /* EVENT_WAIT: exact filtered child; the fixture alarm bounds failure. */
+            /* EVENT_WAIT: exact filtered child; the runner watchdog bounds failure. */
             assert(waitpid(child,&status,0)==child);
             if (stage<2) assert(WIFEXITED(status) && !WEXITSTATUS(status));
             else assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
@@ -1903,7 +1938,7 @@ static void proc_thread_capture(void) {
             if (protected) assert(!prctl(PR_SET_DUMPABLE,0));
             pthread_t thread;
             assert(!pthread_create(&thread,NULL,proc_thread,&context));
-            /* EVENT_WAIT: join the exact producer; the process alarm fails a
+            /* EVENT_WAIT: join the exact producer; the runner watchdog fails a
              * missing completion, never substitutes a descriptor observation. */
             assert(!pthread_join(thread,NULL));
             struct stat st; assert(!fstat(context.first,&st) && st.st_ino==context.expected.st_ino);
@@ -2207,7 +2242,7 @@ static void buffer_export(int guest) {
     for (int i=0;i<16;++i) {
         struct export_context c={directory,channel,0};
         pid_t child=md_test_clone(export_child,(char *)stack+1024*1024,CLONE_FILES|SIGCHLD,&c); assert(child>0);
-        /* EVENT_WAIT: exact child exit; the fixture alarm bounds a stuck export. */
+        /* EVENT_WAIT: exact child exit; the runner watchdog bounds a stuck export. */
         int status; assert(waitpid(child,&status,0)==child);
         assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
         assert(lseek(directory,2,SEEK_SET)==2 && export_fds(NULL)==baseline+(unsigned)guest);
@@ -2279,9 +2314,25 @@ static void retained_proc_filter(int proc) {
         assert(export_fds(NULL)==before);
         _exit(0);
     }
-    /* EVENT_WAIT: exact filtered child exit; the fixture alarm bounds failure. */
+    /* EVENT_WAIT: exact filtered child exit; the runner watchdog bounds failure. */
     reap(child);
 }
+/* One packet exceeds the small soft limit without depending on the
+ * datagram queue's capacity. A single right is the admission control. */
+static ssize_t metadata_rights(int socket,struct sockaddr_un *peer,socklen_t size,int fd,int fill) {
+    int rights[MD_TEST_FD_LIMIT+16];
+    size_t length=fill ? sizeof(rights) : sizeof(int);
+    for (size_t i=0;i<length/sizeof(int);++i) rights[i]=fd;
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(rights))]; } control={0};
+    char byte='x'; struct iovec v={&byte,1};
+    struct msghdr msg={.msg_name=peer,.msg_namelen=size,.msg_iov=&v,.msg_iovlen=1,
+        .msg_control=control.bytes,.msg_controllen=CMSG_SPACE(length)};
+    struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
+    h->cmsg_level=SOL_SOCKET; h->cmsg_type=SCM_RIGHTS; h->cmsg_len=CMSG_LEN(length);
+    memcpy(CMSG_DATA(h),rights,length);
+    return sendmsg(socket,&msg,MSG_DONTWAIT);
+}
+
 static void metadata_export(int guest, int managed) {
     unsigned extra=guest && !managed;
     int file=open("metadata-export",O_RDWR|O_CREAT|O_CLOEXEC,0600);
@@ -2291,6 +2342,15 @@ static void metadata_export(int guest, int managed) {
     assert(file>=0 && proc>=0);
     if (extra) file=capture_source(file);
     put(file);
+    int quota[2];
+    if (extra) {
+        /* Outstanding rights cost the sender's UID, independently of free
+         * descriptor slots. Only the internal metadata transfer may retry. */
+        assert(!socketpair(AF_UNIX,SOCK_DGRAM|SOCK_CLOEXEC,0,quota));
+        ssize_t sent=metadata_rights(quota[0],NULL,0,STDERR_FILENO,1);
+        if (sent<0) perror("metadata export quota");
+        assert(sent==1);
+    }
     md_test_fd_limit();
     if (guest) assert(!chroot("/proc/self/fdinfo"));
     assert(!prctl(PR_SET_DUMPABLE,0) && !prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
@@ -2302,7 +2362,16 @@ static void metadata_export(int guest, int managed) {
     else assert(!result);
     md_test_fd_drain(&fill);
     unsigned char before[256]; unsigned baseline=export_fds(before);
-    assert(!fstat(file,&st) && st.st_size==1);
+    result=fstat(file,&st);
+    if (result || st.st_size!=1)
+        fprintf(stderr,"metadata after drain: fd=%d errno=%d size=%lld\n",
+            file,result ? errno : 0,result ? -1LL : (long long)st.st_size);
+    assert(!result && st.st_size==1);
+    if (extra) {
+        char byte;
+        assert(metadata_rights(quota[0],NULL,0,STDERR_FILENO,0)==-1 && errno==ETOOMANYREFS);
+        assert(recv(quota[1],&byte,1,MSG_DONTWAIT)==1);
+    }
     unsigned admitted=export_fds(NULL);
     if (admitted!=baseline+extra) {
         fprintf(stderr,"metadata transfer: expected %u + %u, saw %u\n",baseline,extra,admitted);
@@ -2354,7 +2423,7 @@ static void metadata_export(int guest, int managed) {
     for (unsigned i=0;i<16;++i) {
         pid_t pid=md_test_clone(metadata_export_child,(char *)stack+1024*1024,CLONE_FILES|SIGCHLD,&file);
         assert(pid>0);
-        /* EVENT_WAIT: exporter terminal event; alarm bounds a missing exit. */
+        /* EVENT_WAIT: exporter terminal event; runner watchdog bounds a missing exit. */
         int status; assert(waitpid(pid,&status,0)==pid);
         assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
         assert(export_fds(NULL)==baseline+extra);
@@ -2365,6 +2434,7 @@ static void metadata_export(int guest, int managed) {
         if (!before[i] && custody_flags((int)i)>=0) assert(!close((int)i));
     assert(export_fds(NULL)==baseline);
     assert(!close(proc) && !close(file));
+    if (extra) assert(!close(quota[0]) && !close(quota[1]));
     puts("PASS metadata export custody: cold EMFILE, admitted full table, proc open flags/filter/result only, shared-table sender death and bounded infrastructure");
 }
 static void retained_root_open(void) {
@@ -2497,7 +2567,7 @@ static void buffer_return(int guest) {
     for (int i=0;i<16;++i) {
         pid_t child=md_test_clone(return_child,(char *)stack+1024*1024,CLONE_FILES|SIGCHLD,NULL);
         assert(child>0);
-        /* EVENT_WAIT: filtered receiver death; alarm bounds a stuck table or
+        /* EVENT_WAIT: filtered receiver death; runner watchdog bounds a stuck table or
          * channel turn. The surviving peer must receive the next descriptor. */
         int status; assert(waitpid(child,&status,0)==child);
         assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGSYS);
@@ -2558,8 +2628,6 @@ static void buffer_descriptors(void) {
                 _exit(0);
             }
             reap(child);
-            /* A reaped child proves this entire descriptor series finished. */
-            alarm(40);
         }
     puts("PASS buffered descriptors: protected receivers, executable images, exact 0/1 FD slots, flags, data and seek without RPC");
 }
@@ -2653,7 +2721,7 @@ static int exec_custody(int guest, int proc) {
         pid_t child=md_test_clone(exec_custody_child,(char *)stack+1024*1024,CLONE_FILES|SIGCHLD,&test); assert(child>=0);
         int status;
         /* EVENT_WAIT: exact exec caller death/completion before inspecting its
-         * surviving CLONE_FILES peer; alarm fails a missing terminal event. */
+         * surviving CLONE_FILES peer; runner watchdog fails a missing terminal event. */
         assert(waitpid(child,&status,0)==child);
         if (proc && (!WIFEXITED(status) || WEXITSTATUS(status)))
             printf("OBS proc custody scenario=%d protected=%d guest=%d status=%#x\n",scenario,protected,guest,status);
@@ -2692,38 +2760,17 @@ static void proc_metadata_quota(void) {
     socklen_t address_size=sizeof(peer);
     assert(!getsockname(pair[1],(struct sockaddr *)&peer,&address_size));
     int watch[2]; assert(!pipe2(watch,O_NONBLOCK|O_CLOEXEC));
-    int rights[80];
-    for (unsigned i=0;i<sizeof(rights)/sizeof(*rights);++i) rights[i]=watch[1];
-    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(rights))]; } control={0};
-    char byte='x'; struct iovec v={&byte,1};
-    struct msghdr msg={.msg_name=&peer,.msg_namelen=address_size,.msg_iov=&v,.msg_iovlen=1,
-        .msg_control=control.bytes,.msg_controllen=sizeof(control)};
-    struct cmsghdr *h=CMSG_FIRSTHDR(&msg);
+    char byte;
     struct rlimit original,low;
-    assert(!getrlimit(RLIMIT_NOFILE,&original)); low=original; low.rlim_cur=64;
-    h->cmsg_level=SOL_SOCKET; h->cmsg_type=SCM_RIGHTS; h->cmsg_len=CMSG_LEN(sizeof(int));
-    msg.msg_controllen=CMSG_SPACE(sizeof(int));
-    memcpy(CMSG_DATA(h),rights,sizeof(int));
-    /* Establish the route and its retained metadata before measuring the
-     * effect of this packet on the already running transport. */
-    assert(sendmsg(pair[0],&msg,MSG_DONTWAIT)==1);
+    assert(!getrlimit(RLIMIT_NOFILE,&original) && original.rlim_cur>=MD_TEST_FD_LIMIT);
+    low=original; low.rlim_cur=MD_TEST_FD_LIMIT;
+    /* Establish the route at the normal limit. Our own packet alone exceeds
+     * the child's limit, regardless of concurrent senders with this UID. */
+    assert(metadata_rights(pair[0],&peer,address_size,watch[1],0)==1);
     assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==1);
-    /* Other processes with this real UID can already have rights queued.
-     * Find a working limit in steps smaller than our 80-right packet. */
-    for (;;) {
-        assert(!setrlimit(RLIMIT_NOFILE,&low));
-        if (sendmsg(pair[0],&msg,MSG_DONTWAIT)==1) break;
-        assert(errno==ETOOMANYREFS && original.rlim_cur>=64 && low.rlim_cur<=original.rlim_cur-64);
-        low.rlim_cur+=64;
-    }
-    assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==1);
-    assert(!setrlimit(RLIMIT_NOFILE,&original));
-    h->cmsg_len=CMSG_LEN(sizeof(rights)); msg.msg_controllen=sizeof(control);
-    memcpy(CMSG_DATA(h),rights,sizeof(rights));
-    assert(sendmsg(pair[0],&msg,MSG_DONTWAIT)==1);
+    assert(metadata_rights(pair[0],&peer,address_size,watch[1],1)==1);
     assert(!close(watch[1]));
     assert(read(watch[0],&byte,1)==-1 && errno==EAGAIN);
-    memcpy(CMSG_DATA(h),&watch[0],sizeof(int));
     for (int protected=0;protected<2;++protected) {
         pid_t child=fork(); assert(child>=0);
         if (child) { reap(child); continue; }
@@ -2745,9 +2792,7 @@ static void proc_metadata_quota(void) {
                 && pinned.st_ino==expected[i].st_ino);
         }
         assert(!setrlimit(RLIMIT_NOFILE,&low));
-        msg.msg_controllen=CMSG_SPACE(sizeof(int));
-        h->cmsg_len=CMSG_LEN(sizeof(int));
-        ssize_t sent=sendmsg(pair[0],&msg,MSG_DONTWAIT);
+        ssize_t sent=metadata_rights(pair[0],&peer,address_size,watch[0],0);
         if (sent!=-1 || errno!=ETOOMANYREFS)
             fprintf(stderr,"in-flight control protected=%d sent=%zd errno=%d\n",protected,sent,sent<0 ? errno : 0);
         assert(sent==-1 && errno==ETOOMANYREFS);
@@ -2771,14 +2816,11 @@ static void proc_metadata_quota(void) {
         _exit(0);
     }
     assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==1);
+    /* EOF proves all queued writers were released. Only the children lowered
+     * their limits; unrelated rights may still exceed that limit for our UID. */
     assert(read(watch[0],&byte,1)==0);
-    msg.msg_controllen=CMSG_SPACE(sizeof(int)); h->cmsg_len=CMSG_LEN(sizeof(int));
-    assert(!setrlimit(RLIMIT_NOFILE,&low));
-    ssize_t recovered=sendmsg(pair[0],&msg,MSG_DONTWAIT);
-    if (recovered!=1) fprintf(stderr,"send after queue release: limit=%llu errno=%d\n",
-        (unsigned long long)low.rlim_cur,errno);
-    assert(recovered==1);
-    assert(!setrlimit(RLIMIT_NOFILE,&original));
+    assert(metadata_rights(pair[0],&peer,address_size,watch[0],0)==1);
+    assert(recv(pair[1],&byte,1,MSG_DONTWAIT)==1);
     assert(!close(watch[0]) && !close(pair[0]) && !close(pair[1]));
     puts("PASS proc metadata with queued rights");
 }
@@ -2849,7 +2891,6 @@ static void proc_snapshot(int argc, char **argv) {
                 _exit(0);
             }
             reap(child); custody_check(&before,&transport,0);
-            alarm(40);
         }
     size_t page=(size_t)sysconf(_SC_PAGESIZE);
     void *unreadable=(void *)(((uintptr_t)argv[3]+2*page)&~(page-1));
@@ -4013,7 +4054,7 @@ static void buffer_exit(void) {
                     CLONE_VM|CLONE_FILES|CLONE_FS|CLONE_SIGHAND|CLONE_THREAD,&context)>0);
             }
             /* EVENT_WAIT: every peer has completed an O_PATH call; exit_group
-             * races their subsequent adapter work. The outer alarm bounds it. */
+             * races their subsequent adapter work. The outer watchdog bounds it. */
             for (unsigned i=0;i<peers;++i) get(ready[0]);
             _exit(0);
         }
@@ -4085,7 +4126,7 @@ static int resource_case(int argc, char **argv) {
     if (argc==2 && !strcmp(argv[1],"cold-open")) return test_cold_open();
     if (argc==2 && !strcmp(argv[1],"kernel-profile-child")) return test_kernel_profile_child();
     if (argc==2 && (!strcmp(argv[1],"processor-state") || !strcmp(argv[1],"processor-state-exec"))) {
-        alarm(40); return processor_state(argv[0],!strcmp(argv[1],"processor-state-exec"));
+        return processor_state(argv[0],!strcmp(argv[1],"processor-state-exec"));
     }
     if (argc==2 && !strcmp(argv[1],"pair-output")) return test_pair_output();
     if (argc==4 && !strcmp(argv[1],"result-custody"))
@@ -4150,7 +4191,7 @@ static int resource_case(int argc, char **argv) {
         return test_descriptor_metadata(argc,argv);
     }
     if (argc==2 && !strcmp(argv[1],"ipc-namespace")) { test_ipc_namespace_guest(argv[0]); return 0; }
-    setbuf(stdout, NULL); alarm(40);
+    setbuf(stdout, NULL);
     if (argc==4 && !strcmp(argv[1],"metadata-signal")) {
         extern int test_metadata_signal_guest(int);
         assert(!chdir(argv[2])); return test_metadata_signal_guest(atoi(argv[3]));
@@ -4262,6 +4303,7 @@ static int resource_case(int argc, char **argv) {
     if (!strcmp(argv[1],"xattr-slots")) { xattr_slots(1); return 0; }
     if (!strcmp(argv[1],"xattr-slots-native")) { xattr_slots(0); return 0; }
     if (!strcmp(argv[1],"native-name-events")) { native_name_events(); return 0; }
+    if (!strcmp(argv[1],"directory-rights") && argc>2) { directory_rights(argv[2]); return 0; }
     if (!strcmp(argv[1],"xattr-at") || !strcmp(argv[1],"xattr-at-bind")) {
         xattr_at(!strcmp(argv[1],"xattr-at-bind")); return 0;
     }
@@ -4407,7 +4449,7 @@ int main(int argc,char **argv) {
         if (!child) return resource_case(3,(char *[]){argv[0],argv[i],argv[2],NULL});
         int status;
         pid_t done;
-        /* EVENT_WAIT: the individual fixture's alarm bounds child completion. */
+        /* EVENT_WAIT: the runner's watchdog bounds child completion. */
         do { done=waitpid(child,&status,0); } while (done<0 && errno==EINTR);
         assert(done==child);
         if (!WIFEXITED(status) || WEXITSTATUS(status)) {

@@ -14,6 +14,7 @@ struct mdi_publication_watch {
     ino_t directory,child;
 };
 int mdi_publication_marker(struct mdi_publication_watch *,const char *);
+int mdi_publication_pin_marker(const char *,char object[33],ino_t *inode);
 /* A private scan of a catalogue directory is not a guest getdents. */
 int mdi_publication_scan(struct md_inode_store *,const struct mdi_node *,
         int (*)(const char *,void *),void *);

@@ -234,7 +234,7 @@ int md_fs_request_validate(const struct md_fs_request *q) {
             || ((q->mode&S_IFMT)!=S_IFREG && (q->mode&S_IFMT)!=S_IFIFO
                 && (q->mode&S_IFMT)!=S_IFCHR && (q->mode&S_IFMT)!=S_IFBLK) ? -EINVAL : 0;
     if (q->operation==MD_FS_MOUNT_TABLE) {
-        unsigned allowed=O_CLOEXEC|((q->flags&O_PATH) ? O_PATH : MD_PROC_MOUNT_STATUS_FLAGS);
+        unsigned allowed=MD_PROC_MOUNT_FLAGS(q->flags);
         return (descriptors&2) || q->directory[0]==AT_FDCWD || *a || *b || (q->flags&~allowed) || q->mode>1
             || q->capacity || q->offset<0 || q->resolve ? -EINVAL : 0;
     }

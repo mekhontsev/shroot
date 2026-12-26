@@ -321,6 +321,8 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
          * Adopt a private walk pin only for the confirmed final object. */
         if (pin && data_path && md_fd_identity_same(backing,md_fd_identity(pin)))
             fd=md_view_location_take_fd(selected);
+        else if (out->open_completion.slot_data && S_ISDIR(mode))
+            fd=fcntl(out->fd,F_DUPFD_CLOEXEC,3);
         else {
             /* Release the private lookup slot before duplicating the public
              * O_PATH description. Its status flags need not match the walk's. */
@@ -342,7 +344,7 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
     p->dentry=out->open_completion.dentry;
     /* Inode data plans transfer a private lookup pin. Native mount plans
      * can instead duplicate a walker's description of unknown provenance. */
-    p->independent_path=(fd>=0 && data_path)
+    p->independent_path=(fd>=0 && data_path && !(out->open_completion.slot_data && S_ISDIR(mode)))
         || (transfer && !(fd_flags&O_PATH) && S_ISREG(mode) && md_view_inode(mount));
     if (p->kind==S_IFDIR && fd>=0 && view && view->tree && mount->backing==MD_MOUNT_NATIVE
             && !mount->provider && !mount->file.ops && !mount->cgroup) directory_publish(p);

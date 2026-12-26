@@ -1160,8 +1160,9 @@ and birth publication. When both a pidfd and a parent TID are requested,
 the kernel supplies the pidfd and the existing TID owner publishes the PID.
 An interrupted translated birth restarts with the original argument pointer.
 The baseline ABI cannot select a native ancestor PID (`ENOSYS`).
-`guest_clone3_host_abi` runs the same Base and Lazy checks under an inherited
-TRAP, independently of the host's native control.
+`guest_clone3_host_abi` runs the same Base and Lazy checks on every host.
+The [restricted-host run](tests/process-workflows.md) additionally forces an
+inherited TRAP independently of the host's native control.
 
 `clone_call` captures the versioned `clone3` ABI in the caller. Ordinary births
 remain kernel-owned; `pid_namespace` reserves `set_tid` numbers in logical PID

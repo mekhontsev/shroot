@@ -113,7 +113,55 @@ static void registration(const char *path) {
     CHECK(md_test_watch_next(buffer,n,&at,&e) && e.wd==wd && e.mask==IN_IGNORED && at==n);
     CHECK(!close(fd) && !unlink(path));
 }
+static void one_close_per_watch(int watch,int parent,int child,const char *name,unsigned mask) {
+    size_t length=(size_t)events(watch),at=0;
+    unsigned seen=0,count=0;
+    struct md_test_watch_event event;
+    while (md_test_watch_next(buffer,length,&at,&event)) {
+        CHECK(event.mask==mask && !event.cookie);
+        if (event.wd==parent) { CHECK(!strcmp(event.name,name)); seen|=1; }
+        else { CHECK(event.wd==child && !event.name[0]); seen|=2; }
+        CHECK(++count<=2);
+    }
+    CHECK(at==length && seen==3 && count==2);
+}
+static void retained_open_before_watch(void) {
+    char directory[]="/tmp/watch-pin-XXXXXX";
+    CHECK(mkdtemp(directory));
+    char path[PATH_MAX];
+    CHECK(snprintf(path,sizeof(path),"%s/file",directory)<(int)sizeof(path));
+    int created=open(path,O_CREAT|O_EXCL|O_RDWR,0600);
+    CHECK(created>=0 && !close(created));
+    int file=open(path,O_RDONLY|O_CLOEXEC);
+    CHECK(file>=0);
+    int watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    CHECK(watch>=0);
+    int parent=inotify_add_watch(watch,directory,IN_CLOSE_NOWRITE);
+    int wd=inotify_add_watch(watch,path,IN_CLOSE_NOWRITE);
+    CHECK(parent>0 && wd>0 && parent!=wd);
+    empty_queue(watch,path,"registration after open");
+    CHECK(!close(file));
+    one_close_per_watch(watch,parent,wd,"file",IN_CLOSE_NOWRITE);
+    empty_queue(watch,path,"close after registration");
+    CHECK(!close(watch));
+    char subdir[PATH_MAX];
+    CHECK(snprintf(subdir,sizeof(subdir),"%s/dir",directory)<(int)sizeof(subdir));
+    CHECK(!mkdir(subdir,0700));
+    int opened=open(subdir,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    CHECK(opened>=0);
+    watch=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
+    CHECK(watch>=0);
+    parent=inotify_add_watch(watch,directory,IN_CLOSE_NOWRITE);
+    wd=inotify_add_watch(watch,subdir,IN_CLOSE_NOWRITE);
+    CHECK(parent>0 && wd>0 && parent!=wd);
+    empty_queue(watch,subdir,"directory registration after open");
+    CHECK(!close(opened));
+    one_close_per_watch(watch,parent,wd,"dir",IN_CLOSE_NOWRITE|IN_ISDIR);
+    empty_queue(watch,subdir,"directory close after registration");
+    CHECK(!close(watch) && !unlink(path) && !rmdir(subdir) && !rmdir(directory));
+}
 static int watch_registration(void) {
+    retained_open_before_watch();
     CHECK(!unshare(CLONE_NEWNS));
     CHECK(!mkdir("/tmp/ram",0700) && !mkdir("/tmp/alias",0700));
     CHECK(!mount("tmpfs","/tmp/ram","tmpfs",0,"mode=0700"));
@@ -496,6 +544,11 @@ static int quotas(void) {
     return 0;
 }
 int main(int argc, char **argv) {
+    if (argc==2 && !strcmp(argv[1],"pin-close")) {
+        retained_open_before_watch();
+        puts("PASS guest inotify: one close for a file and directory opened before registration");
+        return 0;
+    }
     if (argc==2 && !strcmp(argv[1],"registration")) return watch_registration();
     if (argc==2 && !strcmp(argv[1],"copy-received")) return copy_received_watch();
     if (argc==2 && !strcmp(argv[1],"quotas")) return quotas();

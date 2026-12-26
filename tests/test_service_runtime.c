@@ -508,7 +508,9 @@ static void shm_lock_launch(int publish) {
     int id=get(lock_key,1,publish ? IPC_CREAT|IPC_EXCL|0600 : 0);
     assert(id>=0);
     if (publish) {
-        assert(!ctl(id,SHM_LOCK,NULL));
+        int result=ctl(id,SHM_LOCK,NULL);
+        if (result) perror("SHM_LOCK publish");
+        assert(!result);
         assert(info(id).shm_perm.mode&lock_bit);
     } else {
         assert(info(id).shm_perm.mode&lock_bit);

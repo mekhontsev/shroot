@@ -874,11 +874,15 @@ static int capability_calls(int unavailable) {
                 sigemptyset(&action.sa_mask); assert(!sigaction(SIGSYS,&action,NULL));
                 if (mode) filter_call(numbers[i],actions[mode]);
                 errno=0;
-                /* Invalid sizes/pointers cannot change registrations, NUMA policy or clocks. */
+                /* Reset only this child to the default NUMA policy. On hosts
+                 * without NUMA an invalid policy can also be a successful no-op. */
                 long result=numbers[i]==SYS_kcmp
                     ? syscall(SYS_kcmp,getpid(),getpid(),KCMP_FILE,STDOUT_FILENO,STDOUT_FILENO)
+                    : numbers[i]==SYS_set_mempolicy ? syscall(SYS_set_mempolicy,0L,0L,0L)
                     : syscall(numbers[i],-1L,0L,0L,0L,0L,0L);
                 if (mode<2 && numbers[i]==SYS_clone3) assert(!seen && result==-1 && errno==EINVAL);
+                else if (mode<2 && numbers[i]==SYS_set_mempolicy)
+                    assert(!seen && (!result || (result==-1 && (errno==ENOSYS || errno==EPERM))));
                 else if (mode<2) assert(!seen && ((numbers[i]==SYS_kcmp && result==0)
                     || (result==-1 && (unavailable ? errno==ENOSYS
                         : (errno==ENOSYS || errno==EINVAL || errno==ESRCH || errno==EFAULT || errno==EPERM)))));

@@ -13,6 +13,7 @@
 #include "interception_memory.h"
 #include "ipc_pid.h"
 #include "linux_abi.h"
+#include "mapping_reader.h"
 #include "namespace_broker.h"
 #include "pid_namespace.h"
 #include "process_image_view.h"
@@ -53,6 +54,9 @@
 #include "signal_calls.h"
 #include "task_status.h"
 #include "task_stop.h"
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mman.h>
 
 static int signal_pending_wake(struct thread *t);
 static void signal_descriptor_selected(struct thread *t,long error);
@@ -83,21 +87,6 @@ static void signal_mask_record(struct thread *t,uint64_t mask) {
     t->signals.host_blocked=!!(mask&MD_SIGNAL_SYS_BIT);
     t->signals.handler_mask=mask&md_signal_blockable_mask();
     t->signals.handler_mask_known=1;
-}
-
-uid_t process_signal_uid(struct thread *observer,pid_t sender,uid_t fallback) {
-    /* PTRACE_SETSIGINFO may supply an arbitrary sender UID. Only the actual
-     * executor credential is a kernel identity needing guest substitution. */
-    if (fallback==native_uid) {
-        const struct thread *live=find_thread(sender);
-        if (live && live->born) fallback=live->identity.uid.real;
-        else {
-            struct md_task_retired_view retired=md_task_registry_retired(tasks,sender);
-            if (retired.identity) fallback=retired.identity->uid.real;
-            else if (retired.sender) fallback=retired.sender->uid;
-        }
-    }
-    return md_identity_visible_id(&observer->identity,0,fallback);
 }
 
 void signal_origin_capture(void *context,const siginfo_t *info,struct md_signal_origin *out) {
@@ -1440,6 +1429,22 @@ void signal_host_fatal(struct thread *t) {
     t->signals.handler_mask_known=0;
 }
 
+static int signal_protected_mapping(pid_t pid,uintptr_t address) {
+    char path[64];
+    snprintf(path,sizeof(path),"/proc/%d/maps",pid);
+    int fd=open(path,O_RDONLY|O_CLOEXEC);
+    if (fd<0) return 0;
+    struct md_mapping_reader reader={.fd=fd};
+    struct md_mapping_record mapping;
+    int result,protected=0;
+    while ((result=md_mapping_next(&reader,&mapping))>0) {
+        if (mapping.first>address) break;
+        if (address<mapping.end) { protected=mapping.protection==PROT_NONE; break; }
+    }
+    close(fd);
+    return result>0 && protected;
+}
+
 void signals_event(struct thread *t,pid_t pid,int sig,struct md_task_signal_stop *signal_stop,int restored_signal) {
     SUPERVISOR_TRACE("PROBE signal stop pid=%d signal=%d phase=%d trace=%d call=%d adapter=%d\n",
         pid,sig,t->phase,t->seccomp.trace.stage,t->debug.call_active,t->debug.adapter);
@@ -1449,6 +1454,16 @@ void signals_event(struct thread *t,pid_t pid,int sig,struct md_task_signal_stop
         CHECK(!error);
     }
     if (sig==SIGSYS && !restored_signal && host_policy_signal(t,signal_stop)) return;
+    if (sig==SIGSEGV && !restored_signal && t->memory_actor && t->memory_actor->wait.pid>0) {
+        if (!signal_observe(t,signal_stop,0)) return;
+        siginfo_t info=signal_stop->info;
+        if (info.si_code==SEGV_MAPERR && signal_protected_mapping(pid,(uintptr_t)info.si_addr)) {
+            /* A shared-mm holder can make a protection fault look unmapped on
+             * some kernels. Restore the stopped task's observable Linux code. */
+            info.si_code=SEGV_ACCERR;
+            if (!signal_replace_info(t,signal_stop,&info)) return;
+        }
+    }
     if (signal_logical_receive(t,sig,signal_stop)) return;
     if (signal_debugger_admit(t,sig,signal_stop)) return;
     struct user_pt_regs regs={0};

@@ -181,7 +181,7 @@ int md_fs_origin_export_entries(const struct md_fd_message *message, struct md_f
         o->descriptor=candidate.count;
         if (o->custody!=LIVE_REGULAR) {
             struct stat st;
-            r=md_parcel_path(anchors[i]->fd,o->identity,&st,-ESTALE);
+            r=md_parcel_origin(anchors[i]->fd,o->identity,&st,-ESTALE);
             if (!r && S_ISFIFO(st.st_mode)) r=fifo_channel(anchors[i],&st,o->fifo_channel);
             if (!r) {
                 int fd=fcntl(anchors[i]->fd,F_DUPFD_CLOEXEC,3);
@@ -287,7 +287,7 @@ static int validate(struct md_fs_origin_imports *s, const struct md_fd_message_r
             kinds[i]=S_IFREG;
         } else {
             struct stat st;
-            r=md_parcel_path(p->fd[next++],o->identity,&st,-EPROTO);
+            r=md_parcel_origin(p->fd[next++],o->identity,&st,-EPROTO);
             if (r) return r;
             kinds[i]=st.st_mode&S_IFMT;
         }

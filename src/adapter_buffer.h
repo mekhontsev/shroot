@@ -25,7 +25,7 @@ enum md_adapter_buffer_control { MD_BUFFER_MAPPED=1, MD_BUFFER_TAKE, MD_BUFFER_R
     MD_BUFFER_CHANNEL_INSTALL, MD_BUFFER_CLIENT_INSTALL, MD_BUFFER_IDENTITY, MD_BUFFER_PROCESS_QUERY,
     MD_BUFFER_SIGNAL_SEND, MD_BUFFER_PROCESS_WAIT, MD_BUFFER_SIGNAL_QUERY, MD_BUFFER_MEMORY_MAP,
     MD_BUFFER_PIDFD_COPY, MD_BUFFER_FD_RANGE, MD_BUFFER_FD_CAPACITY, MD_BUFFER_SYNC_FILES,
-    MD_BUFFER_PIDFD_EXPORT, MD_BUFFER_IDENTITY_QUERY };
+    MD_BUFFER_PIDFD_EXPORT, MD_BUFFER_IDENTITY_QUERY, MD_BUFFER_SENDER };
 /* These operations always resume the C caller with a scalar return value.
  * They neither restore application registers nor inject task-context calls. */
 static inline int md_adapter_buffer_scalar(unsigned long command) {
@@ -39,7 +39,7 @@ static inline int md_adapter_buffer_scalar(unsigned long command) {
         || command==MD_BUFFER_PROC_ACK || command==MD_BUFFER_UTS
         || command==MD_BUFFER_SHM_STAT || command==MD_BUFFER_NETWORK_CREDENTIALS
         || command==MD_BUFFER_IPC_PREPARE || command==MD_BUFFER_IDENTITY || command==MD_BUFFER_IDENTITY_QUERY
-        || command==MD_BUFFER_PROCESS_QUERY
+        || command==MD_BUFFER_PROCESS_QUERY || command==MD_BUFFER_SENDER
         || command==MD_BUFFER_SIGNAL_SEND || command==MD_BUFFER_PROCESS_WAIT || command==MD_BUFFER_SIGNAL_QUERY;
 }
 struct md_adapter_input { long value; void *buffer; };
@@ -47,7 +47,7 @@ struct md_adapter_input { long value; void *buffer; };
 static inline int md_adapter_buffer_query(unsigned long command) {
     return command==MD_BUFFER_UTS || command==MD_BUFFER_SHM_STAT || command==MD_BUFFER_IPC_PREPARE
         || command==MD_BUFFER_CONTROL_IOCTL_LAYOUT || command==MD_BUFFER_PROCESS_QUERY
-        || command==MD_BUFFER_FD_RANGE || command==MD_BUFFER_IDENTITY_QUERY;
+        || command==MD_BUFFER_FD_RANGE || command==MD_BUFFER_IDENTITY_QUERY || command==MD_BUFFER_SENDER;
 }
 static inline int md_adapter_buffer_resident(unsigned long command) {
     return command==MD_BUFFER_PROC_START || command==MD_BUFFER_PROC_IO || command==MD_BUFFER_NETWORK_DATA

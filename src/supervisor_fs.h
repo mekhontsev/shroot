@@ -33,6 +33,8 @@ int task_export_private(struct thread *,struct md_fd_order *,const int *,unsigne
     void (*)(struct thread *,struct md_task_helper_result));
 int task_export_retry(struct thread *,struct md_fd_order *,const int *,unsigned,
     void (*)(struct thread *,struct md_task_helper_result));
+int task_export_retry_held(struct thread *,struct md_fd_order *,int,
+    void (*)(struct thread *,struct md_task_helper_result));
 int task_capture_input_sent(struct thread *,struct md_fd_capture *,long,struct md_fd_order *,int,
     void (*)(struct thread *,struct md_task_helper_result));
 

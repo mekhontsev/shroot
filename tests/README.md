@@ -234,7 +234,7 @@ recursion, then `test_nested_runtime.py BUILD --case nested --depth N` checks th
 chosen additional levels. This is a test-plan choice, not a runtime depth limit.
 
 For deep qualification under an outer process-tree observer, the local component,
-signal-checkpoint, nested, native-suite, library, registry, OCI image, client, relocated bundle
+resource, signal-checkpoint, nested, native-suite, library, registry, OCI image, client, relocated bundle
 and external-folder runners accept `--external-watchdog`. A bundle forwards
 it to its client test. This replaces command wall timeouts, not protocol deadlines or expected results. It does
 not pass a depth, option or environment variable to the program under test.
@@ -404,8 +404,12 @@ minimal store. Its C assertions exercise optional native calls, guest policy
 precedence and mandatory `clone3` child creation in Base and Lazy.
 It requires no installed distribution. Run it on real Android app UIDs as
 well as Linux: a kernel-version ceiling does not model zygote's syscall policy.
-On a native Android build, `guest_clone3_host_abi` also runs the full
-[clone contract](process-workflows.md) with an inherited `clone3` TRAP.
+`guest_clone3_host_abi` runs the full [clone contract](process-workflows.md)
+in Base and Lazy on every host. To additionally qualify a runtime that
+handles inherited syscall traps, run
+`python tests/test_clone3.py --build BUILD --executor local --scratch --host-without-clone3`
+on that host. This restriction applies to the launcher and its runtime, not
+just to the guest workload.
 
 Use a native build configured with `-DSHROOT_BUILD_TESTS=ON`. The profiles
 restrict the supervisor and its workers, without putting a denial filter

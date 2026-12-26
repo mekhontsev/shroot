@@ -283,7 +283,8 @@ static int open_resolved(struct md_inode_store *s, int dirfd, const char *path, 
     /* A data slot can carry the identity without a second file description.
      * Keep the final no-follow protection and verify the actual opened FD.
      * Truncation still requires a verified pin before its first effect. */
-    int slot=!r && delivery==MD_INODE_SLOT && loc.node.kind==S_IFREG
+    int slot=!r && delivery==MD_INODE_SLOT
+        && (loc.node.kind==S_IFREG || loc.node.kind==S_IFDIR)
         && !loc.node.descriptor && !(flags&(O_PATH|O_TRUNC));
     int reopen=!slot && !plan && !device && !(flags&O_NOFOLLOW);
     int pin_first=plan || device || reopen;

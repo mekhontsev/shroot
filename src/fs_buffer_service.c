@@ -1287,6 +1287,33 @@ int md_fs_buffer_stat_begin(struct md_fs_buffer_service *s,pid_t actor,struct md
     if (error) { r->captured[0]=-1; dispose(r); }
     return error;
 }
+static int open_frame(struct md_fs_buffer_service *s,pid_t actor,const struct md_interception_buffer *buffer,
+        struct md_fs_buffer_request **out) {
+    struct md_buffer_span span;
+    int error=md_buffer_span(buffer,&span);
+    if (error) return error;
+    if (span.size<sizeof(struct md_fs_buffer_frame)) return -EINVAL;
+    struct md_fs_buffer_request *r=request_new(s,actor,0);
+    if (!r) return -ENOMEM;
+    r->output=span.data;
+    error=md_buffer_pin(buffer,&r->buffer);
+    if (error) { dispose(r); return error; }
+    *out=r;
+    return 0;
+}
+int md_fs_buffer_reopen(struct md_fs_buffer_service *s,pid_t actor,struct md_guest_domain *fs,
+        const struct md_interception_buffer *buffer,const struct md_fs_request *request,
+        struct md_fd_object *source,struct md_fs_buffer_request **out) {
+    if (!s || !request || !source || !out || *out) return -EINVAL;
+    struct md_fs_buffer_request *r;
+    int error=open_frame(s,actor,buffer,&r);
+    if (error) return error;
+    r->control_input=md_fd_object_retain(source);
+    r->request=*request; r->request.actor=actor;
+    error=submit_captured(r,fs,out);
+    if (error) dispose(r);
+    return error;
+}
 static int snapshot_submit(struct md_fs_buffer_service *s,pid_t actor,struct md_guest_domain *fs,
         unsigned flags,const struct md_interception_buffer *buffer,const void *bytes,size_t size,
         struct md_fs_buffer_request **out) {
@@ -1422,16 +1449,11 @@ int md_fs_buffer_adopt(struct md_fs_buffer_service *s,pid_t actor,struct md_gues
         const struct md_interception_buffer *buffer,struct md_fs_result *result,struct md_fs_buffer_open *opened,
         struct md_fs_buffer_request **out) {
     if (!s || !out || *out || !opened || opened->fd<0 || !result || result->error || result->host_path) return -EINVAL;
-    struct md_buffer_span span;
-    int error=md_buffer_span(buffer,&span);
+    struct md_fs_buffer_request *r;
+    int error=open_frame(s,actor,buffer,&r);
     if (error) return error;
-    if (span.size<sizeof(struct md_fs_buffer_frame)) return -EINVAL;
-    struct md_fs_buffer_request *r=request_new(s,actor,0);
-    if (!r) return -ENOMEM;
-    r->output=span.data;
     r->request=(struct md_fs_request){.actor=actor,.operation=operation,.flags=flags,.directory={-1,-1}};
-    error=md_buffer_pin(buffer,&r->buffer);
-    if (!error) error=request_context(r,fs);
+    error=request_context(r,fs);
     if (error) { dispose(r); return error; }
     r->output->reply.result=*result; r->output->reply.result.fd=-1;
     r->output->reply.result.open_completion=(struct md_open_completion){0};

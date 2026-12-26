@@ -38,6 +38,7 @@ int md_fs_root_is_mount_root(struct md_filesystem *, const struct md_fs_location
 int md_fs_mounts_join_context(struct md_filesystem *, struct md_guest_domain *);
 void md_fs_mounts_close(struct md_filesystem *);
 int md_fs_mount_table(struct md_filesystem *, unsigned mountinfo, unsigned flags);
+int md_fs_mount_table_reopen(struct md_control_file,unsigned flags,struct md_fs_request *);
 void md_fs_mount_table_open(struct md_filesystem *,const struct md_fs_request *,struct md_fs_result *,const struct md_fs_output *);
 void md_fs_mount_table_changed(struct md_filesystem *);
 int md_fs_native_mount(struct md_filesystem *, uint64_t native, uint64_t *guest);

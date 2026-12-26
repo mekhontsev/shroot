@@ -119,6 +119,7 @@ static inline int entry_needs_policy(const struct thread *t) {
     return !launch_entry.cooperative || t->seccomp.guest_filter_count;
 }
 extern uid_t native_uid;
+extern gid_t native_gid;
 extern int virtual_identity;
 extern struct md_admission admission;
 extern unsigned admitted_images;

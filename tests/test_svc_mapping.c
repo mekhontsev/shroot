@@ -288,7 +288,6 @@ static void native_signal(int number,siginfo_t *info,void *opaque) {
     if (native_mode==2) siglongjmp(native_escape,1);
 }
 static void native_waits(int patched) {
-    alarm(30);
     struct sock_filter code[]={
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_read,1,0),
@@ -330,8 +329,9 @@ static void native_waits(int patched) {
             _exit(0);
         }
         assert(!close(ack[1]) && !close(native_pipe[0]));
-        /* EVENT_WAIT: signal one blocked read, not the instruction before it;
-         * only supply data for a restart after the handler has acknowledged. */
+        /* EVENT_WAIT: the runner bounds the process tree. A parent-only alarm
+         * would turn a slow signal handshake into a spurious EOF in the child.
+         * Supply data for a restart only after the handler has acknowledged. */
         waiter_blocked_tid(peer,peer,SYS_read,native_pipe[0],0);
         if (signal==SIGCONT) {
             assert(!kill(peer,SIGSTOP));
@@ -344,7 +344,7 @@ static void native_waits(int patched) {
         assert(!close(ack[0]) && !close(native_pipe[1]));
         joined(peer);
     }
-    assert(!close(fd)); alarm(0);
+    assert(!close(fd));
     puts("PASS SVC native waits: policy, original signal frame, EINTR, restart and longjmp");
 }
 static volatile sig_atomic_t task_signals;
@@ -1101,7 +1101,6 @@ static void *watch_fence_peer(void *opaque) {
     return NULL;
 }
 static void watch_wait_fence(void) {
-    alarm(30);
     assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     const char *base=getenv("TMPDIR");
     char path[PATH_MAX];
@@ -1123,10 +1122,9 @@ static void watch_wait_fence(void) {
     int remaining; assert(!ioctl(watch_descriptor,FIONREAD,&remaining) && remaining==queued);
     assert(!close(watch_descriptor) && !unlinkat(dir,"first",AT_REMOVEDIR));
     assert(!unlinkat(dir,"second",AT_REMOVEDIR) && !close(dir) && !rmdir(path));
-    alarm(0); puts("PASS SVC watch wait: admitted read survives TSYNC, denied read leaves event queued");
+    puts("PASS SVC watch wait: admitted read survives TSYNC, denied read leaves event queued");
 }
 static void native_wait_fence(int warm,int patched,int racing,int reuse) {
-    alarm(30);
     assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
     if (warm) {
         struct sock_filter allow[]={BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
@@ -1171,7 +1169,7 @@ static void native_wait_fence(int warm,int patched,int racing,int reuse) {
         printf("PASS concurrent pipe wake: second read %s, queued_bytes=%d\n",
             f.consumed ? "completed" : "denied",remaining);
     }
-    assert(!close(native_pipe[0]) && !close(native_pipe[1])); alarm(0);
+    assert(!close(native_pipe[0]) && !close(native_pipe[1]));
     puts("PASS SVC native wait fence: admitted read survives TSYNC, next read denied");
 }
 static void *racing_peer(void *unused) {

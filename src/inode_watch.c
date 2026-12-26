@@ -60,7 +60,8 @@ struct watch_source {
     struct logical_interest logical;
     unsigned birth_cookie,private_stage,private_directory,private_body;
     struct mdi_publication_watch promotion;
-    char probing[33], pending_close[33];
+    char probing[33], pending_close[33], private_pin[33];
+    ino_t private_pin_inode;
 };
 struct md_inode_watches {
     struct instance *instances;
@@ -157,7 +158,7 @@ static void logical_source_stop(struct md_inode_watches *w,struct watch_source *
     drop_watch(w,source,&source->control);
     if (source->presence>=0) close(source->presence);
     source->presence=-1; source->publishing=PUBLICATION_IDLE; source->birth_cookie=0;
-    source->probing[0]=source->pending_close[0]=0;
+    source->probing[0]=source->pending_close[0]=source->private_pin[0]=0;
 }
 static int logical_source_start(struct watch_source *source) {
     int root=source->store->lifetime->root;
@@ -194,16 +195,17 @@ static int data_watches(struct md_inode_watches *w,struct watch_source *source,
 /* O_PATH can generate data notifications on some kernels. Probe a private
  * store file once, with a separate queue; never consume a subscriber event.
  * If the probe cannot run, use the observable-pin discipline. */
-static int path_pin_events(struct md_inode_store *s) {
+int mdi_path_pin_events(struct md_inode_store *s) {
+    if (s->path_pin_events) return s->path_pin_events;
     int fd=inotify_init1(IN_NONBLOCK|IN_CLOEXEC);
-    if (fd<0) return 1;
+    if (fd<0) return s->path_pin_events=1;
     int bytes=0;
     int wd=watch_path(fd,s->watch_presence,"",IN_OPEN|IN_CLOSE_NOWRITE);
     int pin=wd<0 ? -1 : openat(s->lifetime->root,"watch.lock",O_PATH|O_CLOEXEC|O_NOFOLLOW);
     if (pin>=0) close(pin);
     int visible=pin<0 || ioctl(fd,FIONREAD,&bytes) || bytes;
     close(fd);
-    return visible ? 1 : -1;
+    return s->path_pin_events=visible ? 1 : -1;
 }
 static int logical_interest_change(struct md_inode_watches *w,struct watch_source *source,
         unsigned previous,unsigned next) {
@@ -232,15 +234,6 @@ static int logical_interest_change(struct md_inode_watches *w,struct watch_sourc
             return r;
         }
         if (combined!=after) data_watches(w,source,combined,after);
-    }
-    unsigned pins=IN_OPEN|IN_CLOSE_NOWRITE;
-    if (!!(before&pins)!=!!(after&pins)) {
-        struct md_inode_store *s=source->store;
-        if (!s->path_pin_events) s->path_pin_events=path_pin_events(s);
-        if (s->path_pin_events>0) {
-            if (after&pins) ++s->pin_observers;
-            else --s->pin_observers;
-        }
     }
     interest.mask=after;
     source->logical=interest;
@@ -504,7 +497,8 @@ static int private_pair(unsigned *pending,unsigned mask) {
 static int native_event(struct md_inode_watches *w, struct watch_source *backend, const struct inotify_event *event) {
     struct md_inode_store *s=backend->store;
     if (event->mask & IN_Q_OVERFLOW) {
-        backend->publishing=PUBLICATION_IDLE; backend->birth_cookie=0; backend->probing[0]=0;
+        backend->publishing=PUBLICATION_IDLE; backend->birth_cookie=0;
+        backend->probing[0]=backend->private_pin[0]=0;
         return overflow(w,backend,0);
     }
     if (event->wd==backend->control) {
@@ -520,6 +514,17 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
         if (event->len && !strncmp(event->name,"gone.",5) && md_hex_id(event->name+5)) {
             backend->probing[0]=0;
             return finish_detached(w,backend,event->name+5);
+        }
+        if (event->len) {
+            char object[33];
+            ino_t inode=0;
+            int pin=mdi_publication_pin_marker(event->name,object,&inode);
+            if (pin==1) {
+                memcpy(backend->private_pin,object,sizeof(object));
+                backend->private_pin_inode=inode;
+                return 0;
+            }
+            if (pin==2) { backend->private_pin[0]=0; return 0; }
         }
         if (event->len && mdi_publication_marker(&backend->promotion,event->name)) {
             /* A sibling batch holds one open parent across body markers.
@@ -557,6 +562,8 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
             if (event->wd==backend->sources[i]) { source=(int)i; break; }
     if (source >= 0) {
         unsigned mask=event->mask;
+        if ((mask&IN_CLOSE_NOWRITE) && *backend->private_pin && event->len>=33 &&
+                !strcmp(event->name,backend->private_pin)) return 0;
         if (mask&IN_MOVED_TO) {
             if (!birth || backend->publishing) return 0;
             mask=IN_OPEN;
@@ -656,6 +663,8 @@ static int native_event(struct md_inode_watches *w, struct watch_source *backend
                 /* The gate serializes namespace writers, not retained-FD IO.
                  * Publication hides its physical move but never guest data IO. */
                 unsigned mask=event->mask;
+                if ((mask&IN_CLOSE_NOWRITE) && !event->len && *backend->private_pin &&
+                        p->watched_inode==backend->private_pin_inode) mask=0;
                 if (p->provider) mask&=IN_ALL_EVENTS&~p->provider_events;
                 else if (opening && *p->object && (event->len ?
                         p->watched_inode==opening->directory && !strcmp(event->name,opening->name) :

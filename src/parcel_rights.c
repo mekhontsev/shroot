@@ -49,10 +49,16 @@ void md_parcel_rights_close(int *fds,unsigned count) {
         fds[i]=-1;
     }
 }
-int md_parcel_path(int fd,struct md_fd_identity expected,struct stat *st,int mismatch) {
+static int parcel_path(int fd,struct md_fd_identity expected,struct stat *st,int mismatch,int directory) {
     int flags=fcntl(fd,F_GETFL);
     if (flags<0) return -errno;
-    if (!(flags&O_PATH)) return -EPROTO;
     if (fstat(fd,st)) return -errno;
+    if (!(flags&O_PATH) && (!directory || !S_ISDIR(st->st_mode))) return -EPROTO;
     return md_fd_identity_same(md_fd_identity(st),expected) ? 0 : mismatch;
+}
+int md_parcel_path(int fd,struct md_fd_identity expected,struct stat *st,int mismatch) {
+    return parcel_path(fd,expected,st,mismatch,0);
+}
+int md_parcel_origin(int fd,struct md_fd_identity expected,struct stat *st,int mismatch) {
+    return parcel_path(fd,expected,st,mismatch,1);
 }

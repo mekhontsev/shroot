@@ -129,7 +129,6 @@ struct md_inode_store {
     struct mdi_removed_parent *removed_parents;
     struct md_inode_watches *watches;
     int path_pin_events; /* zero unknown, negative silent, positive observable */
-    unsigned pin_observers;
     struct mdi_fifo_owner *fifos;
     struct md_inode_statistics *statistics;
     struct mdi_overlay_writer *overlay;
@@ -462,6 +461,7 @@ int mdi_event(struct md_inode_store *, const char *parent, const struct mdi_node
         const char *name, unsigned mask, unsigned *cookie);
 int mdi_removed_event(struct md_inode_store *, const struct mdi_location *, int parent_event);
 int mdi_watch_marker(struct md_inode_store *,const char *);
+int mdi_path_pin_events(struct md_inode_store *);
 int mdi_watch_present(struct md_inode_store *);
 int mdi_events_committed(struct md_inode_store *);
 #endif

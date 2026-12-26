@@ -314,7 +314,13 @@ static void terminal_cleanup_custody(void) {
         if (terminal) {
             assert(!ptrace(PTRACE_CONT,child,NULL,NULL));
             assert(!kill(child,SIGKILL));
-            assert(waitpid(child,&status,__WALL)==child && (unsigned)status>>16==PTRACE_EVENT_EXIT);
+            pid_t waited=waitpid(child,&status,__WALL);
+            if (waited!=child || (unsigned)status>>16!=PTRACE_EVENT_EXIT)
+                fprintf(stderr,"cleanup TRACEEXIT: child=%d wait=%d errno=%d status=%#x\n",
+                    child,waited,waited<0 ? errno : 0,waited==child ? status : 0);
+            assert(waited==child && (unsigned)status>>16==PTRACE_EVENT_EXIT);
+            unsigned long message=0;
+            assert(!ptrace(PTRACE_GETEVENTMSG,child,NULL,&message) && message==SIGKILL);
         }
         /* Already consumed by a barrier; no guest thread entry is required. */
         struct md_task_wait_member member={0};
@@ -547,6 +553,13 @@ static void terminal_observation_inheritance(void) {
     }
     puts("PASS terminal observation inheritance: installed and pending runtime/debugger options retain native EXIT events");
 }
+static void replace_wait_stop(pid_t child) {
+    assert(!kill(child,SIGKILL));
+    siginfo_t pending={0};
+    /* EVENT_WAIT: EXIT replaces the collected stop; leave it queued. */
+    assert(!waitid(P_PID,child,&pending,WSTOPPED|WNOWAIT|__WALL));
+    assert(pending.si_code==CLD_TRAPPED && pending.si_status==(SIGTRAP|(PTRACE_EVENT_EXIT<<8)));
+}
 static void native_wait_custody(int shared,int replace) {
     pid_t child=fork(); assert(child>=0);
     if (!child) {
@@ -577,19 +590,15 @@ static void native_wait_custody(int shared,int replace) {
     assert(!thread_index[child%THREAD_BUCKETS]); thread_index[child%THREAD_BUCKETS]=&t;
     /* The kernel entry and the native IO admission have the same operands. */
     info.op=PTRACE_SYSCALL_INFO_SECCOMP; info.seccomp.ret_data=MD_INTERCEPT_DISPATCH;
-    assert(fd_native_io(&t,&info) && !t.kernel_stopped);
-    assert(t.kernel_resume==(shared ? PTRACE_SYSCALL : PTRACE_CONT));
+    if (!shared && replace) replace_wait_stop(child);
+    assert(fd_native_io(&t,&info));
+    if (!shared && replace) assert(t.kernel_stopped && t.resume_lost);
+    else assert(!t.kernel_stopped && t.kernel_resume==(shared ? PTRACE_SYSCALL : PTRACE_CONT));
     if (shared) {
         assert(waitpid(child,&status,__WALL)==child && WIFSTOPPED(status)
             && WSTOPSIG(status)==(SIGTRAP|0x80));
         t.kernel_stopped=1;
-        if (replace) {
-            assert(!kill(child,SIGKILL));
-            siginfo_t pending={0};
-            /* EVENT_WAIT: EXIT replaces the collected syscall stop; leave it queued. */
-            assert(!waitid(P_PID,child,&pending,WSTOPPED|WNOWAIT|__WALL));
-            assert(pending.si_code==CLD_TRAPPED && pending.si_status==(SIGTRAP|(PTRACE_EVENT_EXIT<<8)));
-        }
+        if (replace) replace_wait_stop(child);
         execution_syscall_event(&t,child,status,NULL);
         assert(t.kernel_stopped==replace && t.resume_lost==replace);
     }
@@ -3168,6 +3177,9 @@ static void lost_stop_delivery(void) {
     }
     lost_stop_error=ESRCH;
     assert(lost_stop_event(&t,0) && t.resume_lost && lost_stop_reads==3);
+    t.resume_lost=0;
+    lost_stop_error=0; lost_stop_code=SIGTRAP|(PTRACE_EVENT_EXIT<<8);
+    assert(!tracee_stop_error(&t,EIO,"skip-syscall") && t.resume_lost && lost_stop_reads==4);
     lost_stop_error=0; lost_stop_code=SIGTRAP|(PTRACE_EVENT_SECCOMP<<8);
     assert(!md_task_stop_displaced(lost_stop_trace,t.pid));
     lost_stop_error=EIO;
@@ -9085,7 +9097,31 @@ static long birth_trace(int request,pid_t pid,void *address,void *data) {
     }
     return 0;
 }
+static void displaced_private_birth(void) {
+    /* The kernel replaced a private clone stop by EXIT after wait returned
+     * CLONE. The birth still belongs to the retained actor, not guest fork. */
+    struct thread creator={.pid=123,.tgid=123,.born=1,.memory=md_memory_new()}, *saved=threads;
+    int saved_fd=fd_ready,saved_ready=task_continuations_ready;
+    fd_ready=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC); assert(fd_ready>=0);
+    threads=&creator;
+    struct retained_memory *birth=retained_memory_get(&creator);
+    assert(birth && !retained_creation);
+    assert(md_memory_order_begin(creator.memory,&birth->order,NULL)==1);
+    assert(!md_resource_order_start(&birth->order));
+    birth_event=PTRACE_EVENT_CLONE; birth_terminal=1;
+    birth->retained.parent.actor=creator.pid;
+    birth->retained.parent.trace=birth_trace;
+    birth->retained.stage=1;
+    birth->creator=&creator; retained_creation=birth;
+    assert(retained_event(creator.pid,(PTRACE_EVENT_CLONE<<16)|(SIGTRAP<<8)|0x7f,NULL));
+    assert(!retained_creation && !creator.memory_actor && birth->retiring && retained_actor(456)==birth);
+    retained_memory_release(birth);
+    md_memory_release(creator.memory); threads=saved;
+    assert(!close(fd_ready)); fd_ready=saved_fd; task_continuations_ready=saved_ready;
+    puts("PASS displaced private clone belongs to retained memory, not application birth");
+}
 static void quiescent_birth(void) {
+    displaced_private_birth();
     unsigned events[]={PTRACE_EVENT_CLONE,PTRACE_EVENT_FORK,PTRACE_EVENT_VFORK};
     struct thread child={.pid=456,.kernel_stopped=1};
     unsigned bucket=child.pid%THREAD_BUCKETS;
@@ -11577,15 +11613,15 @@ static void completed_notification_bind(unsigned order,int descriptor) {
     void *frames=mmap((void *)MD_SVC_POOL_BASE,frame_bytes,PROT_READ|PROT_WRITE,
         MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
     assert(frames==(void *)MD_SVC_POOL_BASE);
-    uint32_t *code=mmap((void *)0x10000000,4096,PROT_READ|PROT_WRITE,
-        MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
-    assert(code==(void *)0x10000000);
+    /* The branch needs a nearby aligned pool, not two fixed addresses
+     * which can collide with the randomized heap of a static executable. */
+    size_t code_bytes=2*MD_SVC_CODE_BYTES;
+    uint32_t *code=mmap(NULL,code_bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(code!=MAP_FAILED);
+    void *pool=(void *)(((uintptr_t)code+MD_SVC_CODE_BYTES)&~(uintptr_t)(MD_SVC_CODE_BYTES-1));
     code[0]=0xd2800008|(SYS_openat<<5); code[1]=0xd4000001; code[2]=0xd65f03c0;
     __builtin___clear_cache((char *)code,(char *)(code+3));
-    assert(!mprotect(code,4096,PROT_READ|PROT_EXEC));
-    void *pool=mmap((void *)0x11000000,MD_SVC_CODE_BYTES,PROT_READ|PROT_EXEC,
-        MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE,-1,0);
-    assert(pool==(void *)0x11000000);
+    assert(!mprotect(code,code_bytes,PROT_READ|PROT_EXEC));
     int channel[2]; assert(!socketpair(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0,channel));
     pid_t parent=getpid(),pid=fork(); assert(pid>=0);
     if (!pid) {
@@ -11681,7 +11717,7 @@ static void completed_notification_bind(unsigned order,int descriptor) {
     md_debugger_destroy(debugger); debugger=NULL;
     thread_index[pid%THREAD_BUCKETS]=NULL;
     close(channel[0]); close(listener); listener=-1; abi.buffer_admit=previous_admit;
-    assert(!munmap(pool,MD_SVC_CODE_BYTES) && !munmap(code,4096) && !munmap(frames,frame_bytes));
+    assert(!munmap(code,code_bytes) && !munmap(frames,frame_bytes));
 }
 static void admission_quiescence(void) {
     extern char md_guest_buffer_admitted[];
@@ -13248,6 +13284,7 @@ int main(int argc,char **argv) {
     replaced_capture(); borrowed_debugger_release();
     borrowed_action_terminal();
     native_wait_custody(0,0);
+    native_wait_custody(0,1);
     native_wait_custody(1,0);
     native_wait_custody(1,1);
     puts("PASS native wait: direct private IO, shared completion and intact terminal event after displacement");

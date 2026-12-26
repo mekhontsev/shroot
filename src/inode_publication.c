@@ -25,6 +25,30 @@ struct mdi_publication { struct live_state *state; int inspect; };
  * marker; both arrive before any observable opens on the same queue. */
 #define WATCH_START "publication-v1.begin."
 #define WATCH_TAIL "publication-v1.name."
+#define WATCH_PIN "publication-v1.pin."
+#define WATCH_UNPIN "publication-v1.unpin"
+int mdi_publication_pin_marker(const char *name,char object[33],ino_t *inode) {
+    if (!strcmp(name,WATCH_UNPIN)) return 2;
+    if (strncmp(name,WATCH_PIN,sizeof(WATCH_PIN)-1)) return 0;
+    const char *fields=name+sizeof(WATCH_PIN)-1;
+    if (strlen(fields)!=48 || !md_hex_id_field(fields)) return 0;
+    char *end;
+    errno=0;
+    unsigned long long value=strtoull(fields+32,&end,16);
+    if (errno || *end) return 0;
+    memcpy(object,fields,32); object[32]=0;
+    *inode=(ino_t)value;
+    return 1;
+}
+static int close_path_pin(struct md_inode_store *s,int fd,const char *object,ino_t inode,int watched) {
+    if (!watched || mdi_path_pin_events(s)<0) { close(fd); return 0; }
+    char marker[sizeof(WATCH_PIN)+32+16];
+    snprintf(marker,sizeof(marker),WATCH_PIN "%.32s%016" PRIx64,object,(uint64_t)inode);
+    int r=mdi_watch_marker(s,marker);
+    close(fd);
+    int end=mdi_watch_marker(s,WATCH_UNPIN);
+    return r ? r : end;
+}
 static int watch_start(struct md_inode_store *s,const char *backing,ino_t inode,const struct mdi_publication_entry *p) {
     char marker[NAME_MAX+1];
     int n=snprintf(marker,sizeof(marker),WATCH_START "%.32s%.32s%016" PRIx64 "%016" PRIx64,
@@ -270,7 +294,7 @@ static int sync_parent(struct md_inode_store *s,const struct mdi_publication_ent
 /* Every group retains exactly one verified parent. Its entry times and the
  * backing root need a single durability barrier, not one per sibling. */
 static int publish_entry(struct md_inode_store *s,const struct mdi_publication_entry *p,
-        const struct mdi_node *parent,int directory,int continued,int *moved) {
+        const struct mdi_node *parent,int directory,int continued,int watched,int *moved) {
     /* An interrupted move may already be at its destination. Otherwise
      * NOREPLACE makes an extra target lookup both redundant and weaker. */
     struct stat st;
@@ -300,7 +324,10 @@ static int publish_entry(struct md_inode_store *s,const struct mdi_publication_e
     if (!r && p->kind==S_IFREG) {
         int fd=mdi_backing_open(s,&node,O_PATH);
         r=fd<0 ? fd : mdi_leaf_import_attributes(s,&node,fd);
-        if (fd>=0) close(fd);
+        if (fd>=0) {
+            int closed=close_path_pin(s,fd,p->object,p->inode,watched);
+            if (!r) r=closed;
+        }
     }
     if (!r) r=mdi_add_name(s,p->parent,p->name,p->object);
     if (!r && p->kind==S_IFREG) r=mdi_overlay_publish_leaf(s,parent,&node,p->name);
@@ -320,7 +347,7 @@ static int publish(struct md_inode_store *s,const struct mdi_publication_entry *
         do {
             const struct mdi_publication_entry *p=batch+i++;
             if (marker && p!=first) r=watch_start(s,parent.backing,parent.inode,p);
-            if (!r) r=publish_entry(s,p,&parent,directory,i<count && !strcmp(batch[i].parent,p->object),&moved);
+            if (!r) r=publish_entry(s,p,&parent,directory,i<count && !strcmp(batch[i].parent,p->object),watched,&moved);
         } while (!r && i<count && !strcmp(first->parent,batch[i].parent));
         if (!r) r=sync_parent(s,first,directory,moved,mtime);
         close(directory);
@@ -445,6 +472,7 @@ void mdi_publication_close(struct md_inode_store *s) {
 static int prepare(struct md_inode_store *s,const struct mdi_node *parent,
         struct mdi_publication_entry *batch,size_t count,int chain,int watched) {
     int directory=-1,r=0;
+    const struct mdi_publication_entry *pin=NULL;
     for (size_t i=0;!r && i<count;++i) {
         struct mdi_publication_entry *p=batch+i;
         int nested=chain && i,continued=chain && i+1<count;
@@ -501,18 +529,24 @@ static int prepare(struct md_inode_store *s,const struct mdi_node *parent,
         if (!r && p->kind!=S_IFLNK) r=mdi_sync(s,fd);
         if (!r && !i) r=mdi_sync(s,directory);
         if (continued) {
-            close(directory);
+            int closed=pin ? close_path_pin(s,directory,pin->object,pin->inode,watched)
+                : (close(directory),0);
+            if (!r) r=closed;
+            pin=NULL;
             directory=fd;
             if (!r && watched) {
-                /* Close this private open under its own marker. O_PATH carries
-                 * the directory to the next component without another event. */
                 directory=openat(fd,".",O_PATH|O_CLOEXEC|O_DIRECTORY);
                 if (directory<0) r=-errno;
+                else pin=p;
                 close(fd);
             }
         } else close(fd);
     }
-    if (directory>=0) close(directory);
+    if (directory>=0) {
+        int closed=pin ? close_path_pin(s,directory,pin->object,pin->inode,watched)
+            : (close(directory),0);
+        if (!r) r=closed;
+    }
     return r;
 }
 static int promote(struct md_inode_store *s,const struct mdi_node *parent,

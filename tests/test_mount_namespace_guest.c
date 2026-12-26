@@ -630,6 +630,21 @@ static void check_table_descriptor(int fd,const char *table,long long position) 
     ssize_t n=readlink(name,text,sizeof(text)-1);
     assert(n>0);
     text[n]=0;
+    /* Reopening a logical proc descriptor must select its inode, not
+     * the socket/PTY that drives readiness. A pin owns no read cursor. */
+    int path=open(name,O_PATH|O_CLOEXEC);
+    assert(path>=0);
+    struct stat held;
+    assert(!fstat(path,&held) && held.st_dev==st.st_dev && held.st_ino==st.st_ino);
+    assert((md_test_status_flags(path)&O_PATH) && fcntl(path,F_GETFD)==FD_CLOEXEC);
+    char via[64],byte;
+    snprintf(via,sizeof(via),"/proc/self/fd/%d",path);
+    assert(read(path,&byte,1)==-1 && errno==EBADF);
+    int opened=open(via,O_RDONLY|O_CLOEXEC);
+    assert(opened>=0 && !close(path));
+    assert(!fstat(opened,&held) && held.st_dev==st.st_dev && held.st_ino==st.st_ino);
+    assert(lseek(opened,0,SEEK_CUR)==0 && read(opened,&byte,1)==1);
+    assert(!close(opened));
     snprintf(name,sizeof(name),"/proc/%d/%s",getpid(),table);
     assert(!strcmp(text,name));
     struct stat target={0};
@@ -741,7 +756,18 @@ void test_mount_monitor_guest(void) {
         assert(poll(&change,1,0)==1 && (change.revents&POLLPRI));
         assert(epoll_wait(priority,&out,1,0)==1 && out.data.fd==alias && (out.events&EPOLLPRI));
         /* A second change must deliver a new edge even if PRI is still set. */
-        if (!i) continue;
+        if (!i) {
+            /* A fresh open observes the new table, not the pending change
+             * or the acknowledgement cursor of the original monitor. */
+            snprintf(name,sizeof(name),"/proc/self/fd/%d",table);
+            int reopened=open(name,O_RDONLY|O_CLOEXEC);
+            assert(reopened>=0);
+            struct pollfd independent={.fd=reopened,.events=POLLPRI};
+            assert(!poll(&independent,1,0));
+            assert(read(reopened,&again,1)==1 && !close(reopened));
+            assert(poll(&change,1,0)==1 && (change.revents&POLLPRI));
+            continue;
+        }
         char buffer[32];
         assert(pread(table,buffer,sizeof(buffer),0)>0 && !poll(&change,1,0));
         assert(epoll_wait(priority,&out,1,0)==1 && (out.events&EPOLLPRI));

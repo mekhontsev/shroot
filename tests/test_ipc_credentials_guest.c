@@ -434,7 +434,7 @@ static void send_claim(int fd, pid_t pid, uid_t uid, int right, int error) {
 static void send_identity(int fd, uid_t uid, int right, int success) {
     send_claim(fd,getpid(),uid,right,success ? 0 : EPERM);
 }
-static void receive_identity(int fd, pid_t pid, uid_t uid, int flags, int batch, int rights) {
+static void receive_sender(int fd, pid_t pid, uid_t uid, gid_t gid, int flags, int batch, int rights) {
     char data; struct iovec io={&data,1};
     union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(struct ucred))+CMSG_SPACE(sizeof(int))]; } c={0};
     struct mmsghdr m={.msg_hdr={.msg_iov=&io,.msg_iovlen=1,.msg_control=c.bytes,
@@ -447,9 +447,9 @@ static void receive_identity(int fd, pid_t pid, uid_t uid, int flags, int batch,
         if (h->cmsg_type==SCM_CREDENTIALS) {
             struct ucred value; CHECK(h->cmsg_len==CMSG_LEN(sizeof(value)));
             memcpy(&value,CMSG_DATA(h),sizeof(value));
-            if (value.pid!=pid || value.uid!=uid || value.gid!=0)
-                fprintf(stderr,"sender %d:%u:%u expected %d:%u:0\n",value.pid,value.uid,value.gid,pid,uid);
-            CHECK(value.pid==pid && value.uid==uid && value.gid==0); seen++;
+            if (value.pid!=pid || value.uid!=uid || value.gid!=gid)
+                fprintf(stderr,"sender %d:%u:%u expected %d:%u:%u\n",value.pid,value.uid,value.gid,pid,uid,gid);
+            CHECK(value.pid==pid && value.uid==uid && value.gid==gid); seen++;
         } else {
             CHECK(h->cmsg_type==SCM_RIGHTS && h->cmsg_len==CMSG_LEN(sizeof(int)));
             int right; memcpy(&right,CMSG_DATA(h),sizeof(right));
@@ -458,6 +458,9 @@ static void receive_identity(int fd, pid_t pid, uid_t uid, int flags, int batch,
         }
     }
     CHECK(seen==1 && descriptors==rights && !(m.msg_hdr.msg_flags&MSG_CTRUNC));
+}
+static void receive_identity(int fd, pid_t pid, uid_t uid, int flags, int batch, int rights) {
+    receive_sender(fd,pid,uid,0,flags,batch,rights);
 }
 static volatile sig_atomic_t broken_count, broken_code, broken_pid;
 static void broken_pipe(int signal, siginfo_t *info, void *context) {
@@ -888,6 +891,19 @@ static void claimed_process(void) {
     done(sender);
     receive_identity(pair[0],sender,3456,MSG_PEEK|MSG_CMSG_CLOEXEC,0,1);
     receive_identity(pair[0],sender,3456,MSG_CMSG_CLOEXEC,1,1);
+    /* A plain write has no identity descriptor. Read its kernel credentials
+     * while the sender is a zombie, with distinct real and effective IDs. */
+    sender=fork(); CHECK(sender>=0);
+    if (!sender) {
+        CHECK(!setresgid(4567,2345,0) && !setresuid(3456,1234,0));
+        CHECK(write(pair[1],"m",1)==1);
+        _exit(0);
+    }
+    siginfo_t info;
+    CHECK(!waitid(P_PID,sender,&info,WEXITED|WNOWAIT) && info.si_code==CLD_EXITED && !info.si_status);
+    receive_sender(pair[0],sender,3456,4567,MSG_PEEK,0,0);
+    receive_sender(pair[0],sender,3456,4567,0,1,0);
+    done(sender);
     CHECK(!close(transferred[0]) && !close(transferred[1]));
     pid_t parent=getpid(), child=fork(); CHECK(child>=0);
     if (!child) {

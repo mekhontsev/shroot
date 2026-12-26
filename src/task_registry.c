@@ -303,7 +303,7 @@ void md_task_registry_reap_deferred(struct md_task_registry *r,pid_t tid) {
         struct md_pid_number_value *numbers=count ? malloc(count*sizeof(*numbers)) : NULL;
         if (!count || numbers) {
             released=*e;
-            e->sender=(struct md_reaped_sender){.uid=e->value.uid.real,.numbers=numbers,
+            e->sender=(struct md_reaped_sender){.uid=e->value.uid.real,.gid=e->value.gid.real,.numbers=numbers,
                 .reboot_signal=md_pid_identity_reboot_signal(e->pid),
                 .count=md_pid_identity_export(e->pid,numbers)};
             e->reaped=1; e->value=(struct md_identity){0};

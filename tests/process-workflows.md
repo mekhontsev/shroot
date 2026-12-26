@@ -35,8 +35,12 @@ The isolated native fork/wait probe controls only the native comparison.
 Both guest modes must finish the full workload even when Android traps
 the native call. A guest SIGSYS or ENOSYS on ordinary creation is a failure.
 Use `--scratch` instead of `--store STORE` for a disposable minimal guest.
-On an Android app UID, `--host-without-clone3` adds the inherited TRAP to
-the local runtime launch only, leaving the independent control unchanged.
+The standard `guest_clone3_host_abi` check uses the caller's actual host policy.
+For a separate restricted-host run, `--executor local --host-without-clone3`
+adds a TRAP before launching the runtime, leaving the native control unchanged.
+This requires a runtime with inherited-trap handling and a host libc that
+can start its own threads under this restriction. Installing the filter
+inside a guest instead sets that guest's own policy, which survives exec.
 
 ## Thread Identity And Owner Death
 

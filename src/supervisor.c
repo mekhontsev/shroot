@@ -152,6 +152,7 @@ struct md_task_registry *tasks;
 struct md_identity launch_identity;
 struct md_launch_entry launch_entry;
 uid_t native_uid;
+gid_t native_gid;
 int virtual_identity;
 struct md_admission admission = {.source = -1};
 unsigned admitted_images;
@@ -813,7 +814,8 @@ int main(int argc, char **argv) {
     int kernel_profile=md_test_kernel_profile_prepare(argc,argv,0);
 #endif
     native_uid=getuid();
-    CHECK(argc >= 2 && md_launch_identity(native_uid, geteuid(), getgid(), getegid()));
+    native_gid=getgid();
+    CHECK(argc >= 2 && md_launch_identity(native_uid, geteuid(), native_gid, getegid()));
     struct sigaction host_failure={.sa_sigaction=supervisor_sigsys,.sa_flags=SA_SIGINFO|SA_RESETHAND};
     CHECK(!sigaction(SIGSYS,&host_failure,NULL));
     md_page_size = (size_t)sysconf(_SC_PAGESIZE);

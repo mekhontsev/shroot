@@ -796,6 +796,10 @@ int retained_event(pid_t pid,int status,const struct rusage *usage) {
                 return 1;
             }
             retained_creation_finish(birth,birth->retained.error ? birth->retained.error : -ESRCH);
+            /* EXIT can replace a collected CLONE before GETEVENTMSG. The
+             * private child was just adopted; only the subsequent terminal
+             * wait, not this stale birth, belongs to the application task. */
+            if (event==PTRACE_EVENT_CLONE) { t->resume_lost=1; return 1; }
             return 0;
         } else if (state==-EAGAIN) {
             if (!m && task_call_signal(t,&birth->retained.parent,status)) return 1;

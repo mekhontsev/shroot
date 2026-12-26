@@ -10,7 +10,7 @@ import statistics
 import tempfile
 import uuid
 from kernel_profile import KernelProfile
-from fixture_executor import (FixtureExecutor, check_installed_comparison, fixture_records,
+from fixture_executor import (FixtureExecutor, FixtureWatchdog, check_installed_comparison, fixture_records,
                               guest_command, probe_native_capability)
 from test_ipc_credentials_runtime import custody_cases
 
@@ -22,7 +22,7 @@ def main():
     parser.add_argument("--server")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--diagnostics", action="store_true")
-    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "cgroup-bpf", "namespaces", "pid-namespace", "device-binds", "proc-fifo-names", "descriptor-metadata", "devpts", "memfd-views", "mount-capacity", "tmpfs", "mqueue", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "kernel-smoke", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "watch-registration", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "kmsg", "rpc", "stores", "durability"), default="all",
+    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "cgroup-bpf", "namespaces", "pid-namespace", "device-binds", "proc-fifo-names", "descriptor-metadata", "devpts", "memfd-views", "mount-capacity", "tmpfs", "mqueue", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "kernel-smoke", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "directory-rights", "watch-registration", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "kmsg", "rpc", "stores", "durability"), default="all",
                         help="Run resource regressions, FD handoff/parcel, terminal RPC custody, native FD lifecycle, or worker transport")
     parser.add_argument("--range-group", choices=("table", "birth", "shared", "publication"),
                         help="Run one independent FD range group in both execution modes")
@@ -30,7 +30,9 @@ def main():
                         help="Compare identical metadata/spawn fixtures with the installed runtime")
     KernelProfile.add_argument(parser)
     FixtureExecutor.add_argument(parser)
-    args = parser.parse_args()
+    args = FixtureWatchdog.parse(parser)
+    if args.external_watchdog and args.executor != "local":
+        parser.error("An external watchdog requires local custody of the process tree")
     if args.range_group and args.case != "fd-range":
         parser.error("--range-group requires --case fd-range")
     profile = KernelProfile(args.kernel_profile)
@@ -50,6 +52,14 @@ def main():
     result = {**executor.state, "root": root, "case": args.case, "checks": []}
     result['kernelProfile'] = profile.evidence
 
+    def launch_deadline(seconds):
+        # Only watchdogs belong here. Cancellation tests supply their own
+        # protocol deadline even when an outside observer owns the workload.
+        return () if args.external_watchdog else ("--deadline-seconds", str(seconds))
+
+    def deadline(seconds):
+        return "".join(" " + word for word in launch_deadline(seconds))
+
     def native_capability(name):
         def observe(argv, quiet, timeout):
             return executor.execute(shlex.join(argv), timeout)
@@ -61,7 +71,7 @@ def main():
         entry = {"name": name, "command": command, "passed": False}
         result["checks"].append(entry)
         try:
-            value = executor.execute(command, capture='--diagnostics' in command)
+            value = executor.execute(command, args.wall_timeout(120), capture='--diagnostics' in command)
         except Exception as error:
             entry["error"] = str(error)
             raise
@@ -145,7 +155,7 @@ def main():
         failures = []
         for enabled, mode in enumerate(('base', 'lazy')):
             runner = (guest_run + f" --env SHROOT_MACHINE_ENTRY={enabled} --env SHROOT_TEST_REPORT_ENTRY=1"
-                      + " --store " + root + "/store --deadline-seconds 60 -- /bin/test --cases /tmp ")
+                      + " --store " + root + f"/store{deadline(60)} -- /bin/test --cases /tmp ")
             for name, cases in (("table", table), ("birth", birth), ("shared", shared), ("publication", publication)):
                 if args.range_group and name != args.range_group:
                     continue
@@ -175,7 +185,7 @@ def main():
             entry = f" --env SHROOT_MACHINE_ENTRY={int(mode == 'lazy')} --env SHROOT_TEST_REPORT_ENTRY=1"
         check(f"guest {case} {mode or 'default'}", guest_run + " --user 0:0" + diagnostics + entry
               + " " + shlex.join(options)
-              + " --store " + root + "/store --deadline-seconds 90 -- /bin/test " + case,
+              + " --store " + root + f"/store{deadline(90)} -- /bin/test " + case,
               message, entry_mode=mode)
 
     def check_guest_modes(*cases, options=()):
@@ -244,7 +254,7 @@ def main():
         check("direct guest UTS namespace lifecycle", supervisor_run + diagnostics + " --user 0:0 --hostname launch-name "
               + executable("bootstrap") + " " + root + "/source /bin/test uts-namespace", "PASS guest UTS namespaces:")
         runner = (guest_run + diagnostics + " --user 0:0 --hostname launch-name --statistics --store "
-                  + root + "/store --deadline-seconds 90")
+                  + root + f"/store{deadline(90)}")
         for kind in ("UTS", "IPC", "mount"):
             for mode in (('lazy',) if kind == 'mount' else ('base', 'lazy')):
                 patterns = (r'MD_EXECUTION taskEntries=[1-9][0-9]*',) if mode == 'lazy' and kind == 'UTS' else ()
@@ -261,7 +271,7 @@ def main():
             check(f"guest mount flags {mode}", guest_run + diagnostics + " --user 0:0"
                   + f" --env SHROOT_MACHINE_ENTRY={entry} --env SHROOT_TEST_REPORT_ENTRY=1"
                   + " --admit-elf /bin/test --store "
-                  + root + "/store --bind /dev /attached --deadline-seconds 90 -- /bin/test mount-flags " + truncated,
+                  + root + f"/store --bind /dev /attached{deadline(90)} -- /bin/test mount-flags " + truncated,
                   "PASS guest mount flags", entry_mode=mode)
 
     def check_kernel_workflows():
@@ -280,7 +290,7 @@ def main():
             for entry, mode in enumerate(('base', 'lazy')):
                 runner = shlex.join([executable("run"), *selected.options,
                                     '--statistics', '--env', f'SHROOT_MACHINE_ENTRY={entry}',
-                                    '--user', '0:0', '--store', root + '/store', '--deadline-seconds', '90',
+                                    '--user', '0:0', '--store', root + '/store', *launch_deadline(90),
                                     '--', '/bin/test']) + ' '
                 value = check(f'guest kernel contract {name} entry={entry}', runner + 'kernel-profile',
                               'PASS kernel profile guest:', kernel=selected, entry_mode=mode)
@@ -307,23 +317,32 @@ def main():
         for enabled, mode in enumerate(('base', 'lazy')):
             runner = (guest_run + f" --env SHROOT_MACHINE_ENTRY={enabled} --env SHROOT_TEST_REPORT_ENTRY=1"
                       + " --store " + root + "/store --bind " + root + "/native /attached"
-                      + " --deadline-seconds 90 -- /bin/test native-name-events ")
+                      + f"{deadline(90)} -- /bin/test native-name-events ")
             for kind, path in (("store", "/tmp"), ("native attachment", "/attached")):
                 check(f"{kind} name events {mode}", runner + path, marker, entry_mode=mode, failures=failures)
         if failures:
             raise RuntimeError('Failed name event checks: ' + ', '.join(failures))
 
+    def check_directory_rights():
+        for entry, mode in enumerate(('base', 'lazy')):
+            runner = (guest_run + f" --env SHROOT_MACHINE_ENTRY={entry} --env SHROOT_TEST_REPORT_ENTRY=1"
+                      + " --store " + root + "/store --bind " + root + "/native /attached"
+                      + f"{deadline(90)} -- /bin/test directory-rights ")
+            for kind, path in (("store", "/tmp"), ("native attachment", "/attached")):
+                check(f"{kind} directory rights {mode}", runner + path,
+                      "PASS directory SCM_RIGHTS transfer", entry_mode=mode)
+
     def check_xattrs():
         check("native xattr with full table", executable("resource_guest") + " xattr-slots-native "
               + root + "/native", "PASS xattr without private FDs")
         check("guest xattr with full table", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test xattr-slots /tmp", "PASS xattr without private FDs")
+              + f"/store{deadline(90)} -- /bin/test xattr-slots /tmp", "PASS xattr without private FDs")
         for entry in (0, 1):
             for case, location in (("xattr-at", "/tmp"), ("xattr-at-bind", "/attached")):
                 check(f"guest xattr-at entry={entry} location={location}", guest_run
                       + f" --env SHROOT_MACHINE_ENTRY={entry} --store " + root
                       + "/store --bind " + root + "/native /attached"
-                      + f" --deadline-seconds 90 -- /bin/test {case} {location}",
+                      + f"{deadline(90)} -- /bin/test {case} {location}",
                       "PASS xattr-at:")
         check("direct xattr-at", supervisor_run + " --user 0:0 "
               + executable("bootstrap") + " " + root + "/source /bin/test xattr-at /tmp",
@@ -341,7 +360,7 @@ def main():
         for entry in (0, 1):
             check(f"guest parallel reads entry={entry}", guest_run
                   + f" --env SHROOT_MACHINE_ENTRY={entry} --store "
-                  + root + "/store --deadline-seconds 90 -- /bin/test parallel-read /tmp",
+                  + root + f"/store{deadline(90)} -- /bin/test parallel-read /tmp",
                   "PASS parallel read: threads=32 completed=128000")
         for mode in range(4):
             check(f"native result custody mode={mode}", executable("resource_guest") + " result-custody "
@@ -354,38 +373,38 @@ def main():
                 check(f"guest result custody mode={mode} entry={entry}",
                       guest_run + " --statistics --env SHROOT_MACHINE_ENTRY="
                       + str(entry) + " --store " + root
-                      + f"/store --deadline-seconds 90 -- /bin/test result-custody /tmp {mode}",
+                      + f"/store{deadline(90)} -- /bin/test result-custody /tmp {mode}",
                       "PASS cancellation stress:", patterns=(carrier,))
         check_xattrs()
         check_native_name_events()
         check("native watches with full table", executable("resource_guest") + " watch-slots "
               + root + "/native", "PASS watch paths without private FDs")
         check("guest watches with full table", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test watch-slots /tmp", "PASS watch paths without private FDs")
+              + f"/store{deadline(90)} -- /bin/test watch-slots /tmp", "PASS watch paths without private FDs")
         check("native imported dirfd", executable("resource_guest") + " buffer-import "
               + root + "/native", "PASS buffered imported dirfd")
         check("guest imported dirfd", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test buffer-import /tmp", "PASS buffered imported dirfd")
+              + f"/store{deadline(90)} -- /bin/test buffer-import /tmp", "PASS buffered imported dirfd")
         check("native data input control", executable("resource_guest") + " buffer-data "
               + root + "/native", "PASS buffered data inputs")
         check("guest buffered data input", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test buffer-data /tmp", "PASS buffered data inputs")
+              + f"/store{deadline(90)} -- /bin/test buffer-data /tmp", "PASS buffered data inputs")
         check("native buffered descriptors", executable("resource_guest") + " buffer-descriptors "
               + root + "/native", "PASS buffered descriptors")
         check("guest buffered descriptors", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test buffer-descriptors /tmp", "PASS buffered descriptors")
+              + f"/store{deadline(90)} -- /bin/test buffer-descriptors /tmp", "PASS buffered descriptors")
         check("guest mapped FIFO", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test buffer-fifo /tmp", "PASS mapped FIFO")
+              + f"/store{deadline(90)} -- /bin/test buffer-fifo /tmp", "PASS mapped FIFO")
 
     def check_captures():
         check("native private-thread proc selection", executable("resource_guest") + " proc-thread-capture "
               + root + "/native", "PASS proc task capture")
         check("guest private-thread proc selection", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test proc-thread-capture /tmp", "PASS proc task capture")
+              + f"/store{deadline(90)} -- /bin/test proc-thread-capture /tmp", "PASS proc task capture")
         check("native capture terminal control", executable("resource_guest") + " capture-terminal-native "
               + root + "/native", "PASS capture terminal ownership")
         check("guest capture terminal ownership", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test capture-terminal /tmp", "PASS capture terminal ownership")
+              + f"/store{deadline(90)} -- /bin/test capture-terminal /tmp", "PASS capture terminal ownership")
         # An inherited directory has no guest-open origin. Its capture may use
         # permitted native inspection; logical dumpability does not force the
         # helper path. Protected native capture is covered by fs-dispatch.
@@ -393,19 +412,19 @@ def main():
         check("native inherited capture terminal control", inherit_dev + executable("resource_guest")
               + " capture-terminal-inherited-native " + root + "/native", "PASS capture terminal ownership")
         check("guest inherited capture terminal ownership", inherit_dev + guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test capture-terminal-inherited /tmp", "PASS capture terminal ownership")
+              + f"/store{deadline(90)} -- /bin/test capture-terminal-inherited /tmp", "PASS capture terminal ownership")
         for inherited in (False, True):
             scenario = "native-cwd-inherited" if inherited else "native-cwd"
             prefix = inherit_dev if inherited else ""
             check("native cwd control inherited=" + str(inherited), prefix + executable("resource_guest") + " "
                   + scenario + " " + root + "/native", "PASS native cwd")
             check("guest cwd capture inherited=" + str(inherited), prefix + guest_run + " --diagnostics --store " + root
-                  + "/store --deadline-seconds 90 -- /bin/test " + scenario + " /tmp", "PASS native cwd",
+                  + f"/store{deadline(90)} -- /bin/test " + scenario + " /tmp", "PASS native cwd",
                   absent_patterns=() if inherited else (r"PROBE buffer-capture pid=\d+",))
         check("native proc watch full table", executable("resource_guest") + " watch-slots "
               + root + "/native", "PASS watch paths without private FDs")
         check("guest proc watch full table", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test watch-slots /tmp", "PASS watch paths without private FDs")
+              + f"/store{deadline(90)} -- /bin/test watch-slots /tmp", "PASS watch paths without private FDs")
 
     def check_buffers():
         check("native path invocation", executable("resource_guest") + " path-invocation-native "
@@ -417,7 +436,7 @@ def main():
                         r"MD_DIRECT status=[1-9]\d*\b",
                         r"MD_BROKER cooperativeCompleted=0\b",)
             check(f"guest path invocation entry={entry}", guest_run + " --statistics --store "
-                  + root + f"/store --env SHROOT_MACHINE_ENTRY={entry} --deadline-seconds 90"
+                  + root + f"/store --env SHROOT_MACHINE_ENTRY={entry}{deadline(90)}"
                   + " -- /bin/test path-invocation /tmp", "PASS path invocation:", patterns=patterns)
         check_mutation_signals()
         check_captures()
@@ -428,12 +447,12 @@ def main():
         check("native buffered cwd control", executable("resource_guest") + " buffer-cwd " + root + "/native",
               "PASS buffered cwd")
         check("guest buffer lifecycle", guest_run + " --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test buffer-cwd /tmp", "PASS buffered cwd")
+              + f"/store{deadline(90)} -- /bin/test buffer-cwd /tmp", "PASS buffered cwd")
         check("native buffered open control", executable("resource_guest") + " buffer-open " + root + "/native",
               "PASS buffered O_PATH")
         for entry in (0, 1):
             check("guest buffered O_PATH entry=" + str(entry), guest_run + " --env SHROOT_MACHINE_ENTRY="
-                  + str(entry) + " --store " + root + "/store --deadline-seconds 90 -- /bin/test buffer-open /tmp",
+                  + str(entry) + " --store " + root + f"/store{deadline(90)} -- /bin/test buffer-open /tmp",
                   "PASS buffered O_PATH")
         check_buffer_descriptors()
         check_exports()
@@ -443,7 +462,7 @@ def main():
             check("native buffered paths" + suffix, executable("resource_guest") + " buffer-paths"
                   + suffix + " " + root + "/native", "PASS buffered paths")
             check("guest buffered paths" + suffix, guest_run + " --store " + root
-                  + "/store --deadline-seconds 90 -- /bin/test buffer-paths" + suffix + " /tmp", "PASS buffered paths")
+                  + f"/store{deadline(90)} -- /bin/test buffer-paths" + suffix + " /tmp", "PASS buffered paths")
         for suffix in ("", "-dirfd", "-nofollow"):
             check_custody(suffix)
         check_exec_custody()
@@ -455,7 +474,7 @@ def main():
         # otherwise successful termination can lose its required PASS marker.
         try:
             check("guest buffered group exit", "timeout -k 5 105 " + guest_run + " --diagnostics --store " + root
-                  + "/store --deadline-seconds 90 -- /bin/test buffer-exit /tmp 2>" + root + "/buffer-exit.log",
+                  + f"/store{deadline(90)} -- /bin/test buffer-exit /tmp 2>" + root + "/buffer-exit.log",
                   "PASS buffered group exit", profile_log=root + "/buffer-exit.log")
         finally:
             executor.download(root + "/buffer-exit.log",
@@ -470,7 +489,7 @@ def main():
             check(f"guest buffered custody{suffix} entry={entry}", guest_run
                   + (" --diagnostics" if args.diagnostics else "")
                   + f" --env SHROOT_MACHINE_ENTRY={entry} --store " + root
-                  + "/store --deadline-seconds 90 -- /bin/test custody" + suffix + " /tmp",
+                  + f"/store{deadline(90)} -- /bin/test custody" + suffix + " /tmp",
                   "PASS terminal RPC custody")
 
     def check_cancellation():
@@ -499,13 +518,13 @@ def main():
                 check(f"native metadata signals mode={mode}", executable("resource_guest") + " metadata-signal "
                       + root + f"/native {mode}", "PASS metadata under signals:")
             check(f"guest metadata signals mode={mode}", guest_run + " --statistics --store "
-                  + root + f"/store --deadline-seconds 90 -- /bin/test metadata-signal /tmp {mode}",
+                  + root + f"/store{deadline(90)} -- /bin/test metadata-signal /tmp {mode}",
                   "PASS metadata under signals:")
         for protected in range(2):
             for restart in range(2):
                 for guest in (False, True):
                     command = (guest_run + " --store " + root
-                               + "/store --deadline-seconds 90 -- /bin/test mutation-signal /tmp"
+                               + f"/store{deadline(90)} -- /bin/test mutation-signal /tmp"
                                if guest else executable("resource_guest") + " mutation-signal " + root + "/native")
                     # EVENT_WAIT: the launch deadline bounds signal stress and cleanup.
                     check(f"mutation signals protected={protected} restart={restart} guest={guest}",
@@ -515,7 +534,7 @@ def main():
             for restart in (0, 1, 2, 3, 4, 6, 8, 14, 16, 18, 22):
                 for guest in (False, True):
                     command = (guest_run + " --statistics --store " + root
-                               + "/store --deadline-seconds 90 -- /bin/test shared-memory /tmp"
+                               + f"/store{deadline(90)} -- /bin/test shared-memory /tmp"
                                if guest else executable("resource_guest") + " shared-memory " + root + "/native")
                     # EVENT_WAIT: fixed shared-memory stress, bounded by the launch deadline.
                     check(f"shared memory signals protected={protected} mode={restart} guest={guest}",
@@ -530,7 +549,7 @@ def main():
         for entry in (0, 1):
             check(f"guest processor controls entry={entry}", guest_run
                   + f" --env SHROOT_MACHINE_ENTRY={entry} --store " + root
-                  + "/store --deadline-seconds 90 -- /bin/test processor-state", "PASS processor state:")
+                  + f"/store{deadline(90)} -- /bin/test processor-state", "PASS processor state:")
         if native_capability('openat2'):
             check("native foreign executable", executable("resource_guest") + " proc-exec native " + root + "/native",
                   "PASS foreign executable selection")
@@ -540,14 +559,14 @@ def main():
                 check(f"guest foreign executable {image} entry={entry}", guest_run
                       + f" --env SHROOT_MACHINE_ENTRY={entry} --diagnostics --store " + root
                       + "/store" + (" --user 0" if image == "pid" else "")
-                      + " --deadline-seconds 90 -- /bin/test proc-exec " + image + " /tmp", "PASS foreign executable selection")
+                      + f"{deadline(90)} -- /bin/test proc-exec " + image + " /tmp", "PASS foreign executable selection")
         check("native exec preparation control", executable("resource_guest") + " exec-custody-native "
               + root + "/native", "PASS exec preparation custody")
-        check("direct exec preparation custody", supervisor_run + " --deadline-seconds 90 "
+        check("direct exec preparation custody", supervisor_run + f"{deadline(90)} "
               + executable("bootstrap") + " " + root + "/source /bin/test exec-custody /tmp",
               "PASS exec preparation custody")
         check("guest exec preparation custody", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test exec-custody /tmp", "PASS exec preparation custody")
+              + f"/store{deadline(90)} -- /bin/test exec-custody /tmp", "PASS exec preparation custody")
 
     def check_proc_custody():
         psi = int(native_capability('proc-pressure'))
@@ -555,40 +574,40 @@ def main():
         check("native imported cwd with full table", executable("resource_guest") + " imported-cwd "
               + root + "/native", "PASS imported cwd")
         check("guest imported cwd with full table", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test imported-cwd /tmp", "PASS imported cwd")
+              + f"/store{deadline(90)} -- /bin/test imported-cwd /tmp", "PASS imported cwd")
         if native_capability('executable-metadata'):
             check("native executable metadata with full table", executable("resource_guest") + " proc-exe-slots "
                   + root + "/native", "PASS executable metadata")
         check("guest executable metadata with full table", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test proc-exe-slots /tmp", "PASS executable metadata")
+              + f"/store{deadline(90)} -- /bin/test proc-exe-slots /tmp", "PASS executable metadata")
         check("native foreign proc open with one slot", executable("resource_guest") + " proc-open-slots "
               + root + "/native", "PASS foreign proc open")
         check("guest foreign proc open with one slot", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test proc-open-slots /tmp", "PASS foreign proc open")
+              + f"/store{deadline(90)} -- /bin/test proc-open-slots /tmp", "PASS foreign proc open")
         check("native foreign proc link with full table", executable("resource_guest") + " proc-link-slots "
               + root + "/native", "PASS foreign proc link")
         check("guest foreign proc link with full table", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test proc-link-slots /tmp", "PASS foreign proc link")
+              + f"/store{deadline(90)} -- /bin/test proc-link-slots /tmp", "PASS foreign proc link")
         check("native proc reopen with one slot", executable("resource_guest") + " proc-reopen-slots "
               + root + "/native", "PASS proc reopen with one slot")
         check("guest proc reopen with one slot", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test proc-reopen-slots /tmp", "PASS proc reopen with one slot")
+              + f"/store{deadline(90)} -- /bin/test proc-reopen-slots /tmp", "PASS proc reopen with one slot")
         check("native metadata with full table", executable("resource_guest") + " metadata-slots-native "
               + root + "/native", "PASS metadata without private FDs")
         check("guest metadata with full table", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test metadata-slots /tmp", "PASS metadata without private FDs")
+              + f"/store{deadline(90)} -- /bin/test metadata-slots /tmp", "PASS metadata without private FDs")
         for guest in (False, True):
             check(("guest" if guest else "native") + " umask custody",
                   (guest_run + " --diagnostics --store " + root
-                     + "/store --deadline-seconds 90 -- /bin/test umask-custody /tmp" if guest
+                     + f"/store{deadline(90)} -- /bin/test umask-custody /tmp" if guest
                      else executable("resource_guest") + " umask-custody-native " + root + "/native"),
                   "PASS umask custody")
         check("native proc snapshot control", executable("resource_guest") + " proc-custody-native "
               + root + "/native", "PASS proc snapshot custody")
         check("guest proc snapshot custody", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test proc-custody /tmp", "PASS proc snapshot custody")
+              + f"/store{deadline(90)} -- /bin/test proc-custody /tmp", "PASS proc snapshot custody")
         check("guest proc snapshot semantics", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test proc-snapshot /tmp", "PASS proc snapshots")
+              + f"/store{deadline(90)} -- /bin/test proc-snapshot /tmp", "PASS proc snapshots")
         for label, command in (("native", executable("resource_guest")),
                                ("guest", guest_run + " --store " + root + "/store -- /bin/test")):
             check(label + " proc metadata with queued rights", command + " proc-metadata-quota /tmp",
@@ -596,7 +615,7 @@ def main():
         check("native mount snapshot O_PATH", executable("resource_guest") + " proc-mount-paths "
               + root + "/native", "PASS mount snapshot O_PATH")
         check("guest mount snapshot O_PATH", guest_run + " --diagnostics --store " + root
-              + "/store --deadline-seconds 90 -- /bin/test proc-mount-paths /tmp", "PASS mount snapshot O_PATH")
+              + f"/store{deadline(90)} -- /bin/test proc-mount-paths /tmp", "PASS mount snapshot O_PATH")
 
     def check_exports():
         check("native metadata export control", executable("resource_guest") + " metadata-export-native "
@@ -613,13 +632,13 @@ def main():
         for entry in (0, 1):
             check(f"managed guest protected metadata export entry={entry}", guest_run
                   + f" --env SHROOT_MACHINE_ENTRY={entry} --user 0:0 --diagnostics --store " + root
-                  + "/store --deadline-seconds 90 -- /bin/test metadata-export-managed /tmp", "PASS metadata export custody")
+                  + f"/store{deadline(90)} -- /bin/test metadata-export-managed /tmp", "PASS metadata export custody")
         check("native protected export control", executable("resource_guest") + " buffer-export-native "
               + root + "/native", "PASS protected export")
         for entry in (0, 1):
             check(f"guest protected export entry={entry}", guest_run
                   + f" --env SHROOT_MACHINE_ENTRY={entry} --env SHROOT_TEST_CAPTURE_FALLBACK=1 --diagnostics --store " + root
-                  + "/store --deadline-seconds 90 -- /bin/test buffer-export /tmp", "PASS protected export",
+                  + f"/store{deadline(90)} -- /bin/test buffer-export /tmp", "PASS protected export",
                   patterns=(r"SHROOT_CAPTURE_PROFILE host-only pidfd-getfd=denied descriptors=0,900",))
 
     def check_returns():
@@ -628,7 +647,7 @@ def main():
         for entry in (0, 1):
             check(f"guest protected descriptor return entry={entry}", guest_run
                   + f" --env SHROOT_MACHINE_ENTRY={entry} --env SHROOT_TEST_CAPTURE_FALLBACK=1 --diagnostics --store " + root
-                  + "/store --bind /dev /attached --deadline-seconds 90 -- /bin/test buffer-return /tmp", "PASS protected return",
+                  + f"/store --bind /dev /attached{deadline(90)} -- /bin/test buffer-return /tmp", "PASS protected return",
                   patterns=(r"SHROOT_CAPTURE_PROFILE host-only pidfd-getfd=denied descriptors=0,900",))
 
     def check_directories():
@@ -639,7 +658,7 @@ def main():
         for enabled, mode in enumerate(('base', 'lazy')):
             check(f"guest directory copy {mode}", guest_run + (" --diagnostics" if args.diagnostics else "")
                   + f" --env SHROOT_MACHINE_ENTRY={enabled} --env SHROOT_TEST_REPORT_ENTRY=1 --store " + root
-                  + "/store --deadline-seconds 90 -- /bin/test buffer-directory /tmp",
+                  + f"/store{deadline(90)} -- /bin/test buffer-directory /tmp",
                   "PASS protected directory copy", entry_mode=mode)
 
     def check_origin_guest():
@@ -661,7 +680,7 @@ def main():
             check("guest " + name + " " + mode, shlex.join([
                 *launcher, guest_run, "--user", "0:0", "--store", store,
                 "--env", f"SHROOT_MACHINE_ENTRY={enabled}", "--env", "SHROOT_TEST_REPORT_ENTRY=1",
-                "--deadline-seconds", "60", "--", "/bin/test", *arguments]),
+                *launch_deadline(60), "--", "/bin/test", *arguments]),
                 marker, entry_mode=mode)
 
     def check_ancillary(origins_only=False):
@@ -677,7 +696,7 @@ def main():
             check_origin_guest()
             return
         run = [guest_run, "--store", root + "/ipc-store",
-               "--user", "0:0", "--deadline-seconds", "90", "--", "/bin/test"]
+               "--user", "0:0", *launch_deadline(90), "--", "/bin/test"]
         if args.diagnostics:
             run.insert(1, "--diagnostics")
         if args.case == "ipc-custody":
@@ -925,7 +944,7 @@ def main():
                       + root + "/durability-source " + store)
                 check("guest durability " + mode, shlex.join([guest_run, "--user", "0:0",
                       "--bind", root + "/durability-attached", "/attached", "--store", store,
-                      "--deadline-seconds", "90", "--", "/bin/test", mode]), "PASS guest durability calls:")
+                      *launch_deadline(90), "--", "/bin/test", mode]), "PASS guest durability calls:")
             if args.case == "durability":
                 return
         if args.case in ("all", "control-event"):
@@ -946,7 +965,7 @@ def main():
                 # must complete every iteration, including under guest policy.
                 value = check("guest wait fast paths " + mode, guest_run
                       + " --env SHROOT_MACHINE_ENTRY=1 --env SHROOT_TEST_REPORT_ENTRY=1 --statistics --store "
-                      + root + "/wait-store --deadline-seconds 30 " + ("--diagnostics " if args.diagnostics else "")
+                      + root + f"/wait-store{deadline(30)} " + ("--diagnostics " if args.diagnostics else "")
                       + "-- /bin/waits " + mode,
                       f"PASS native wait fast paths filtered={filtered} iterations=10000 epoll_pwait2=ready",
                       entry_mode='lazy')
@@ -1011,7 +1030,7 @@ def main():
                     check("guest event fairness " + user + " " + workload, "timeout -k 5 25 " + guest_run
                           + " " + ("--diagnostics " if args.diagnostics else "")
                           + "--user " + user + " --store "
-                          + root + "/fair-store --deadline-seconds 20 -- /bin/test " + workload,
+                          + root + f"/fair-store{deadline(20)} -- /bin/test " + workload,
                           "PASS worker completions under continuous ptrace stops")
             if args.case == "event-fairness":
                 return
@@ -1032,26 +1051,26 @@ def main():
             check("private-memory temporary directory", "chmod 1777 " + root + "/source/tmp")
             check("private-memory fixture import", executable("service") + " --import " + root + "/source " + root + "/store --preserve-ownership")
             check("guest private-memory preparation", guest_run + " --diagnostics --user 1000:1000 --store "
-                  + root + "/store --deadline-seconds 60 -- /bin/test /tmp",
+                  + root + f"/store{deadline(60)} -- /bin/test /tmp",
                   "PASS policy matrix and rejected-replacement regressions",
                   patterns=(r"PROBE memory-access pid=\d+ result=0",
                             r"PROBE memory-backing pid=\d+ fd=\d+ retained=1 result=0"))
             check("automatic private-file JIT", guest_run + " --diagnostics --user 1000:1000 --store "
-                  + root + "/store --deadline-seconds 60 -- /bin/test --automatic",
+                  + root + f"/store{deadline(60)} -- /bin/test --automatic",
                   "PASS automatic private-file JIT",
                   patterns=(rf"PROBE memory-repair pid=\d+ address=0x[0-9a-f]+ size={page_size} pages=1 result=0\b",))
             for entry in (0, 1):
                 check(f"private-file JIT with SysV memory entry={entry}",
                       guest_run + " --diagnostics --user 1000:1000 --store "
                       + root + "/store --env SHROOT_MACHINE_ENTRY=" + str(entry)
-                      + " --deadline-seconds 60 -- /bin/test --automatic-shm",
+                      + f"{deadline(60)} -- /bin/test --automatic-shm",
                       "PASS private-file JIT with SysV attachment, fork and native unmap",
                       patterns=(r"PROBE memory-repair .* result=0",))
             check("automatic concurrent private-file JIT", guest_run + " --diagnostics --user 1000:1000 --store "
-                  + root + "/store --deadline-seconds 60 -- /bin/test --automatic-threads",
+                  + root + f"/store{deadline(60)} -- /bin/test --automatic-threads",
                   "PASS automatic concurrent private-file JIT: protected=1")
             check("automatic private-file JIT during vfork", guest_run + " --diagnostics --user 1000:1000 --store "
-                  + root + "/store --deadline-seconds 60 -- /bin/test --automatic-vfork",
+                  + root + f"/store{deadline(60)} -- /bin/test --automatic-vfork",
                   "PASS automatic private-file JIT with a kernel-blocked vfork parent: exec=1",
                   patterns=(r"vfork parent: exec=0", r"CLONE_VM process: exec=0", r"CLONE_VM process: exec=1"))
             for name, writer in (("process", 0), ("remote", 1), ("mem-fd", 2)):
@@ -1066,12 +1085,12 @@ def main():
                     check(f"automatic private-file JIT with {name} entry={entry}",
                           guest_run + " --diagnostics --user 1000:1000 --store "
                           + root + "/store --env SHROOT_MACHINE_ENTRY=" + str(entry)
-                          + " --deadline-seconds 60 -- /bin/test --automatic-" + name,
+                          + f"{deadline(60)} -- /bin/test --automatic-" + name,
                           f"PASS automatic private-file JIT with independent process: writer={writer}",
                           patterns=tuple(patterns))
             check("failed proc-memory opens do not widen JIT quiescence",
                   guest_run + " --diagnostics --user 1000:1000 --store "
-                  + root + "/store --deadline-seconds 60 -- /bin/test --automatic-failed-mem",
+                  + root + f"/store{deadline(60)} -- /bin/test --automatic-failed-mem",
                   "PASS failed proc-memory opens:",
                   patterns=(r"PROBE memory-repair .* result=0 scope=address-space",
                             r"PROBE memory-open-result .* result=-20 tracked=1",
@@ -1107,7 +1126,7 @@ def main():
                 check(f"restricted descriptor IO and policy {mode}",
                       guest_run + f" --env SHROOT_MACHINE_ENTRY={enabled} --env SHROOT_TEST_REPORT_ENTRY=1"
                       + " --user 0:0 --store " + root
-                      + "/store --deadline-seconds 30 -- /bin/test restricted-descriptors /tmp",
+                      + f"/store{deadline(30)} -- /bin/test restricted-descriptors /tmp",
                       "PASS restricted proc-root preserves typed IO, reused descriptor IO, mutation and flags",
                       entry_mode=mode)
             return
@@ -1255,7 +1274,7 @@ def main():
                 "unobserved": [line.removeprefix("UNOBSERVED ") for line in value["output"].splitlines()
                                if line.startswith("UNOBSERVED ")]})
             return
-        if args.case in ("fd-range", "native-name-events", "launch-cancel", "proc-custody", "exec-custody", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "xattr"):
+        if args.case in ("fd-range", "native-name-events", "directory-rights", "launch-cancel", "proc-custody", "exec-custody", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "xattr"):
             prepare_resource_image(native=True, attached=True)
             if args.case == "fd-range":
                 check_fd_ranges()
@@ -1265,6 +1284,9 @@ def main():
                 return
             if args.case == "native-name-events":
                 check_native_name_events()
+                return
+            if args.case == "directory-rights":
+                check_directory_rights()
                 return
             if args.case == "launch-cancel":
                 check_cancellation()
@@ -1331,12 +1353,12 @@ def main():
             check("native kernel namespace capabilities", executable("resource_guest") + " probe " + root + "/native")
             check("native resource semantics", executable("resource_guest") + " native " + root + "/native",
                   "PASS process resources")
-            runner = guest_run + " --store " + root + "/store --deadline-seconds 60 -- "
+            runner = guest_run + " --store " + root + f"/store{deadline(60)} -- "
             check_fd_ranges()
             for protected in (False, True):
                 check("initial cwd and proc origins" + (" protected" if protected else ""),
                               guest_run + " --diagnostics --cwd /tmp --store "
-                              + root + "/store --deadline-seconds 60 -- /bin/test "
+                              + root + f"/store{deadline(60)} -- /bin/test "
                               + ("origins-protected" if protected else "origins") + " /tmp",
                               "PASS initial cwd and proc aliases",
                               patterns=(r"PROBE image-cwd pid=\d+ known=1",),
@@ -1347,17 +1369,17 @@ def main():
             check("guest unprivileged chroot", runner + "/bin/test unprivileged-root /tmp",
                   "PASS unprivileged chroot denied without changing cwd")
             check("guest resource semantics", guest_run + " --user 0:0 --store "
-                  + root + "/store --deadline-seconds 60 -- /bin/test guest-managed /tmp", "PASS process resources")
+                  + root + f"/store{deadline(60)} -- /bin/test guest-managed /tmp", "PASS process resources")
             check("guest namespace capabilities", runner + "/bin/test probe /tmp")
         check("guest roots", guest_run + " --user 0:0 --store "
-              + root + "/store --deadline-seconds 60 -- /bin/root-test run", "PASS guest roots")
+              + root + f"/store{deadline(60)} -- /bin/root-test run", "PASS guest roots")
         check("native root directory", "mkdir -m 700 " + root + "/attached")
         check("guest native roots", guest_run + " --user 0:0 --store "
-              + root + "/store --bind " + root + "/attached /jail --deadline-seconds 60"
+              + root + "/store --bind " + root + f"/attached /jail{deadline(60)}"
               + " -- /bin/root-test attached", "PASS guest roots")
         if args.compare_installed:
             result["comparison"] = {}
-            candidates = {name: guest_command(binary, root + '/store', '--deadline-seconds', '60')
+            candidates = {name: guest_command(binary, root + '/store', *launch_deadline(60))
                           for name, binary in (('installed', 'shroot'), ('candidate', guest_run))}
             for workload in ("metadata", "spawn"):
                 program = ['--', '/bin/test', workload, '/tmp']

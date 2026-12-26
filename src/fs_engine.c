@@ -742,8 +742,9 @@ static void inode_execute(struct md_filesystem *fs,
          * Do not speculate on creation: its publication belongs to the actual
          * opener. Special endpoints decline before effects and retain their
          * deferred FIFO/device completion path. */
-        if (s->pin_observers && output && output->origin && output->slot_origin && fs->mounts
-                && !(q->flags&(O_PATH|O_TRUNC|O_DIRECTORY)) && delivery.plan!=MD_CATALOGUE_IMAGE) {
+        if (output && output->origin && output->slot_origin && fs->mounts
+                && !(q->flags&(O_PATH|O_TRUNC)) && delivery.plan!=MD_CATALOGUE_IMAGE
+                && mdi_path_pin_events(s)>0) {
             if (delivery.plan==MD_CATALOGUE_CALLER) { r=MD_OPEN_PLAN_DECLINED; break; }
             delivery.plan=MD_CATALOGUE_SLOT;
         } else if (delivery.plan==MD_CATALOGUE_CALLER) delivery.birth=output->birth;

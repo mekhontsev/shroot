@@ -215,6 +215,9 @@ int tracee_request(struct thread *t, int request, void *address, void *data, con
 }
 
 int tracee_stop_error(struct thread *t,int error,const char *operation) {
+    /* A regset operation can return EIO rather than ESRCH when EXIT
+     * superseded the observed stop. An ordinary EIO remains fatal. */
+    if (error==EIO && tracee_stop_displaced(t)) return 0;
     if (error!=ESRCH) {
         fprintf(stderr,"guest-runtime: stopped task failure pid=%d phase=%d operation=%s errno=%d\n",
             t->pid,t->phase,operation,error);
@@ -1508,6 +1511,7 @@ static void dispatch_buffer(struct thread *t,const struct supervisor_control_req
     case MD_BUFFER_CLONE_CGROUP:
     case MD_BUFFER_NATIVE_IDENTITY:
     case MD_BUFFER_PID_NUMBER:
+    case MD_BUFFER_SENDER:
     case MD_BUFFER_PROCESS_QUERY:
     case MD_BUFFER_PROCESS_WAIT:
         task_buffer_control(t,control); return;
@@ -1866,6 +1870,18 @@ void resume(pid_t pid, int sig) {
     if (!t->signals.shielded
             && (task_parked(t) || phase==ADAPTER_NATIVE || phase==NATIVE_WAIT)
             && !task_wait_rearm(t)) return;
+    /* SIGKILL can replace an admitted stop while we prepare its result.
+     * CONT would also succeed on the uncollected EXIT and consume the
+     * guest debugger's event. A collected EXIT has its own branch above;
+     * an EXEC here can be the very stop we are legitimately releasing. */
+    if (t->debug.options&PTRACE_O_TRACEEXIT) {
+        siginfo_t info={0};
+        if (!tracee_request(t,PTRACE_GETSIGINFO,NULL,&info,"resume-exit")) return;
+        if (info.si_signo==SIGTRAP && info.si_code==(SIGTRAP|(PTRACE_EVENT_EXIT<<8))) {
+            t->resume_lost=1;
+            return;
+        }
+    }
     t->kernel_resume=resume_request(t,phase);
     if (!native_trace(t->kernel_resume,
             pid, NULL, (void *)(uintptr_t)sig)) { t->kernel_stopped=0; t->signals.retained=0; return; }

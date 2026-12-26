@@ -666,6 +666,18 @@ static void proc_file_request(struct thread *t, const struct md_proc_open_reques
                 if (!error && (flags&O_NOATIME)) error=md_file_noatime(&st,&t->identity);
             }
             struct md_proc_file *file=NULL;
+            struct md_fs_request reopen;
+            if (!error && control && md_fs_mount_table_reopen(md_proc_file_control(source),flags,&reopen)) {
+                error=flags&O_DIRECTORY ? -ENOTDIR : (flags&O_DIRECT) && !(flags&O_PATH) ? -EINVAL
+                    : md_fs_buffer_reopen(buffer_service,t->pid,t->resources.fs,&t->fs.buffer,&reopen,
+                        md_proc_file_object(source),&t->fs.call);
+                if (!error) {
+                    md_pid_namespace_release(view);
+                    md_proc_file_release(source);
+                    adapter_progress();
+                    return;
+                }
+            }
             if (!error && source) file=md_proc_file_reopen(source,
                 &(struct md_control_opener){.identity=&t->identity,.network=t->resources.network},flags,retained ? &st : NULL);
             else if (!error && namespace) file=md_proc_file_open_namespace(&ref,&t->identity,flags);

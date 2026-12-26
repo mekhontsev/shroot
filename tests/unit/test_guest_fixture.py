@@ -618,6 +618,43 @@ class GuestFixtureTest(unittest.TestCase):
             with self.subTest(mode=mode), self.assertRaises(ValueError):
                 self.suite(mode).command(['/fixture/test'], timeout=None)
 
+    def test_resource_watchdog_preserves_protocol_deadline(self):
+        class LaunchObserved(Exception):
+            pass
+
+        def launch(case, external):
+            commands = []
+
+            def execute(command, timeout, **kwargs):
+                if 'libshroot_guest_run.so' in command and '--store' in command:
+                    commands.append((shlex.split(command), timeout))
+                    raise LaunchObserved
+                return dict(output='', exitCode=0)
+
+            executor = Mock(root='/fixture', state={}, evidence={}, execute=execute)
+            with tempfile.TemporaryDirectory() as build:
+                argv = ['resources', build, '--case', case, '--executor', 'local']
+                if external:
+                    argv.append('--external-watchdog')
+                with patch.object(sys, 'argv', argv), patch('builtins.print'), \
+                        patch('fixture_executor.FixtureExecutor.connect', return_value=executor), \
+                        self.assertRaises(LaunchObserved):
+                    test_resources.main()
+            return commands[0]
+
+        for case in ('mount-capacity', 'launch-cancel'):
+            normal, bound = launch(case, False)
+            observed, timeout = launch(case, True)
+            self.assertEqual(bound, 120)
+            self.assertIsNone(timeout)
+            index = normal.index('--deadline-seconds')
+            if case == 'launch-cancel':
+                self.assertEqual(normal[index + 1], '2')
+            else:
+                self.assertEqual(normal[index + 1], '90')
+                del normal[index:index + 2]
+            self.assertEqual(normal, observed)
+
     def test_management_watchdog_preserves_command_and_checks_exit(self):
         library = test_library.LibraryTest()
         library.cli = ['/fixture/shroot']

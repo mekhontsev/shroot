@@ -302,7 +302,7 @@ struct md_mount_table_file {
     char path[64];
     unsigned info;
     uint64_t generation;
-    int proc_leaf, latest, reading, error, linked, dirty;
+    int proc_leaf, latest, reading, error, dirty;
     int reader, writer, packet;
 };
 static void *table_retain(void *context) {
@@ -312,14 +312,14 @@ static void *table_retain(void *context) {
 static void table_release(void *context) {
     struct md_mount_table_file *f=context;
     struct md_mount_namespace *view=f->view;
-    pthread_mutex_lock(&view->tables_lock);
+    if (view) pthread_mutex_lock(&view->tables_lock);
     int last=atomic_fetch_sub_explicit(&f->references,1,memory_order_acq_rel)==1;
-    if (last && f->linked) {
+    if (last && view) {
         struct md_mount_table_file **link=&view->tables;
         while (*link && *link!=f) link=&(*link)->next;
         if (*link) *link=f->next;
     }
-    pthread_mutex_unlock(&view->tables_lock);
+    if (view) pthread_mutex_unlock(&view->tables_lock);
     if (!last) return;
     if (f->proc_leaf>=0) close(f->proc_leaf);
     if (f->latest>=0) close(f->latest);
@@ -342,8 +342,10 @@ static int table_access(void *context,const struct md_identity *id,unsigned mode
 }
 static int table_descriptor(void *context,int flags) {
     struct md_mount_table_file *f=context;
-    if (flags&O_PATH) return -EOPNOTSUPP;
-    int fd=fcntl(f->reader>=0 ? f->reader : f->latest,F_DUPFD_CLOEXEC,3);
+    /* The control owns the proc inode. A pin carries neither the native
+     * mount view nor an open monitor's read and notification authority. */
+    int fd=flags&O_PATH ? open("/dev/null",O_PATH|O_CLOEXEC)
+        : fcntl(f->reader>=0 ? f->reader : f->latest,F_DUPFD_CLOEXEC,3);
     return fd<0 ? -errno : fd;
 }
 static int table_snapshot(struct md_mount_table_file *f) {
@@ -532,11 +534,10 @@ static int table_signal(struct md_mount_table_file *f) {
 }
 
 static int table_carrier(struct md_filesystem *fs,struct md_mount_table_file *f,int flags) {
-    /* A path-only reference keeps the same proc identity but never subscribes
-     * to updates. Its carrier is a guest snapshot, not the host mount table. */
-    if (flags&O_PATH) {
-        int fd=f->latest; f->latest=-1; return fd;
-    }
+    if (flags&O_PATH) return table_descriptor(f,flags);
+    int snapshot=md_fs_mount_table(fs,f->info,flags&O_CLOEXEC);
+    if (snapshot<0) return snapshot;
+    f->latest=snapshot;
     if (fs->store->identity) { f->identity=md_identity_copy(fs->store->identity); f->has_identity=1; }
     int root=md_view_root_fd(fs);
     if (root<0) return root;
@@ -553,8 +554,11 @@ static int table_carrier(struct md_filesystem *fs,struct md_mount_table_file *f,
                 || error==-EPERM || error==-ENOSPC || error==-ENOTTY || error==-EOPNOTSUPP) error=0;
     }
     if (error) return error;
+    /* Only a live subscription owns the view. A path pin can outlive both
+     * the reader and its namespace without retaining either. */
+    f->view=md_mount_namespace_retain(fs->mounts);
     pthread_mutex_lock(&f->view->tables_lock);
-    f->next=f->view->tables; f->view->tables=f; f->linked=1;
+    f->next=f->view->tables; f->view->tables=f;
     pthread_mutex_unlock(&f->view->tables_lock);
     return table_descriptor(f,flags);
 }
@@ -562,18 +566,20 @@ static int table_carrier(struct md_filesystem *fs,struct md_mount_table_file *f,
 static void table_open(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *out,const struct md_fs_output *output,const struct stat *metadata,
         pid_t process,pid_t group) {
-    int fd=md_fs_mount_table(fs,q->mode,q->flags&(O_PATH|O_CLOEXEC));
-    if (fd<0) { out->error=fd; return; }
     if (!output || !output->control) {
+        int fd=md_fs_mount_table(fs,q->mode,q->flags&(O_PATH|O_CLOEXEC));
+        if (fd<0) { out->error=fd; return; }
         out->fd=fd; md_view_capture_open(fs,fs->mounts,fs->inode_mount,out,output,q->flags); return;
     }
     struct md_mount_table_file *f=calloc(1,sizeof(*f));
-    if (!f) { close(fd); out->error=-ENOMEM; return; }
+    if (!f) { out->error=-ENOMEM; return; }
     int error=-pthread_mutex_init(&f->lock,NULL);
-    if (error) { close(fd); free(f); out->error=error; return; }
-    atomic_init(&f->references,1); f->view=md_mount_namespace_retain(fs->mounts);
-    f->latest=fd; f->proc_leaf=f->reading=f->reader=f->writer=-1; f->info=q->mode;
-    error=md_proc_file_mount_path(f->path,sizeof(f->path),q->offset,process,group,f->info);
+    if (error) { free(f); out->error=error; return; }
+    atomic_init(&f->references,1);
+    f->latest=f->proc_leaf=f->reading=f->reader=f->writer=-1; f->info=q->mode;
+    const struct md_mount_table_file *source=q->control.ops==&table_ops ? q->control.context : NULL;
+    if (source) memcpy(f->path,source->path,sizeof(f->path));
+    else error=md_proc_file_mount_path(f->path,sizeof(f->path),q->offset,process,group,f->info);
     /* The snapshot and readiness descriptors do not pin the proc inode.
      * Keep the selected leaf alive across refresh, dup and dcache reclaim. */
     if (!error && metadata) {
@@ -590,8 +596,20 @@ static void table_open(struct md_filesystem *fs,const struct md_fs_request *q,
         (struct md_control_file){&table_ops,f},NULL,fs->store->identity,(int)q->flags,out,output);
     table_release(f); if (error) out->error=error;
 }
+int md_fs_mount_table_reopen(struct md_control_file file,unsigned flags,struct md_fs_request *out) {
+    if (file.ops!=&table_ops) return 0;
+    const struct md_mount_table_file *f=file.context;
+    *out=(struct md_fs_request){.operation=MD_FS_MOUNT_TABLE,.control=file,.directory={f->proc_leaf,-1},
+        .mode=f->info,.flags=flags&MD_PROC_MOUNT_FLAGS(flags)};
+    return 1;
+}
 void md_fs_mount_table_open(struct md_filesystem *fs,const struct md_fs_request *q,
         struct md_fs_result *out,const struct md_fs_output *output) {
+    if (q->control.ops==&table_ops && (q->flags&O_PATH)) {
+        const struct md_mount_table_file *source=q->control.context;
+        table_open(fs,q,out,output,&source->metadata,0,0);
+        return;
+    }
     if (q->directory[0]<0) {
         table_open(fs,q,out,output,NULL,fs->actor ? fs->actor->tgid : getpid(),0);
         return;

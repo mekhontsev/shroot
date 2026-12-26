@@ -46,6 +46,7 @@ void md_task_registry_forget(struct md_task_registry *, pid_t tid);
 void md_task_registry_retire(struct md_task_registry *,pid_t,pid_t parent,const struct md_identity *);
 struct md_reaped_sender {
     uid_t uid;
+    gid_t gid;
     unsigned count;
     int reboot_signal;
     const struct md_pid_number_value *numbers;

@@ -586,17 +586,21 @@ int task_export_retry(struct thread *t,struct md_fd_order *turn,const int *numbe
     return error;
 }
 
+int task_export_retry_held(struct thread *t,struct md_fd_order *turn,int number,
+        void (*complete)(struct thread *,struct md_task_helper_result)) {
+    /* This is an internal reference, not a caller's SCM_RIGHTS send. Keep
+     * the original turn through the private snapshot and its continuation. */
+    int error=task_export_retry(t,turn,&number,1,complete);
+    if (error==MD_OPERATION_PENDING) t->capture->resume_turn=turn;
+    return error;
+}
+
 int task_capture_input_sent(struct thread *t,struct md_fd_capture *capture,long sent,
         struct md_fd_order *turn,int number,void (*complete)(struct thread *,struct md_task_helper_result)) {
     int error=md_fd_capture_sent(capture,sent);
     if (error!=-ETOOMANYREFS || !capture->packet.channel || capture->count!=1) return error;
-    /* This is an internal reference, not a caller's SCM_RIGHTS send. Keep
-     * the original turn through the private snapshot and its continuation. */
-    error=task_export_retry(t,turn,&number,1,complete);
-    if (error==MD_OPERATION_PENDING) {
-        t->capture->resume_turn=turn;
-        md_fd_capture_cancel(capture);
-    }
+    error=task_export_retry_held(t,turn,number,complete);
+    if (error==MD_OPERATION_PENDING) md_fd_capture_cancel(capture);
     return error;
 }
 

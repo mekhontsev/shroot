@@ -47,8 +47,9 @@ struct md_control_file md_proc_file_control(const struct md_proc_file *);
  * Unlike the provider context this distinguishes independent opens from dup. */
 struct md_control_file md_proc_file_fdinfo_metadata(struct md_fd_object *);
 struct md_proc_file *md_proc_file_from_control(struct md_control_file);
-/* Status carried by MD_FS_MOUNT_TABLE, separate from O_PATH and O_CLOEXEC. */
-#define MD_PROC_MOUNT_STATUS_FLAGS (O_APPEND|O_NONBLOCK|O_NOFOLLOW|O_NOATIME|O_SYNC|O_DSYNC|O_ASYNC)
+/* The MD_FS_MOUNT_TABLE wire flags for a path pin or a readable table. */
+#define MD_PROC_MOUNT_FLAGS(flags) (O_CLOEXEC|(((flags)&O_PATH) ? O_PATH : \
+    (O_APPEND|O_NONBLOCK|O_NOFOLLOW|O_NOATIME|O_SYNC|O_DSYNC|O_ASYNC)))
 /* Capture the proc mount's visible numbers at open, not the later reader's.
  * group is nonzero only for an explicit /proc/G/task/T entry. */
 int md_proc_file_mount_path(char *out,size_t size,uint64_t view,pid_t process,pid_t group,int info);
