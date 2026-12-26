@@ -335,7 +335,7 @@ struct md_view_observer {
     void *context;
     int (*complete)(void *,struct md_inode_store *,struct md_view_mount *,const struct mdi_node *,const struct stat *);
     int (*native)(void *,struct md_view_mount *,const struct stat *);
-    int completed, native_dentry, inode_dentry;
+    int completed, native_dentry, native_data, inode_dentry;
 };
 int md_view_walk_async(struct md_filesystem *,int base,const struct md_fs_anchor *,const char *,int follow,int missing,
     uint64_t resolve,struct md_view_location *,struct md_view_observer *,struct md_view_walk_pending **);
@@ -373,4 +373,5 @@ void md_view_capture_selected(struct md_filesystem *,struct md_view_location *,
         struct md_fs_result *,const struct md_fs_output *,int fd_flags);
 /* Duplicate an existing pin, otherwise strip the data description and its locks. */
 int md_view_path_pin(int fd,mode_t kind,int retained);
+int md_view_data_slot(struct md_inode_store *,const struct md_fs_output *,unsigned flags);
 #endif

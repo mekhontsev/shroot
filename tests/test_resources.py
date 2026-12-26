@@ -671,14 +671,17 @@ def main():
         for name, argv in custody_cases([fixture, "--custody-native"], run + ["--custody"]):
             check(name, shlex.join(argv), "PASS IPC caller custody")
 
-    def check_guest_program(name, binary, marker, *, launcher=(), arguments=()):
+    def check_guest_program(name, binary, marker, *, launcher=(), arguments=(), binding=()):
         source, store = root + "/" + name + "-source", root + "/" + name + "-store"
-        check(name + " fixture directories", shlex.join(["mkdir", "-p", source + "/bin", source + "/tmp"]))
+        directories=[source + "/bin", source + "/tmp"]
+        if binding:
+            directories.append(source + "/attached")
+        check(name + " fixture directories", shlex.join(["mkdir", "-p", *directories]))
         check(name + " fixture image", shlex.join(["cp", executable(binary), source + "/bin/test"]))
         check(name + " fixture import", shlex.join([executable("service"), "--import", source, store]))
         for enabled, mode in enumerate(("base", "lazy")):
             check("guest " + name + " " + mode, shlex.join([
-                *launcher, guest_run, "--user", "0:0", "--store", store,
+                *launcher, guest_run, "--user", "0:0", "--store", store, *binding,
                 "--env", f"SHROOT_MACHINE_ENTRY={enabled}", "--env", "SHROOT_TEST_REPORT_ENTRY=1",
                 *launch_deadline(60), "--", "/bin/test", *arguments]),
                 marker, entry_mode=mode)
@@ -1117,7 +1120,10 @@ def main():
             if args.case == "kmsg":
                 return
         if args.case in ("all", "watch-registration"):
-            check_guest_program("watch", "watch_guest", "PASS watch registration:", arguments=("registration",))
+            native = root + "/watch-native"
+            check("watch native directory", shlex.join(["mkdir", "-p", native]))
+            check_guest_program("watch", "watch_guest", "PASS watch registration:",
+                                arguments=("registration", "/attached"), binding=("--bind", native, "/attached"))
             if args.case == "watch-registration":
                 return
         if args.case == "restricted-descriptors":

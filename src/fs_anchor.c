@@ -4,6 +4,7 @@
 #include "host_open.h"
 #include "fs_open_result.h"
 #include "inode_lifetime.h"
+#include "inode_internal.h"
 #include "inode_fifo.h"
 #include "mount_graph.h"
 #include "pinned_mount.h"
@@ -275,6 +276,14 @@ int md_view_path_pin(int fd,mode_t kind,int retained) {
     char proc[64]; md_descriptor_path(proc,0,(unsigned)fd);
     return open(proc,O_PATH|O_CLOEXEC);
 }
+/* A private O_PATH must not outlive the open on hosts where its eventual
+ * close would notify a watch installed later. Only a managed slot can carry
+ * the origin without that pin. */
+int md_view_data_slot(struct md_inode_store *store,const struct md_fs_output *output,unsigned flags) {
+    return output && output->origin && output->slot_origin
+        && !(flags&(O_PATH|O_TRUNC|MD_O_TMPFILE_BIT))
+        && mdi_path_pin_events(store)>0;
+}
 static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *view,
         struct md_view_mount *mount, struct md_fs_result *out, const struct md_fs_output *output,
         int fd_flags,const struct md_fs_anchor *source,struct md_view_location *selected) {
@@ -301,6 +310,9 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
     }
     int data_path=out->open_completion.kind==MD_OPEN_READY && !(fd_flags&O_PATH)
         && (S_ISDIR(mode) || S_ISREG(mode));
+    int slot_data=out->open_completion.slot_data || (selected && data_path && view
+        && (md_view_inode(mount) || (mount->backing==MD_MOUNT_NATIVE && !mount->provider))
+        && md_view_data_slot(fs->store,output,fd_flags));
     /* A data reopen needs a new application OFD, not a second private pin.
      * A copy-up may have selected a different backing inode. Never borrow
      * a public path description, or carry a typed endpoint across a reopen. */
@@ -315,14 +327,15 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
     int fd=-1;
     if (!r && transfer) fd=out->fd;
     else if (!r && !(output->slot_origin && view && data_path && S_ISREG(mode)
-            && ((fd_flags&O_CREAT) || same_source || out->open_completion.slot_data)
+            && ((fd_flags&O_CREAT) || same_source || slot_data)
             && (md_view_inode(mount) || (mount->backing==MD_MOUNT_NATIVE && !mount->provider)))) {
         /* Opening a device or a provider may select a different carrier.
          * Adopt a private walk pin only for the confirmed final object. */
-        if (pin && data_path && md_fd_identity_same(backing,md_fd_identity(pin)))
-            fd=md_view_location_take_fd(selected);
-        else if (out->open_completion.slot_data && S_ISDIR(mode))
+        if (slot_data && S_ISDIR(mode)) {
+            if (pin) close(md_view_location_take_fd(selected));
             fd=fcntl(out->fd,F_DUPFD_CLOEXEC,3);
+        } else if (pin && data_path && md_fd_identity_same(backing,md_fd_identity(pin)))
+            fd=md_view_location_take_fd(selected);
         else {
             /* Release the private lookup slot before duplicating the public
              * O_PATH description. Its status flags need not match the walk's. */
@@ -344,7 +357,7 @@ static void capture_open(struct md_filesystem *fs, struct md_mount_namespace *vi
     p->dentry=out->open_completion.dentry;
     /* Inode data plans transfer a private lookup pin. Native mount plans
      * can instead duplicate a walker's description of unknown provenance. */
-    p->independent_path=(fd>=0 && data_path && !(out->open_completion.slot_data && S_ISDIR(mode)))
+    p->independent_path=(fd>=0 && data_path && !(slot_data && S_ISDIR(mode)))
         || (transfer && !(fd_flags&O_PATH) && S_ISREG(mode) && md_view_inode(mount));
     if (p->kind==S_IFDIR && fd>=0 && view && view->tree && mount->backing==MD_MOUNT_NATIVE
             && !mount->provider && !mount->file.ops && !mount->cgroup) directory_publish(p);

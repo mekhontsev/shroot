@@ -575,6 +575,7 @@ static int native(struct md_filesystem *fs, const struct md_fs_request *q,
         if ((flags & O_CREAT) && (q->mode & ~01777)) { r = -ENOTSUP; break; }
         struct stat existing;
         if (a->fd>=0 && (r=md_view_location_stat(a,&existing))) break;
+        if (a->fd<0 && a->metadata_captured) existing=a->captured_metadata;
         if (a->fd>=0 && (r=device_open(a->mount,flags,existing.st_mode))) break;
         if (flags&MD_O_TMPFILE_BIT) {
             if (!(flags&O_DIRECTORY) || !(flags&MD_O_ACCMODE)) { r=-EINVAL; break; }
@@ -592,11 +593,14 @@ static int native(struct md_filesystem *fs, const struct md_fs_request *q,
             }
             break;
         }
+        int slot=a->fd>=0 && (S_ISDIR(existing.st_mode) || S_ISREG(existing.st_mode))
+            && a->mount->backing==MD_MOUNT_NATIVE && !a->mount->provider
+            && md_view_data_slot(fs->store,output,flags);
         if (output && output->native_open_plan) {
             /* The walker pins the exact native object and its mount policy.
              * Data-open effects belong to the caller, just as for inode plans.
              * No creation, typed endpoint or provider operation is speculative. */
-            if (a->fd<0 || !md_open_native_kind(flags,existing.st_mode)) { r=MD_OPEN_PLAN_DECLINED; break; }
+            if (slot || a->fd<0 || !md_open_native_kind(flags,existing.st_mode)) { r=MD_OPEN_PLAN_DECLINED; break; }
             if ((flags&O_CREAT) && S_ISDIR(existing.st_mode)) { r=-EISDIR; break; }
             out->open_completion=md_open_plan(&existing);
             out->fd=md_view_location_take_fd(a);
@@ -604,7 +608,22 @@ static int native(struct md_filesystem *fs, const struct md_fs_request *q,
             break;
         }
         int fd;
-        if (a->fd<0) {
+        if (a->fd<0 && a->metadata_captured) {
+            if ((flags&O_EXCL) && (flags&O_CREAT)) { r=-EEXIST; break; }
+            if ((flags&O_CREAT) && S_ISDIR(existing.st_mode)) { r=-EISDIR; break; }
+            fd=openat(a->parent,a->name,(flags&~(O_CREAT|O_EXCL))|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
+            if (fd<0) { r=-errno; break; }
+            struct stat opened;
+            r=fstat(fd,&opened) ? -errno : !md_view_same(&opened,&existing) ? -ESTALE : 0;
+            if (r) { close(fd); break; }
+            if (!(flags&O_NONBLOCK)) {
+                int status=fcntl(fd,F_GETFL);
+                if (status<0 || fcntl(fd,F_SETFL,status&~O_NONBLOCK)) { r=-errno; close(fd); break; }
+            }
+            out->open_completion=(struct md_open_completion){.kind=MD_OPEN_READY,.slot_data=1,
+                .backing=md_fd_identity(&opened),.mode=opened.st_mode&S_IFMT,
+                .nofollow_diff=!(flags&O_NOFOLLOW)};
+        } else if (a->fd<0) {
             if (!(flags&O_CREAT)) { r=-ENOENT; break; }
             /* An unobserved winner may be a symlink, device or blocking FIFO.
              * Never open it under the authorization for an absent name. */
@@ -618,7 +637,7 @@ static int native(struct md_filesystem *fs, const struct md_fs_request *q,
             if ((flags&O_CREAT) && S_ISDIR(existing.st_mode)) { r=-EISDIR; break; }
             if (q->operation==MD_FS_OPEN_IMAGE && (r=md_open_image_type(existing.st_mode))) break;
             /* Only the walk's pin still identifies the checked object. */
-            if (output && output->caller_open && md_open_native_kind(flags,existing.st_mode)) {
+            if (!slot && output && output->caller_open && md_open_native_kind(flags,existing.st_mode)) {
                 out->open_completion=md_open_caller(existing.st_mode);
                 fd=md_view_location_take_fd(a);
             } else fd=reopen_admitted(fs,a->view,a->fd,a->mount,&existing,
@@ -1020,11 +1039,13 @@ paths:;
     /* These native commands consume a dentry. A followed attribute mutation
      * or object-specific policy continues to require the selected child FD. */
     int nofollow_attr=q->flags==AT_SYMLINK_NOFOLLOW && (q->operation==MD_FS_UTIMENS || q->operation==MD_FS_CHOWN);
-    int dentry=!fs->store->landlock && (q->operation==MD_FS_UNLINK || q->operation==MD_FS_RENAME
+    int native_data=q->operation==MD_FS_OPEN && !fs->store->landlock && output
+        && md_view_data_slot(fs->store,output,q->flags);
+    int dentry=!fs->store->landlock && (native_data || q->operation==MD_FS_UNLINK || q->operation==MD_FS_RENAME
         || q->operation==MD_FS_WATCH_PATH || nofollow_attr);
     int inode_dentry=q->operation==MD_FS_OPEN;
     struct md_view_observer observer={.context=&observation,.complete=inspect ? observe_inode : NULL,
-        .inode_dentry=inode_dentry,
+        .inode_dentry=inode_dentry,.native_data=native_data,
         .native=q->operation==MD_FS_STAT || exclusive ? observe_native : NULL,.native_dentry=dentry};
     struct md_view_observer *observer_ptr=inspect || exclusive || dentry || inode_dentry ? &observer : NULL;
     struct md_view_walk_pending *pending=NULL;

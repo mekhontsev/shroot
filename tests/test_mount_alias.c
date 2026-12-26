@@ -230,6 +230,43 @@ static void native_open_plans(struct md_filesystem *fs,const char *parent) {
     assert(md_test_open_fds()==before);
     puts("PASS native mount open plans: policy, cancellation, no speculative effects and unlinked identity");
 }
+static void observable_native_open(struct md_filesystem *fs,const char *parent) {
+    char path[PATH_MAX]; test_format(path,sizeof(path),"%s/observable",parent);
+    int created=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(created>=0 && !close(created));
+    int previous=fs->store->path_pin_events;
+    fs->store->path_pin_events=1;
+    for (unsigned i=0;i<4;++i) {
+        unsigned flags=i==0 ? O_RDONLY : i==1 ? O_WRONLY : i==2 ? O_RDONLY|O_CREAT : O_RDONLY|O_NOFOLLOW;
+        struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},
+            .path={"/rw/observable",NULL},.flags=flags};
+        struct md_fs_anchor *origin=NULL;
+        struct md_fs_result r;
+        md_fs_execute(fs,&q,&r,&(struct md_fs_output){.origin=&origin,.slot_origin=1,.native_open_plan=1});
+        assert(r.error==MD_OPEN_PLAN_DECLINED && r.fd<0 && !origin);
+        md_fs_execute(fs,&q,&r,&(struct md_fs_output){.origin=&origin,.slot_origin=1,.caller_open=1});
+        assert(!r.error && r.fd>=0 && origin && md_fs_anchor_fd(origin)<0);
+        assert(r.open_completion.kind==MD_OPEN_READY && r.open_completion.slot_data);
+        assert((md_test_status_flags(r.fd)&(O_ACCMODE|O_NOFOLLOW|O_NONBLOCK))==flags);
+        close(r.fd); md_fs_anchor_release(origin);
+    }
+    int directory=open(parent,O_PATH|O_DIRECTORY|O_CLOEXEC);
+    assert(directory>=0);
+    int selected=openat(directory,"selected",O_CREAT|O_EXCL|O_WRONLY,0600);
+    int incoming=openat(directory,"incoming",O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(selected>=0 && incoming>=0);
+    assert(!close(selected) && !close(incoming));
+    replace_directory=directory;
+    struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},
+        .path={"/rw/selected",NULL},.flags=O_RDONLY};
+    struct md_fs_anchor *origin=NULL;
+    struct md_fs_result r;
+    md_fs_execute(fs,&q,&r,&(struct md_fs_output){.origin=&origin,.slot_origin=1});
+    assert(replace_directory==-1 && r.error==-ESTALE && r.fd<0 && !origin);
+    assert(!unlinkat(directory,"selected",0) && !close(directory));
+    fs->store->path_pin_events=previous;
+    assert(!unlink(path));
+}
 static void file_aliases(struct md_filesystem *fs, const char *path, int reverse) {
     int created=open(path,O_CREAT|O_WRONLY|O_CLOEXEC,0600); assert(created>=0);
     assert(write(created,"value",5)==5); close(created);
@@ -344,6 +381,7 @@ void test_mount_alias(const char *base) {
     ro->native=rw->native;
     captured_lifetime(&fs,host[0]);
     native_open_plans(&fs,host[0]);
+    observable_native_open(&fs,host[0]);
     native_open_selection(&fs,host[0]);
     file_aliases(&fs,files[0],0); file_aliases(&fs,files[0],1); root_aliases(&fs);
     md_fs_mounts_close(&fs); md_inode_store_close(s);

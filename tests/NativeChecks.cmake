@@ -8,7 +8,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/list_unittests.py")
 add_test(NAME fixture_contracts COMMAND "${Python3_EXECUTABLE}" -m unittest discover
     -s "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit")
-set_tests_properties(fixture_contracts PROPERTIES LABELS transport TIMEOUT 120)
+set_tests_properties(fixture_contracts PROPERTIES LABELS transport TIMEOUT 120
+    ENVIRONMENT_MODIFICATION "SHROOT_TEST_KERNEL_PROFILE=unset:")
 set(component_runner "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_component.py")
 find_program(SHROOT_HERD7 herd7)
 if(SHROOT_HERD7)

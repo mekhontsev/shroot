@@ -125,9 +125,7 @@ static void one_close_per_watch(int watch,int parent,int child,const char *name,
     }
     CHECK(at==length && seen==3 && count==2);
 }
-static void retained_open_before_watch(void) {
-    char directory[]="/tmp/watch-pin-XXXXXX";
-    CHECK(mkdtemp(directory));
+static void retained_open_before_watch(const char *directory) {
     char path[PATH_MAX];
     CHECK(snprintf(path,sizeof(path),"%s/file",directory)<(int)sizeof(path));
     int created=open(path,O_CREAT|O_EXCL|O_RDWR,0600);
@@ -158,10 +156,30 @@ static void retained_open_before_watch(void) {
     CHECK(!close(opened));
     one_close_per_watch(watch,parent,wd,"dir",IN_CLOSE_NOWRITE|IN_ISDIR);
     empty_queue(watch,subdir,"directory close after registration");
-    CHECK(!close(watch) && !unlink(path) && !rmdir(subdir) && !rmdir(directory));
+    CHECK(!close(watch) && !unlink(path) && !rmdir(subdir));
 }
-static int watch_registration(void) {
-    retained_open_before_watch();
+static void watch_pins(const char *attached) {
+    char directory[]="/tmp/watch-pin-XXXXXX";
+    CHECK(mkdtemp(directory));
+    retained_open_before_watch(directory);
+    CHECK(!rmdir(directory));
+    if (attached) {
+        char parent[PATH_MAX];
+        CHECK(snprintf(parent,sizeof(parent),"%s/watch-pin-XXXXXX",attached)<(int)sizeof(parent));
+        CHECK(mkdtemp(parent));
+        int fd=open(parent,O_PATH|O_DIRECTORY|O_CLOEXEC);
+        CHECK(fd>=0);
+        retained_open_before_watch(parent);
+        CHECK(!close(fd) && !rmdir(parent));
+    }
+}
+static int watch_registration(const char *attached) {
+    watch_pins(attached);
+    if (attached) {
+        char path[PATH_MAX];
+        CHECK(snprintf(path,sizeof(path),"%s/observed",attached)<(int)sizeof(path));
+        registration(path);
+    }
     CHECK(!unshare(CLONE_NEWNS));
     CHECK(!mkdir("/tmp/ram",0700) && !mkdir("/tmp/alias",0700));
     CHECK(!mount("tmpfs","/tmp/ram","tmpfs",0,"mode=0700"));
@@ -544,12 +562,12 @@ static int quotas(void) {
     return 0;
 }
 int main(int argc, char **argv) {
-    if (argc==2 && !strcmp(argv[1],"pin-close")) {
-        retained_open_before_watch();
+    if ((argc==2 || argc==3) && !strcmp(argv[1],"pin-close")) {
+        watch_pins(argv[2]);
         puts("PASS guest inotify: one close for a file and directory opened before registration");
         return 0;
     }
-    if (argc==2 && !strcmp(argv[1],"registration")) return watch_registration();
+    if ((argc==2 || argc==3) && !strcmp(argv[1],"registration")) return watch_registration(argv[2]);
     if (argc==2 && !strcmp(argv[1],"copy-received")) return copy_received_watch();
     if (argc==2 && !strcmp(argv[1],"quotas")) return quotas();
     if (argc == 2 && !strcmp(argv[1], "receive-filtered")) return receive_filtered();

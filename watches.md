@@ -109,6 +109,11 @@ observable or the check is inconclusive, eligible ordinary non-truncating
 opens use the live descriptor slot for identity. The worker verifies the
 backing before opening and verifies the returned file itself. No events are
 removed from subscriber queues to compensate for internal opens.
+For an ordinary native mount without a separate access policy, a data-slot
+open can resolve its final regular file or directory from the retained parent
+and open it once. The returned FD must match the selected dentry; a changed
+name is rejected. Other mounts and operations that require a pinned object
+before an effect keep the pinned path.
 During path publication the verified directory stays open as the next
 parent. The reader matches self and named child opens separately and retains
 the previous path component for its delayed close. No second directory pin

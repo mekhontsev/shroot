@@ -538,7 +538,8 @@ static int walk_path(struct md_filesystem *fs, int base, const struct md_fs_anch
                             observer->completed=1;
                             break;
                         }
-                        if (!md_view_same(&st,&mount->native) && !md_view_mount_children(view,mount)) {
+                        if ((!observer->native_data || S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))
+                                && !md_view_same(&st,&mount->native) && !md_view_mount_children(view,mount)) {
                             out->parent=current.fd; current.fd=-1;
                             out->view=view; out->mount=mount; strcpy(out->name,name);
                             out->captured_metadata=st; out->metadata_captured=1;

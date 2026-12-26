@@ -1857,7 +1857,9 @@ reports these events when pinning a directory or reopening a file through
 5.15.225 produce no such events.
 [Watch registration](watches.md#namespace-events) uses the resolved
 logical inode without a temporary pin. A private probe selects the regular-file
-open path when local subscribers request these events. The
+open path when local subscribers request these events. The same probe lets an
+eligible native-mount data open avoid a temporary final `O_PATH` pin; its
+opened FD is checked against the selected dentry. The
 [native name checks](tests/filesystem-workflows.md#native-names-and-publication)
 on 5.15.30 show extra directory events during intermediate lookups and an
 extra close after successful creation. A pass on a different 5.15 build
