@@ -51,6 +51,11 @@ fixtures on the target, not the build host. `TMPDIR` selects the writable
 workspace for management, bundle and nested fixtures; the build supplies
 the binaries and need not be writable by the guest.
 
+The bind tests compare `O_TMPFILE` with a direct open on the same directory.
+On a filesystem without it they verify the exact rejection and descriptor
+balance. To exercise publication after sender exit, run with `TMPDIR` on a
+writable native filesystem supporting `O_TMPFILE`, as the owner of the files.
+
 [CI](../embedding.md#continuous-integration) runs on ARM64 Linux and cross-builds
 Android artifacts. `tests/audit_bundle.py` inspects an archive without executing
 it; `tests/test_bundle.py BUILD --prefix INSTALLATION` tests a relocated install

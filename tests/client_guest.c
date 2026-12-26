@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "test_directory_entries.h"
 #include "test_fd_count.h"
+#include "test_tmpfile.h"
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -515,7 +516,7 @@ int main(int argc, char **argv) {
             }
             /* Bind attachments retain their source filesystem capabilities.
              * Record unsupported O_TMPFILE, not unrelated IO/permission errors. */
-            if (fd < 0 && (errno == EOPNOTSUPP || errno == EINVAL || errno == EISDIR)) continue;
+            if (fd < 0 && md_test_tmpfile_unsupported(errors[exclusive])) continue;
             struct stat st;
             if (fd < 0 || fstat(fd, &st)) { perror("guest native tmpfile"); return 34; }
             if (!S_ISREG(st.st_mode) || (st.st_mode & 0777) != 0600 || st.st_nlink

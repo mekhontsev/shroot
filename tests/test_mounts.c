@@ -11,6 +11,7 @@
 #include "mount_instance.h"
 #include "native_mounts.h"
 #include "test_fd_accounting.h"
+#include "test_tmpfile.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -603,6 +604,7 @@ static void native_attachments(const char *base) {
     int directory = opened(&fs, "/volume", O_RDONLY | O_DIRECTORY);
     for (unsigned exclusive=0;exclusive<2;++exclusive) {
         unsigned flags=O_TMPFILE|O_RDWR|O_CLOEXEC|(exclusive ? O_EXCL : 0);
+        int expected=md_test_tmpfile_error(directory,flags);
         for (unsigned relative=0;relative<2;++relative) {
             struct md_fs_anchor *origin=NULL;
             struct md_fs_output capture={.origin=&origin};
@@ -611,8 +613,15 @@ static void native_attachments(const char *base) {
                 .flags=flags,.mode=0600};
             struct md_fs_result temporary;
             md_fs_execute(&fs,&open_tmp,&temporary,&capture);
-            if (temporary.error) fprintf(stderr,"native tmpfile exclusive=%u relative=%u error=%d\n",exclusive,relative,temporary.error);
-            assert(!temporary.error && temporary.fd>=0);
+            if (temporary.error!=expected)
+                fprintf(stderr,"native tmpfile exclusive=%u relative=%u expected=%d error=%d\n",
+                    exclusive,relative,expected,temporary.error);
+            assert(temporary.error==expected);
+            if (expected) {
+                assert(temporary.fd==-1 && !origin);
+                continue;
+            }
+            assert(temporary.fd>=0 && origin);
             struct md_fs_request query={.actor=123,.operation=MD_FS_FSTAT,
                 .directory={temporary.fd,-1},.origin={origin}};
             struct md_fs_result metadata;
@@ -628,10 +637,11 @@ static void native_attachments(const char *base) {
         }
         struct md_fs_result ro_tmp=call(&fs,MD_FS_OPEN,-1,"/readonly",flags,0600,NULL,0);
         assert(ro_tmp.error==-EROFS && ro_tmp.fd==-1);
+        printf("PASS native temporary files: exclusive=%u absolute/relative error=%d, read-only denial\n",
+            exclusive,expected);
     }
     struct md_fs_result invalid_tmp=call(&fs,MD_FS_OPEN,-1,"/volume",O_TMPFILE|O_RDONLY,0600,NULL,0);
     assert(invalid_tmp.error==-EINVAL && invalid_tmp.fd==-1);
-    puts("PASS native temporary files: absolute/relative directories, exclusive creation, IO and read-only mounts");
     struct md_fs_result result = call(&fs, MD_FS_OPEN, directory, "../guest", O_RDONLY, 0, NULL, 0);
     assert(!result.error); char bytes[4096] = {0}; assert(read(result.fd, bytes, 5) == 5 && !strcmp(bytes, "guest")); close(result.fd);
     assert(!symlinkat("/guest", directory, "absolute"));
@@ -829,6 +839,10 @@ static void native_attachments(const char *base) {
 
 int main(int argc,char **argv) {
     setvbuf(stdout,NULL,_IONBF,0);
+    /* Freshly exec'd helpers also measure FD balance. Prepare before dispatch. */
+    md_test_prepare_libc_descriptors();
+    md_test_prepare_fd_transfer();
+    md_test_prepare_fd_export();
     static int (*const children[])(int,char **)={test_transient_store_child,test_mount_policy_child,
         test_mount_graph_child,test_inode_custody_child,test_origin_transfer_child};
     for (unsigned i=0;i<sizeof(children)/sizeof(*children);++i) {
@@ -874,10 +888,6 @@ int main(int argc,char **argv) {
     assert(argc==2 || argc==3);
     const char *root=argv[argc-1];
     assert(root[0]=='/' && !mkdir(root,0700));
-    /* Process-wide descriptors must precede even the outermost balance check. */
-    md_test_prepare_libc_descriptors();
-    md_test_prepare_fd_transfer();
-    md_test_prepare_fd_export();
     unsigned ran=0;
     for (unsigned i=0;i<sizeof(cases)/sizeof(*cases);++i) {
         if (argc==3 ? !cases[i].option || strcmp(cases[i].option,argv[1]) : cases[i].focused_only) continue;

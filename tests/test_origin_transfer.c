@@ -16,6 +16,7 @@
 #include "test_fd_flags.h"
 #include "test_mount_fault.h"
 #include "test_close_fault.h"
+#include "test_tmpfile.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1137,13 +1138,22 @@ static void device_origin(const char *base) {
 static void tmpfile_origin(const char *base) {
     unsigned before=md_test_open_fds();
     struct source s=source(base,1);
-    message_close(&s); s.messages=NULL;
     struct md_fs_anchor *a=NULL;
     struct md_fs_request open={.operation=MD_FS_OPEN,.path={"/outer"},.directory={-1,-1},
         .flags=O_TMPFILE|O_RDWR,.mode=0600};
+    int expected=md_test_tmpfile_error(md_fs_anchor_fd(s.anchor[1]),open.flags);
     struct md_fs_result data;
     md_fs_execute(&s.fs,&open,&data,&(struct md_fs_output){.origin=&a});
-    assert(!data.error && a && data.fd>=0 && write(data.fd,"A",1)==1);
+    assert(data.error==expected);
+    if (expected) {
+        assert(!a && data.fd==-1);
+        source_close(&s);
+        assert(md_test_open_fds()==before);
+        printf("PASS bind tmpfile: source error=%d, no descriptor or origin published\n",expected);
+        return;
+    }
+    assert(a && data.fd>=0 && write(data.fd,"A",1)==1);
+    message_close(&s); s.messages=NULL;
     char store[PATH_MAX]; path(store,base,"store");
     struct md_fs_anchor *entries[]={a,s.anchor[1]};
     publish(&s,store,entries,2);
