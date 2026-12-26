@@ -183,6 +183,11 @@ static void delivery_cut(int fixed,enum delivery_cut stage) {
     struct seccomp_notif_addfd add={.id=message.id,.srcfd=data[0],.newfd=fixed ? (unsigned)data[0] : 0U,
         .newfd_flags=O_CLOEXEC,.flags=SECCOMP_ADDFD_FLAG_SEND|(fixed ? SECCOMP_ADDFD_FLAG_SETFD : 0)};
     if (stage==SENDER_EXIT && !fixed) add.flags=0;
+    struct md_fd_order blocked={0};
+    if (stage==TARGET_EXIT) {
+        assert(md_fd_order_begin(kernel.files,&blocked,NULL)==1);
+        assert(!md_fd_order_start(&blocked));
+    }
     long result=file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&p);
     struct seccomp_notif_resp saved={0};
     if (!receiver) {
@@ -190,7 +195,15 @@ static void delivery_cut(int fixed,enum delivery_cut stage) {
         p->dispose(p); p=NULL;
         assert(file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&p)==-ENOENT && !p);
     } else {
-        assert(result==MD_OPERATION_PENDING && p && p->resume(p,NULL,0)==MD_OPERATION_PENDING);
+        assert(result==MD_OPERATION_PENDING && p);
+        if (blocked.table) {
+            assert(p->interruption==MD_CONTROL_INTERRUPTIBLE);
+            assert(p->resume(p,NULL,0)==MD_OPERATION_PENDING);
+            assert(p->interruption==MD_CONTROL_INTERRUPTIBLE);
+            assert(!md_fd_order_complete(&blocked));
+        }
+        assert(p->resume(p,NULL,0)==MD_OPERATION_PENDING);
+        assert(p->interruption==MD_CONTROL_SETTLING);
         struct md_control_pending *other=NULL;
         assert(file.ops->ioctl_async(file.context,&actor,SECCOMP_IOCTL_NOTIF_ADDFD,0,&add,sizeof(add),&other)
             ==-EINPROGRESS && !other);

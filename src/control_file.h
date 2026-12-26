@@ -90,10 +90,10 @@ struct md_control_pending {
     /* Directory cookie, or an explicit cursor after an append write. */
     int64_t position;
     int position_valid;
-    /* Internal preparation has no application-visible mutation and must not
-     * expose its wait as an interruptible application operation. Signals run
-     * normally; preparation is retried even without SA_RESTART. */
-    int retry_preparation;
+    /* A signal can cancel a wait, restart side-effect-free preparation even
+     * without SA_RESTART, or leave an admitted effect to return its receipt.
+     * Task teardown still disposes the request in every state. */
+    enum { MD_CONTROL_INTERRUPTIBLE, MD_CONTROL_PREPARATION, MD_CONTROL_SETTLING } interruption;
     /* Optional ioctl output publication. After a successful provider result,
      * retain this request through the caller's terminal buffer acknowledgement.
      * copied receives the final result (including EFAULT or ECANCELED), exactly

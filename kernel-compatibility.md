@@ -536,7 +536,10 @@ waking the receiver. Cancellation cannot turn a committed installation into
 a second one. Hosts with atomic SEND still use one ioctl. The
 `listener-addfd-send` and `listener-addfd-fixed-send` guest cases exercise
 both fresh and replaced slots; the `seccomp-notify` component case interrupts
-delivery after installation and checks the FD, flags and retained reply.
+delivery after installation and checks the FD, flags and retained reply. The
+ioctl caller may be interrupted during preparation, but once the receiver
+owns the transfer, its wait retains the pending result through a signal;
+only task teardown abandons that caller's receipt.
 When the initial receive endpoint occupies the only free slot, a verified
 truncated transfer with no installed FD can release that endpoint. The
 destination-table owner then publishes into the last slot using the same

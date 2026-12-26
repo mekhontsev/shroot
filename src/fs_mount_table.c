@@ -460,7 +460,7 @@ static long table_io(void *data,const struct md_control_actor *actor,unsigned op
     atomic_init(&p->references,2);
     p->file=table_retain(f); p->offset=offset; p->snapshot=-1;
     p->pending=(struct md_control_pending){.resume=table_refresh_resume,.dispose=table_refresh_dispose,
-        .deadline=INT64_MAX,.retry_preparation=1};
+        .deadline=INT64_MAX,.interruption=MD_CONTROL_PREPARATION};
     struct md_control_fs_operation work={.run=table_refresh_run,.destroy=table_refresh_release,.context=p};
     result=actor->submit(actor->filesystem,actor,work,&p->work);
     if (result==MD_OPERATION_PENDING) { *pending=&p->pending; return result; }

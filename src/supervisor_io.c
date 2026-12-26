@@ -339,6 +339,8 @@ void control_park(struct thread *t) {
     int parked=t->phase==CONTROL_WAIT_ENTRY || t->phase==CONTROL_WAITING || t->entry.stop.resume==control_park;
     int64_t deadline=t->control.pending ? t->control.pending->deadline : INT64_MAX;
     if (!parked && entry_wait_begin(t,deadline,control_wait_shared)) return;
+    /* A stopped caller can await a mandatory receipt in place. */
+    if (t->control.pending && t->control.pending->interruption==MD_CONTROL_SETTLING) return;
     if (t->control.pending) wait_timer_set(t,deadline);
     if (parked) return;
     if (entry_require_stop(t,MD_CONTEXT_WAIT,0,control_park)) return;
@@ -1341,7 +1343,7 @@ static enum call_restart control_wait_restart(const struct thread *t) {
     if (t->proc.io.transferred || t->execution.request.nr==SYS_splice) return 0;
     const struct md_control_pending *pending=t->control.pending
         ? t->control.pending : t->proc.io.pending;
-    if (pending) return pending->retry_preparation ? RESTART_PREPARATION : 0;
+    if (pending) return pending->interruption==MD_CONTROL_PREPARATION ? RESTART_PREPARATION : 0;
     return t->proc.io.executed ? 0 : RESTART_SIGNAL;
 }
 
@@ -1356,6 +1358,9 @@ void control_wait_complete(struct thread *t) {
 }
 
 static void control_interrupted(struct thread *t,long value) {
+    /* The provider may have taken ownership after we armed the wait.
+     * Keep its retry registered: cancellation could now lose a real result. */
+    if (t->control.pending && t->control.pending->interruption==MD_CONTROL_SETTLING) return;
     int interrupted=value==-EINTR || md_syscall_restarting(value);
     /* Providers explicitly admit repeatable preparation, never committed
      * writes/ioctls. Ordinary IO retains its unadmitted/no-prefix rule. */

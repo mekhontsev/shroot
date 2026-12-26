@@ -411,7 +411,7 @@ static long file_mapping(void *context,const struct md_control_actor *actor,unsi
     if (error) return error;
     struct file_mapping *p=calloc(1,sizeof(*p)); if (!p) return -ENOMEM;
     p->base=(struct md_control_pending){.resume=mapping_resume,.dispose=mapping_destroy,
-        .deadline=INT64_MAX,.retry_preparation=1};
+        .deadline=INT64_MAX,.interruption=MD_CONTROL_PREPARATION};
     p->file=file_retain(f); p->identity=md_identity_copy(actor->identity);
     p->use=type!=MAP_PRIVATE ? MD_FUSE_SHARED :
         (f->open_flags&FOPEN_DIRECT_IO) ? MD_FUSE_UNCACHED : MD_FUSE_IMMUTABLE;

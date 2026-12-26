@@ -354,7 +354,7 @@ static void mount_table_round(struct md_filesystem *fs,int without_oob) {
     assert(!pending && !memcmp(after,before+1,(size_t)size-1));
     table_priority(fd,priority,1);
     assert(file.ops->io(file.context,&actor,MD_CONTROL_READ,after,sizeof(after),0,&pending)==MD_OPERATION_PENDING);
-    assert(pending && pending->retry_preparation && !work.done);
+    assert(pending && pending->interruption==MD_CONTROL_PREPARATION && !work.done);
     assert(pending->resume(pending,after,sizeof(after))==MD_OPERATION_PENDING);
     table_work_run(&work);
     table_priority(fd,priority,1);

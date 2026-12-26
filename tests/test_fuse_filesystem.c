@@ -320,7 +320,7 @@ static long mapping_result(struct md_proc_file *file,struct md_fs_context *conte
     struct md_control_actor actor={.identity=&context->task.identity};
     struct md_control_pending *pending=NULL;
     assert(control.ops->mapping(control.context,&actor,PROT_READ,flags,&pending)==MD_OPERATION_PENDING && pending);
-    assert(pending->retry_preparation);
+    assert(pending->interruption==MD_CONTROL_PREPARATION);
     long result;
     for (;;) {
         while (serve(connection)) {}

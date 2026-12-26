@@ -372,7 +372,10 @@ static int addfd_progress(struct addfd *a) {
      * turn. No file has been published yet. Hold the source and reservation
      * even if the ioctl owner exits before the receipt arrives. */
     if (n->state!=SENT) result=-ENOENT;
-    else if (!(result=lend_wait(n))) n->transfer=a;
+    else if (!(result=lend_wait(n))) {
+        n->transfer=a;
+        a->pending.interruption=MD_CONTROL_SETTLING;
+    }
     pthread_mutex_unlock(&q->lock);
     return result ? md_fd_install_complete(&a->install,&a->update,result) : MD_FD_INSTALL_WAIT;
 }
@@ -423,6 +426,8 @@ static long addfd_resume(struct md_control_pending *pending,void *data,size_t si
         }
         if (result==MD_FD_INSTALL_CANCELLED) result=-ENOENT;
         a->completed=1; a->result=result;
+        /* A direct SETFD can still wait for the replaced provider to close. */
+        if (result>=0) pending->interruption=MD_CONTROL_SETTLING;
     }
     struct md_control_actor actor=addfd_actor(a);
     while (a->closing || a->install.closed.first) {

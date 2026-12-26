@@ -231,7 +231,7 @@ static long read_info(void *context,const struct md_control_actor *actor,unsigne
     if (error) { md_fd_order_cancel(&local.turn); free(read); return error; }
     read->file=retain(f); read->size=size; read->offset=offset;
     read->pending=(struct md_control_pending){.resume=ordered_resume,.dispose=ordered_dispose,
-        .deadline=INT64_MAX,.retry_preparation=1};
+        .deadline=INT64_MAX,.interruption=MD_CONTROL_PREPARATION};
     *pending=&read->pending;
     /* EVENT_WAIT: a preceding FD mutation publishes its result or the read is cancelled. */
     return MD_OPERATION_PENDING;

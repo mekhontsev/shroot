@@ -7896,6 +7896,15 @@ static void entry_wait_test_complete(struct thread *t,long value) {
 static void entry_wait_ownership(void) {
     struct md_entry_channel channel={0};
     struct thread a={.entry={.control=&channel,.execution=&channel}},b=a,c=a;
+    struct md_control_pending receipt={.deadline=INT64_MAX,.dispose=deadline_dispose};
+    a.control.pending=&receipt;
+    retry_wait(&a,RETRY_CONTROL); control_park(&a);
+    assert(a.entry.wait_complete && atomic_load(&channel.state)==MD_ENTRY_PARKED);
+    receipt.interruption=MD_CONTROL_SETTLING;
+    entry_wait_complete(&a,-EINTR);
+    assert(a.control.pending==&receipt && receipt.dispose && a.retries[1].mask==RETRY_CONTROL);
+    retry_clear(&a,RETRY_CONTROL); control_pending_complete(&a,7);
+    assert(!receipt.dispose && !a.control.pending && !a.entry.wait_complete);
     assert(!wait_timers);
     assert(entry_wait_begin(&a,500,entry_wait_test_complete));
     assert(atomic_load(&channel.state)==MD_ENTRY_PARKED);
@@ -10990,14 +10999,14 @@ static void provider_wait_restarts(void) {
     assert(control_wait_restart(&t)==RESTART_SIGNAL);
     t.proc.io.executed=1;
     assert(!control_wait_restart(&t));
-    struct md_control_pending pending={.retry_preparation=1};
+    struct md_control_pending pending={.interruption=MD_CONTROL_PREPARATION};
     for (unsigned io=0;io<2;++io) {
         t.control.pending=io ? NULL : &pending;
         t.proc.io.pending=io ? &pending : NULL;
         assert(control_wait_restart(&t)==RESTART_PREPARATION);
-        pending.retry_preparation=0;
+        pending.interruption=MD_CONTROL_INTERRUPTIBLE;
         assert(!control_wait_restart(&t));
-        pending.retry_preparation=1;
+        pending.interruption=MD_CONTROL_PREPARATION;
         t.proc.io.transferred=1;
         assert(!control_wait_restart(&t));
         t.proc.io.transferred=0;
