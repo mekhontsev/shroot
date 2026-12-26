@@ -1107,6 +1107,8 @@ static void hybrid(const char *path) {
     assert(s->native_files);
     assert(!md_inode_mkdir(s,-1,"work",0755));
     int dir=md_inode_open(s,-1,"work",O_RDONLY|O_DIRECTORY,0); assert(dir>=0);
+    struct stat work;
+    assert(!md_inode_fstat(s,dir,&work) && work.st_gid==0 && (work.st_mode&07777)==0755);
     watched_leaf(s,dir,path);
     stat_observation(s,dir,path);
     stat_replacement(s,dir);
@@ -2112,7 +2114,13 @@ int main(int argc,char **argv) {
     reset(); malformed(directory); metadata_reads(directory); watch(directory); close(directory);
     char store[PATH_MAX]; test_format(store,sizeof(store),"%s/store",argv[1]); catalogue(store);
     test_format(store,sizeof(store),"%s/detached-attributes",argv[1]); detached_attributes(store);
-    test_format(store,sizeof(store),"%s/hybrid",argv[1]); hybrid(store);
+    /* A setgid host directory must not become a guest group policy. */
+    test_format(store,sizeof(store),"%s/host",argv[1]);
+    struct stat host;
+    assert(!mkdir(store,0700) && !stat(store,&host));
+    if (!(host.st_mode&S_ISGID)) assert(!chmod(store,02700));
+    assert(!stat(store,&host) && (host.st_mode&S_ISGID));
+    test_format(store,sizeof(store),"%s/host/hybrid",argv[1]); hybrid(store);
     test_format(store,sizeof(store),"%s/inherited",argv[1]); inherited_birth(store);
     test_format(store,sizeof(store),"%s/births",argv[1]); catalogue_births(store);
     test_format(store,sizeof(store),"%s/substitution",argv[1]); birth_substitution(store);

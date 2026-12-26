@@ -636,8 +636,10 @@ return a symlink FD without opening its target. Directory search and mutation
 permissions use the calling task's immutable guest credential snapshot, including
 supplementary groups, sticky-directory ownership and root's execute-bit rule.
 `access()` uses real IDs for traversal and the final object. New objects inherit
-the filesystem UID/GID and a setgid parent's group; chmod/chown and timestamps
-share this model. The native backing remains caller-owned, without kernel set-ID.
+the filesystem UID/GID and a setgid guest parent's group; chmod/chown and
+timestamps share this model. Store creation sets the private object directory
+to 0700 before creating the guest root, stopping host setgid inheritance there.
+The native backing remains caller-owned, without kernel set-ID.
 Trusted offline operations without a credential context use native authority.
 
 Managed opens capture a stable `dentry_paths` identity in their descriptor

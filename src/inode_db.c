@@ -769,6 +769,9 @@ static int store_open(const char *directory,enum store_mode mode,
     if (create && mkdirat(root,"objects",0700)) r=-errno;
     s->objects = s->watch_presence = -1;
     if (!r && (s->objects = openat(root, "objects", O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) < 0) r = -errno;
+    /* Host setgid inheritance must stop before the first guest directory.
+     * Only guest metadata decides whether future children inherit a group. */
+    if (!r && create && fchmod(s->objects,0700)) r=-errno;
     if (!r) r = store_lock(s);
     /* Serialize first-owner admission under the existing store gate. Other
      * openers wait here instead of mistaking cold admission for maintenance.
