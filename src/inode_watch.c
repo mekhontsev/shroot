@@ -388,6 +388,7 @@ static int publish(struct md_inode_watches *w, struct instance *i, struct subscr
     struct subscription *p = *link;
     int r = 0, delivered = !!((p->mask & mask & IN_ALL_EVENTS) || (mask & IN_UNMOUNT));
     if (delivered) r = md_watch_queue_emit(i->queue, p->wd, mask, cookie, name);
+    if (r==-EPIPE) r=0;
     if (mask & (IN_DELETE_SELF | IN_IGNORED | IN_UNMOUNT) || (delivered && (p->mask & IN_ONESHOT))) {
         int removed = remove_subscription(w, i, link);
         return r ? r : removed;

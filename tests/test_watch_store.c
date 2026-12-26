@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/inotify.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -22,6 +23,16 @@ int __wrap_mdi_backing_check_unused(struct md_inode_store *s,const char *backing
     return __real_mdi_backing_check_unused(s,backing);
 }
 static int reject_registration;
+static int disconnected_reader=-1;
+ssize_t __real_send(int,const void *,size_t,int);
+ssize_t __wrap_send(int fd,const void *data,size_t length,int flags) {
+    if (disconnected_reader>=0) {
+        int reader=disconnected_reader;
+        disconnected_reader=-1;
+        close(reader);
+    }
+    return __real_send(fd,data,length,flags);
+}
 int __real_inotify_add_watch(int,const char *,uint32_t);
 int __wrap_inotify_add_watch(int fd,const char *path,uint32_t mask) {
     ++registrations;
@@ -328,7 +339,15 @@ static void provider_lifetime(struct md_inode_store *s) {
     CHECK(events[1].wd==wb && events[1].mask==IN_IGNORED);
     CHECK(md_inode_watch_add_provider(s,b,source,7,S_IFREG,IN_MODIFY)==-ENODEV);
     md_watch_source_release(source);
-    close(b); CHECK(!md_inode_watch_pump(s) && md_inode_watch_pollfd(s)==-1);
+    CHECK(!md_watch_source_new(&source));
+    wb=md_inode_watch_add_provider(s,b,source,8,S_IFREG,IN_MODIFY);
+    CHECK(wb>0);
+    md_watch_source_emit(source,0,IN_UNMOUNT,0,NULL,0);
+    disconnected_reader=b;
+    CHECK(!md_inode_watch_pump(s));
+    CHECK(disconnected_reader<0);
+    md_watch_source_release(source);
+    CHECK(!md_inode_watch_pump(s) && md_inode_watch_pollfd(s)==-1);
     puts("PASS shared provider lifetime: mask updates, last close/remove/oneshot, re-registration and unmount");
 }
 static void quotas(const char *base) {

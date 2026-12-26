@@ -767,7 +767,7 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(watch_guest PRIVATE -UNDEBUG)
     guest_executable(watch_launch tests/test_watch_launch.c)
     store_fixture(watch_store fixture-inodes tests/test_watch_store.c)
-    target_link_options(watch_store PRIVATE -Wl,--wrap=inotify_add_watch -Wl,--wrap=mdi_backing_check_unused)
+    target_link_options(watch_store PRIVATE -Wl,--wrap=inotify_add_watch -Wl,--wrap=mdi_backing_check_unused -Wl,--wrap=send)
     guest_executable(watch_queue tests/test_watch_queue.c tests/test_watch_source.c
         ${src}/watch_queue.c ${src}/watch_source.c)
     target_compile_options(watch_queue PRIVATE -iquote ${src} -UNDEBUG)
