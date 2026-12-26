@@ -121,22 +121,25 @@ runs in the host console and uses the same Shroot library.
 To run a **trusted ARM64 ELF** on the host without installing a distribution:
 
 ```sh
-shroot exec --host ./probe --verbose
+shroot exec --host=direct ./probe --verbose
+shroot exec --host ./tool
 shroot exec --host=full ./tool
 ```
 
-Both modes load the program and follow its descendants without an image
-or filesystem worker. Start with `--host`: Shroot follows process creation
-and executable replacement, leaving ordinary file operations to the host.
-Use `--host=full` for a program that starts Shroot itself or needs the loaded
-image to appear in `/proc/self/exe`. Both require the supervisor's kernel
-features. Neither changes how the calling shell runs other commands.
+Use `--host=direct` to test one executable under the caller's actual kernel
+policy. The ELF loader starts it without a supervisor or syscall interception.
+The host handles subsequent exec calls; `/proc/self/exe` identifies the loader.
+
+For a process tree, `--host` follows process creation and executable replacement,
+leaving ordinary file operations to the host. Use `--host=full` for a program
+that starts Shroot itself or needs its own image in `/proc/self/exe`.
+Only these two modes require the supervisor. None opens a distribution.
 
 Pass an executable path, not a command to search for in `PATH`. Insert
 `--` before a path beginning with a dash.
 The file must have execute permission. A dynamically linked program needs
 its interpreter and libraries on the host. To use a compatible replacement
-for an exact ELF interpreter name throughout the tree:
+for an exact ELF interpreter name throughout a supervised tree:
 
 ```sh
 shroot exec --host --interpreter /lib/ld-linux-aarch64.so.1 "$HOME/runtime/ld.so" ./tool

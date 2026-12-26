@@ -7,6 +7,9 @@
 #define SHROOT_NATIVE_WORKER "libshroot_guest_native.so"
 #define SHROOT_SUPERVISOR "libshroot_guest_supervisor.so"
 #define SHROOT_BOOTSTRAP "libshroot_guest_bootstrap.so"
+static inline const char *shroot_host_worker(enum md_host_mode mode) {
+    return mode==MD_HOST_NONE ? SHROOT_NATIVE_WORKER : SHROOT_SUPERVISOR;
+}
 struct shroot_host_paths { char *worker, *bootstrap; enum md_host_mode mode; };
 int shroot_host_paths(const char *directory,enum md_host_mode,struct shroot_host_paths *);
 int shroot_host_exec(const struct shroot_host_paths *,const struct md_interpreters *,

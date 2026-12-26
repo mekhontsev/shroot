@@ -171,17 +171,25 @@ static int runtime_directory(char path[PATH_MAX],const char *helper) {
     if (strlen(path) + sizeof("/../libexec/shroot") > PATH_MAX) return -ENAMETOOLONG;
     strcat(path, "/../libexec/shroot"); return 0;
 }
+/* Direct execution selects a worker, never a supervisor mode. */
+#define DIRECT_OPTION "--host=direct"
 static void host_usage(FILE *out,enum md_host_mode mode,const char *prefix) {
+    if (mode==MD_HOST_NONE) {
+        fprintf(out,"%sexec " DIRECT_OPTION " [--] PROGRAM [ARG...]\n"
+                "    Load one ELF without a supervisor or syscall interception. Child launches use the host.\n",prefix);
+        return;
+    }
     fprintf(out,"%sexec %s [--interpreter NAME LOADER]... [--argv0 NAME] [--] PROGRAM [ARG...]\n    %s\n",
             prefix,md_host_option(mode),mode==MD_HOST_FULL
             ? "Full host supervision, including nested Shroot and the program image in /proc."
             : "Follow program launches with native host file IO.");
 }
 static int host_command(const char *directory,int argc,char **argv,int at,enum md_host_mode mode) {
+    const char *option=argv[at-1];
     int help = argc-at == 1 && !strcmp(argv[at],"--help");
     const char *name=NULL;
     struct md_interpreters map={0};
-    while (at<argc) {
+    while (mode!=MD_HOST_NONE && at<argc) {
         if (argc-at>=2 && !name && !strcmp(argv[at],"--argv0")) {
             name=argv[at+1];
             at+=2;
@@ -200,12 +208,13 @@ static int host_command(const char *directory,int argc,char **argv,int at,enum m
         FILE *out=help ? stdout : stderr;
         host_usage(out,mode,"Usage: shroot ");
         fputs("Run a trusted ARM64 executable by path. No store or sandbox.\n",out);
-        fputs("Match an absolute ELF interpreter name exactly and load an absolute replacement path throughout the tree.\n",out);
+        if (mode!=MD_HOST_NONE)
+            fputs("Match an absolute ELF interpreter name exactly and load an absolute replacement path throughout the tree.\n",out);
         return help ? 0 : 2;
     }
     char runtime[PATH_MAX];
     struct shroot_host_paths paths;
-    int r=directory ? 0 : runtime_directory(runtime,SHROOT_SUPERVISOR);
+    int r=directory ? 0 : runtime_directory(runtime,shroot_host_worker(mode));
     if (!r) r=shroot_host_paths(directory ? directory : runtime,mode,&paths);
     if (!r) {
         const char *program=argv[at];
@@ -214,13 +223,14 @@ static int host_command(const char *directory,int argc,char **argv,int at,enum m
         free(paths.bootstrap);
         free(paths.worker);
     }
-    fprintf(stderr,"shroot exec %s: runtime: %s\n",md_host_option(mode),strerror(-r));
+    fprintf(stderr,"shroot exec %s: runtime: %s\n",option,strerror(-r));
     return 125;
 }
 static void launch_usage(void) {
     puts("  run NAME|STORE [OPTIONS] [--] [COMMAND...]\n"
         "  exec NAME|STORE [OPTIONS] [--] COMMAND...\n"
         "  login NAME|STORE [OPTIONS] [--] [SHELL...]");
+    host_usage(stdout,MD_HOST_NONE,"  ");
     host_usage(stdout,MD_HOST_NATIVE,"  ");
     host_usage(stdout,MD_HOST_FULL,"  ");
     puts("Options stop at the first command word. Use -- before a word starting with '-'.");
@@ -294,7 +304,7 @@ static int cli_main(int argc, char **argv) {
     }
     if (!r && argc-at >= 2 && !strcmp(argv[at], "exec")) {
         enum md_host_mode mode=md_host_mode(argv[at+1]);
-        if (mode) {
+        if (mode || !strcmp(argv[at+1],DIRECT_OPTION)) {
             if (!library) return host_command(directory,argc,argv,at+2,mode);
             r=-EINVAL;
         } else if (!strncmp(argv[at+1],"--host=",7)) {

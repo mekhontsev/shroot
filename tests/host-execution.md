@@ -31,6 +31,13 @@ be re-executed merely to inspect the host's decision. The owning contracts are
 
 ## Running Tests
 
+For a single host control, transfer just the executable and run
+`shroot exec --host=direct ./probe` in the target identity. This needs only
+the CLI and [native loader](../embedding.md#native-execution). It adds no
+Shroot syscall interception. It does not replace the installed supervisor
+or exercise a guest. For a component that links the code under test, rebuild
+that component; for a guest regression, repeat it under the intended runtime.
+
 Build and run standalone checks from this checkout, using the same real host
 identity for the build and execution where required:
 

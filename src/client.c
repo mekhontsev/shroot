@@ -40,7 +40,7 @@ int shroot_worker_path(const char *directory, const char *name, char **out) {
 }
 int shroot_host_paths(const char *directory,enum md_host_mode mode,struct shroot_host_paths *paths) {
     *paths=(struct shroot_host_paths){.mode=mode};
-    int r=shroot_worker_path(directory,mode ? SHROOT_SUPERVISOR : SHROOT_NATIVE_WORKER,&paths->worker);
+    int r=shroot_worker_path(directory,shroot_host_worker(mode),&paths->worker);
     if (!r && mode) {
         r=shroot_worker_path(directory,SHROOT_BOOTSTRAP,&paths->bootstrap);
         if (r) { free(paths->worker); paths->worker=NULL; }
@@ -279,6 +279,8 @@ static void host_arguments(struct shroot_arguments *args,const struct shroot_hos
 int shroot_host_exec(const struct shroot_host_paths *paths,const struct md_interpreters *map,
         const char *program,const char *const argv[]) {
     struct shroot_arguments args={0};
+    /* The single-image loader distinguishes direct argv from job admission. */
+    if (!paths->bootstrap) shroot_argument(&args,"--");
     host_arguments(&args,paths,map,program,argv);
     int r=args.error;
     if (!r) {

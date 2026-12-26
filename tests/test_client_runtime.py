@@ -183,6 +183,16 @@ def main():
                                  capture_output=True, timeout=wall(10))
             assert bad.returncode == 2, bad
             host_tree(runtime, build, root, cli, instance, wall)
+            # A direct launch must work with just the single-image loader.
+            direct = root / 'loader-only'
+            direct.mkdir()
+            loader = 'libshroot_guest_native.so'
+            (direct / loader).symlink_to(runtime / loader)
+            direct_cli = [cli[0], '--runtime', direct, 'exec', '--host=direct']
+            for option in (['--argv0', 'name'], ['--interpreter', '/name', '/loader']):
+                bad = subprocess.run([*direct_cli, *option, program, 'exit42'],
+                                     capture_output=True, timeout=wall(10))
+                assert bad.returncode == 2, bad
             for mode in ('--host', '--host=full'):
                 host = [*cli, 'exec', mode]
                 for name in ('probe', '-option', 'name with spaces', ''):
@@ -190,6 +200,8 @@ def main():
                                              'native-check', name, '--help', '', "spaces ' ; $(false)"],
                                             env=dict(os.environ, NATIVE_CHECK='host'), timeout=wall(10))
                     assert result.returncode == 42, result
+            for mode in ('--host=direct', '--host', '--host=full'):
+                host = direct_cli if mode == '--host=direct' else [*cli, 'exec', mode]
                 for separator in ([], ['--']):
                     result = subprocess.run([*host, *separator, program, 'native-check', program,
                                              '--help', '', "spaces ' ; $(false)"],
@@ -198,7 +210,8 @@ def main():
                     assert result.returncode == 42, result
                 for help_args in (['--help'], ['exec', '--help'], ['exec', mode, '--help']):
                     help_text = subprocess.check_output([*cli, *help_args], text=True, timeout=wall(10))
-                    assert f'exec {mode} [--interpreter NAME LOADER]... [--argv0 NAME] [--] PROGRAM' in help_text, help_text
+                    options = '' if mode == '--host=direct' else '[--interpreter NAME LOADER]... [--argv0 NAME] '
+                    assert f'exec {mode} {options}[--] PROGRAM' in help_text, help_text
                 for argv, code in (([], 2), (['--'], 2), (['--unknown'], 2),
                                    (['./missing'], 127), ([str(archive)], 126)):
                     result = subprocess.run([*host, *argv], capture_output=True, timeout=wall(10))

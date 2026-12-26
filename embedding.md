@@ -32,14 +32,16 @@ boundary for hostile code.
 
 ## Native Execution
 
-With client API 1.3 or later, use `shroot_native_launch(context, argv, io, &job)`
-to run one trusted host program without an image, store or supervisor.
+Use `shroot exec --host=direct PROGRAM [ARG...]` or
+`shroot_native_launch(context, argv, io, &job)` (client API 1.3 or later)
+to run one trusted host ELF without an image, store or supervisor.
 `argv` is a NULL-terminated vector; `argv[0]` is the executable path.
 An embedder that only needs this operation can supply a runtime directory
 containing just `libshroot_guest_native.so`. A missing helper for another
 operation yields `-ENOENT`.
 
-The client starts the launcher in a separate process. It uses the ordinary
+The CLI replaces itself with the loader. The C client starts the launcher
+in a separate process. It uses the ordinary
 [job contract](#completion-and-cancellation), including descriptor cleanup,
 explicit environment and pidfd ownership. The launcher closes the control
 channel before entering the program. A missing program sets `result.error`
