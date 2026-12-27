@@ -123,6 +123,7 @@ shroot_component(cgroup_cpu_sampling test_mounts --cgroup-cpu-sampling @WORK@/cg
 shroot_component(mount_lifetimes test_mounts --mount-lifetimes @WORK@/mounts)
 shroot_component(mount_graph_stores test_mounts --mount-graph-stores @WORK@/stores)
 shroot_component(native_attachments test_mounts --native-attachments @WORK@/attachments)
+shroot_component(mount_alias test_mounts --mount-alias @WORK@/alias)
 shroot_component(origin_transfer test_mounts --origin-transfer @WORK@/origins)
 shroot_component(mount_table_policy test_mounts --mount-table-policy @WORK@/tables)
 shroot_component(network_resolver test_mounts --network-resolver @WORK@/resolver)

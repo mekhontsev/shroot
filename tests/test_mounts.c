@@ -57,6 +57,7 @@ int test_mount_graph_child(int argc, char **argv);
 void test_inode_custody(const char *base);
 int test_inode_custody_child(int argc, char **argv);
 void test_origin_transfer(const char *base);
+void test_origin_capsules(const char *base);
 int test_origin_transfer_child(int argc, char **argv);
 
 static struct md_fs_result call(struct md_filesystem *fs, unsigned op, int fd, const char *path,
@@ -884,6 +885,7 @@ int main(int argc,char **argv) {
         {"--mount-graph",test_mount_graph,0},
         {"--inode-custody",test_inode_custody,0},
         {"--origin-transfer",test_origin_transfer,0},
+        {"--origin-capsules",test_origin_capsules,1},
     };
     assert(argc==2 || argc==3);
     const char *root=argv[argc-1];

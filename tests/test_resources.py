@@ -950,7 +950,7 @@ def main():
             check("native metadata portable archive", executable("test_native_leaf") + " --check-backup "
                   + root + "/native-leaf-restored", "PASS real backup/restore retains logical ownership")
             check("hybrid namespace backup", executable("image") + " backup "
-                  + root + "/native-leaf-unit/hybrid " + root + "/hybrid.tar.zst")
+                  + root + "/native-leaf-unit/host/hybrid " + root + "/hybrid.tar.zst")
             check("hybrid namespace restore", executable("image") + " restore "
                   + root + "/hybrid.tar.zst " + root + "/hybrid-restored")
             check("hybrid namespace portable archive", executable("test_native_leaf") + " --check-hybrid-backup "

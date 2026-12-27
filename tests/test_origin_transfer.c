@@ -12,6 +12,7 @@
 #include "fd_selector.h"
 #include "descriptor_inode.h"
 #include "descriptor_parcel.h"
+#include "test_fd_capacity.h"
 #include "test_fd_count.h"
 #include "test_fd_flags.h"
 #include "test_mount_fault.h"
@@ -346,8 +347,9 @@ static void failures(const char *base) {
     puts("PASS origin transfer rollback: malformed/seal/route/store/rights rejection, every allocation boundary and partial FD exhaustion");
 }
 static void ready(int fd, short events) {
-    /* EVENT_WAIT: bounded fixture channel progress; expiry fails the test. */
-    assert(!md_event_wait_fd(fd,events,md_event_now()+5000000000LL));
+    /* EVENT_WAIT: the peer may still be constructing its store after exec.
+     * The runner bounds the whole fixture, including its helper processes. */
+    assert(!md_event_wait_fd(fd,events,INT64_MAX));
 }
 static void packet(int fd, const void *bytes, size_t n, struct md_fs_rights *rights) {
     long r; while ((r=md_fs_send(fd,bytes,n,rights))==-EAGAIN) ready(fd,POLLOUT);
@@ -375,7 +377,7 @@ static struct md_fs_origin_parcel receive_parcel(int fd) {
     return p;
 }
 static void reap(pid_t child, int killed) {
-    /* EVENT_WAIT: exact fixture process; outer alarm bounds a stuck child. */
+    /* EVENT_WAIT: exact fixture process; the runner bounds a stuck child. */
     int status; assert(waitpid(child,&status,0)==child);
     if (killed) assert(WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL);
     else assert(WIFEXITED(status) && !WEXITSTATUS(status));
@@ -390,7 +392,10 @@ static void capsule_publish_failures(struct md_ipc_capsules *owner, const struct
             message,fds,253,&carrier);
         test_mount_allocation_failure_after(-1);
         if (!error) { assert(carrier>=0); close(carrier); reached=1; }
-        else assert(error==-ENOMEM && carrier==-1);
+        else {
+            if (error!=-ENOMEM) fprintf(stderr,"capsule allocation fault after %d: error=%d\n",i,error);
+            assert(error==-ENOMEM && carrier==-1);
+        }
         md_fd_message_release(message); assert(md_test_open_fds()==before);
         for (unsigned n=0;n<253;++n) assert(fcntl(fds[n],F_GETFD)>=0);
         if (reached) break;
@@ -407,6 +412,7 @@ static void capsule_publish_failures(struct md_ipc_capsules *owner, const struct
         int error=md_ipc_capsules_publish(owner,binding,"0123456789abcdef0123456789abcdef",
             message,fds,253,&carrier);
         assert(!setrlimit(RLIMIT_NOFILE,&old)); while (count) close(extra[--count]);
+        if (error!=-EMFILE) fprintf(stderr,"capsule fd fault slots=%u: error=%d\n",slots,error);
         assert(error==-EMFILE && carrier==-1);
         md_fd_message_release(message); assert(md_test_open_fds()==before);
     }
@@ -441,10 +447,17 @@ static void capsule_sender(int channel, const char *base, int unknown) {
         fds[i]=!entries[i] ? plain : i%8==5 ? r.fd : md_fs_anchor_fd(entries[i]);
     }
     struct md_fd_message *message=capture(entries,253); int carrier=-1;
-    assert(!md_ipc_capsules_publish(owner,&sender,"0123456789abcdef0123456789abcdef",message,fds,253,&carrier));
+    /* Keep a complete vector queued while constructing a second one under
+     * allocation faults. In-flight data, origins and transport rights share
+     * the UID quota. The slot-exhaustion control sets its own lower limit. */
+    struct md_test_fd_capacity capacity=md_test_fd_reserve(2048);
+    int error=md_ipc_capsules_publish(owner,&sender,"0123456789abcdef0123456789abcdef",message,fds,253,&carrier);
+    if (error) fprintf(stderr,"capsule publish: unknown=%d count=253 error=%d\n",unknown,error);
+    assert(!error);
     if (!unknown) capsule_publish_failures(owner,&sender,entries,fds);
     packet(channel,"C",1,&(struct md_fs_rights){.count=2,.fd={carrier,app[1]}});
     packet(channel,"R",1,&(struct md_fs_rights){.count=1,.fd={lifetime[0]}});
+    md_test_fd_restore(capacity);
     md_fd_message_release(message); close(carrier); close(plain); close(r.fd);
     md_ipc_capsules_free(owner); md_ipc_binding_release(&sender); md_ipc_credentials_close(authority);
     close(app[0]); close(app[1]); close(lifetime[0]); source_close(&s); assert(md_test_open_fds()==before);
@@ -477,7 +490,7 @@ static void storage_sender(int channel, const char *base) {
 int test_origin_transfer_child(int argc, char **argv) {
     if (argc!=4 || (strcmp(argv[1],"--origin-sender") && strcmp(argv[1],"--capsule-sender")
             && strcmp(argv[1],"--unknown-capsule-sender") && strcmp(argv[1],"--storage-sender"))) return -1;
-    alarm(60); int fd=atoi(argv[2]); assert(!fcntl(fd,F_SETFD,FD_CLOEXEC)); unsigned before=md_test_open_fds();
+    int fd=atoi(argv[2]); assert(!fcntl(fd,F_SETFD,FD_CLOEXEC)); unsigned before=md_test_open_fds();
     if (!strcmp(argv[1],"--storage-sender")) { storage_sender(fd,argv[3]); close(fd); return 0; }
     if (strcmp(argv[1],"--origin-sender")) {
         capsule_sender(fd,argv[3],!strcmp(argv[1],"--unknown-capsule-sender")); close(fd); return 0;
@@ -606,7 +619,7 @@ static void capsule_concurrent(struct md_ipc_capsules *owner, const struct md_ip
         children[i]=fork(); assert(children[i]>=0);
         if (!children[i]) {
             assert(!prctl(PR_SET_PDEATHSIG,SIGKILL) && getppid()==parent); close(start[1]);
-            /* EVENT_WAIT: parent releases both readers; the fixture alarm bounds failure. */
+            /* EVENT_WAIT: parent releases both readers; the runner bounds failure. */
             char c; assert(read(start[0],&c,1)==1); close(start[0]);
             for (unsigned j=0;j<4;++j) {
                 struct md_received_fds *received=NULL;
@@ -1178,8 +1191,11 @@ static void tmpfile_origin(const char *base) {
     assert(md_test_open_fds()==before);
     puts("PASS bind tmpfile: unpublished inode survives sender exit, published by receiver without replacing its FD");
 }
+void test_origin_capsules(const char *base) {
+    capsules(base,0);
+}
 void test_origin_transfer(const char *base) {
-    alarm(120); bundles();
+    bundles();
     const char *names[]={"origin-local","origin-faults","origin-processes","origin-unknown",
         "origin-capsules","origin-capsules-unknown","origin-capsules-discard","origin-storage","origin-mount-pins",
         "origin-typed-capsules","origin-anonymous-capsules","origin-private-view-capsules","origin-device",
@@ -1196,5 +1212,5 @@ void test_origin_transfer(const char *base) {
         else if (n==15) directory_slot_origin(name);
         else capsules(name,(int)n-4);
     }
-    alarm(0); puts("PASS portable message origins");
+    puts("PASS portable message origins");
 }

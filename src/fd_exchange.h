@@ -28,8 +28,9 @@ void md_fd_exchange_release(struct md_fd_exchange *);
 /* Borrowed immutable inputs, captured under the sender's table turn. */
 const struct md_fs_anchor *md_fd_exchange_input(const struct md_fd_exchange *, unsigned);
 unsigned md_fd_exchange_cwd(const struct md_fd_exchange *);
-/* Prepare before sending any rights. Publish once after kernel receive, while
- * the receiver owns the table turn; no allocation occurs after installation. */
+/* Offer a reply once. A reply without rights needs no receipt or publication.
+ * For one or two rights, prepare before sending and publish after kernel
+ * receive under the receiver's table turn, without allocating after installation. */
 int md_fd_exchange_offer(struct md_fd_exchange *, struct md_fs_anchor *, unsigned count);
 /* Borrowed transport FD. Only payload-producing exchanges allocate a receipt.
  * Completion reads the kernel's shared output, not a post-receive guest ACK. */

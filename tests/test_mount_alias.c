@@ -236,8 +236,14 @@ static void observable_native_open(struct md_filesystem *fs,const char *parent) 
     assert(created>=0 && !close(created));
     int previous=fs->store->path_pin_events;
     fs->store->path_pin_events=1;
-    for (unsigned i=0;i<4;++i) {
-        unsigned flags=i==0 ? O_RDONLY : i==1 ? O_WRONLY : i==2 ? O_RDONLY|O_CREAT : O_RDONLY|O_NOFOLLOW;
+    static const unsigned cases[]={O_RDONLY,O_WRONLY,O_RDONLY|O_CREAT,O_RDONLY|O_NOFOLLOW,
+        O_RDONLY|O_NONBLOCK,O_RDWR|O_NONBLOCK|O_NOFOLLOW};
+    for (unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);++i) {
+        unsigned flags=cases[i];
+        int control=open(path,flags|O_CLOEXEC,0600);
+        assert(control>=0);
+        unsigned expected=md_test_status_flags(control);
+        assert(!close(control));
         struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},
             .path={"/rw/observable",NULL},.flags=flags};
         struct md_fs_anchor *origin=NULL;
@@ -247,7 +253,11 @@ static void observable_native_open(struct md_filesystem *fs,const char *parent) 
         md_fs_execute(fs,&q,&r,&(struct md_fs_output){.origin=&origin,.slot_origin=1,.caller_open=1});
         assert(!r.error && r.fd>=0 && origin && md_fs_anchor_fd(origin)<0);
         assert(r.open_completion.kind==MD_OPEN_READY && r.open_completion.slot_data);
-        assert((md_test_status_flags(r.fd)&(O_ACCMODE|O_NOFOLLOW|O_NONBLOCK))==flags);
+        /* The guarded open must not follow a replacement link. Only its
+         * recorded lookup-bit difference may separate it from a normal open. */
+        unsigned actual=md_test_status_flags(r.fd);
+        assert(actual&O_NOFOLLOW);
+        assert((actual^md_fs_anchor_status_difference(origin))==expected);
         close(r.fd); md_fs_anchor_release(origin);
     }
     int directory=open(parent,O_PATH|O_DIRECTORY|O_CLOEXEC);

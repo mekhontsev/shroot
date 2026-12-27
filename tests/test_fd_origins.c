@@ -1113,6 +1113,8 @@ static void exchanges(struct md_fs_anchor *a, struct md_fs_anchor *b) {
     put(files,7,b,0);
     assert(md_fd_exchange_input(worker,0)==a && !md_fd_exchange_input(worker,1));
     assert(md_fd_exchange_received(owner)==-EAGAIN);
+    assert(md_fd_exchange_offer(worker,b,3)==-EINVAL);
+    assert(md_fd_exchange_received(worker)==-EAGAIN);
     allocation_budget=0;
     assert(md_fd_exchange_offer(worker,b,2)==-ENOMEM);
     allocation_budget=-1;
@@ -1140,6 +1142,11 @@ static void exchanges(struct md_fs_anchor *a, struct md_fs_anchor *b) {
     md_fd_exchange_release(worker);
     assert(!md_fd_exchange_begin(set,120,files,bases,NULL,&owner));
     assert(md_fd_exchange_id(owner)!=id);
+    allocation_budget=0;
+    assert(!md_fd_exchange_offer(owner,NULL,0));
+    assert(md_fd_exchange_receipt(owner)==-1);
+    assert(md_fd_exchange_offer(owner,b,1)==-EALREADY);
+    allocation_budget=-1;
     md_fd_exchange_close(set,owner);
     int cwd_bases[]={AT_FDCWD,7};
     owner=NULL;
