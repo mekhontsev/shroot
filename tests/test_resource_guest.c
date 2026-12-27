@@ -4089,6 +4089,7 @@ void test_mount_namespace_guest(void);
 int test_mount_capacity(void);
 int test_mqueue_guest(const char *);
 void test_mount_monitor_guest(void);
+void test_mount_fdinfo_guest(void);
 void test_tmpfs_guest(void);
 void test_overlay_guest(void);
 void test_setns_guest(void);
@@ -4198,6 +4199,7 @@ static int resource_case(int argc, char **argv) {
     }
     if (argc==2 && !strcmp(argv[1],"mount-namespace")) { test_mount_namespace_guest(); return 0; }
     if (argc==2 && !strcmp(argv[1],"mount-monitor")) { test_mount_monitor_guest(); return 0; }
+    if (argc==2 && !strcmp(argv[1],"mount-fdinfo")) { test_mount_fdinfo_guest(); return 0; }
     if (argc==2 && !strcmp(argv[1],"exec-custody-target")) return 0;
     if (argc==4 && !strcmp(argv[1],"range-exec")) {
         int closed=atoi(argv[2]),kept=atoi(argv[3]);

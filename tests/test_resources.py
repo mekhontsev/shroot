@@ -22,7 +22,7 @@ def main():
     parser.add_argument("--server")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--diagnostics", action="store_true")
-    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "cgroup-bpf", "namespaces", "pid-namespace", "device-binds", "proc-fifo-names", "descriptor-metadata", "devpts", "memfd-views", "mount-capacity", "tmpfs", "mqueue", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "kernel-smoke", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "directory-rights", "watch-registration", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "kmsg", "rpc", "stores", "durability"), default="all",
+    parser.add_argument("--case", choices=("all", "process-resources", "roots", "cgroup", "cgroup-bpf", "namespaces", "pid-namespace", "device-binds", "proc-fifo-names", "descriptor-metadata", "devpts", "memfd-views", "mount-capacity", "mount-fdinfo", "tmpfs", "mqueue", "mount-flags", "supervisor-state", "robust-futex", "control-event", "wait-fast-paths", "launch-cancel", "event-fairness", "kernel-baseline", "kernel-smoke", "mapping-task", "private-memory", "pidfd-table", "fd-observation", "fd-range", "native-name-events", "directory-rights", "watch-registration", "proc-custody", "exec-custody", "open-job", "ofd-order", "fd-handoff", "fd-parcel", "fd-messages", "ipc-peer", "ipc-origins", "ipc-origin-guest", "ipc-paths", "ipc-ancillary", "ipc-custody", "mount-policy", "mount-graph", "mount-namespace", "inode-custody", "origin-transfer", "transient-store", "fd-custody", "fd-custody-dirfd", "fd-custody-nofollow", "fd-lifecycle", "restricted-descriptors", "fs-dispatch", "fs-buffer", "fs-signals", "fs-results", "fs-export", "fs-return", "fs-directory", "fs-capture", "fs-provider", "xattr", "input-session", "kmsg", "rpc", "stores", "durability"), default="all",
                         help="Run resource regressions, FD handoff/parcel, terminal RPC custody, native FD lifecycle, or worker transport")
     parser.add_argument("--range-group", choices=("table", "birth", "shared", "publication"),
                         help="Run one independent FD range group in both execution modes")
@@ -211,6 +211,9 @@ def main():
 
     def check_mount_capacity():
         check_guest_modes(("mount-capacity", "PASS guest mount capacity:"))
+
+    def check_mount_fdinfo():
+        check_guest_modes(("mount-fdinfo", "PASS mount table fdinfo"))
 
     def check_tmpfs():
         check_guest_modes(("tmpfs", "PASS guest tmpfs:"))
@@ -770,7 +773,8 @@ def main():
         "proc-fifo-names": check_proc_fifo_names,
         "descriptor-metadata": check_descriptor_metadata,
         "devpts": check_devpts, "memfd-views": check_memfd_views,
-        "mount-capacity": check_mount_capacity, "mount-flags": check_mount_flags,
+        "mount-capacity": check_mount_capacity, "mount-fdinfo": check_mount_fdinfo,
+        "mount-flags": check_mount_flags,
         "tmpfs": check_tmpfs,
         "mqueue": lambda: check_guest_modes(("mqueue", "PASS guest mqueue:")),
         "kernel-smoke": check_kernel_workflows, "kernel-baseline": check_kernel_workflows,

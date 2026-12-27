@@ -698,6 +698,27 @@ static void check_table_descriptor(int fd,const char *table,long long position) 
     assert(ino && strtoull(ino+5,NULL,10)==st.st_ino);
     assert(!strstr(text,"tty-index:") && !strstr(text,"scm_fds:"));
 }
+void test_mount_fdinfo_guest(void) {
+    for (unsigned i=0;i<2;++i) {
+        const char *name=i ? "mounts" : "mountinfo";
+        char path[64];
+        snprintf(path,sizeof(path),"/proc/self/%s",name);
+        int fd=open(path,O_RDONLY|O_CLOEXEC);
+        assert(fd>=0);
+        check_table_descriptor(fd,name,0);
+        char info_path[64],byte;
+        snprintf(info_path,sizeof(info_path),"/proc/self/fdinfo/%d",fd);
+        int held=open(info_path,O_RDONLY|O_CLOEXEC);
+        assert(held>=0 && pread(held,&byte,1,0)==1);
+        int replacement=open(path,O_RDONLY|O_CLOEXEC);
+        assert(replacement>=0 && dup2(replacement,fd)==fd);
+        assert(pread(held,&byte,1,0)==-1 && errno==ESTALE);
+        assert(!close(replacement) && !close(held));
+        assert(!close(fd));
+    }
+    puts("PASS mount table fdinfo");
+}
+
 void test_mount_monitor_guest(void) {
     const char target[]="/tmp/mount-monitor";
     assert(!mkdir(target,0700));

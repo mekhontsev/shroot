@@ -125,13 +125,22 @@ static int refresh(struct fdinfo *f,const struct md_fd_order *turn) {
             if (md_fdinfo_mount_value(line+7,&current)) { error=-ESTALE; break; }
             if (turn && f->origin && md_fs_anchor_fd(f->origin)<0 && !f->native_mount)
                 f->native_mount=current;
-            if (current!=f->native_mount) { error=-ESTALE; break; }
+            if (current!=f->native_mount) {
+                if (!f->origin) { error=-ESTALE; break; }
+                /* A host proc view may report a logical mount ID. Recheck
+                 * the exact anchored slot under its table turn instead. */
+                f->ordered=1;
+            }
             has_mount=1;
             fprintf(out,"mnt_id:\t%" PRIu64 "\n",f->mount_id);
             if (turn) fprintf(out,"ino:\t%" PRIu64 "\n",f->inode);
         } else if (f->mount_id && !strncmp(line,"ino:",4)) {
             uint64_t current;
-            if (sscanf(line+4,"%" SCNu64,&current)!=1 || current!=f->native_inode) { error=-ESTALE; break; }
+            if (sscanf(line+4,"%" SCNu64,&current)!=1) { error=-ESTALE; break; }
+            if (current!=f->native_inode) {
+                if (!f->origin) { error=-ESTALE; break; }
+                f->ordered=1;
+            }
             has_inode=1;
             if (!turn) fprintf(out,"ino:\t%" PRIu64 "\n",f->inode);
         } else fputs(line,out);
