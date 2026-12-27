@@ -16,6 +16,7 @@
 #include <string.h>
 #include <sys/ptrace.h>
 #include <linux/ptrace.h>
+#include <linux/futex.h>
 #include <linux/perf_event.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -31,6 +32,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <linux/shm.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -781,6 +783,56 @@ static void pidfd_copy_read(void) {
     assert(!ptrace(PTRACE_CONT,child,0,0));
     exited(child,0);
 }
+struct pidfd_wait_context { atomic_int ready, done; };
+static void *pidfd_wait_sibling(void *argument) {
+    struct pidfd_wait_context *context=argument;
+    atomic_store_explicit(&context->ready,1,memory_order_release);
+    while (!atomic_load_explicit(&context->done,memory_order_acquire))
+        syscall(SYS_futex,&context->done,FUTEX_WAIT_PRIVATE,0,NULL,NULL,0);
+    return NULL;
+}
+static void pidfd_copy_shared_wait(void) {
+    int pair[2],notice[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair) && !pipe2(notice,O_CLOEXEC));
+    assert(write(pair[0],"a",1)==1);
+    pid_t child=fork(); assert(child>=0);
+    if (!child) {
+        assert(!close(notice[0]));
+        struct pidfd_wait_context context={0};
+        pthread_t sibling;
+        assert(!pthread_create(&sibling,NULL,pidfd_wait_sibling,&context));
+        while (!atomic_load_explicit(&context.ready,memory_order_acquire)) sched_yield();
+        assert(write(notice[1],"r",1)==1 && !close(notice[1]));
+        char data[2]={0};
+        struct sockaddr_un peer;
+        socklen_t length=sizeof(peer);
+        assert(recvfrom(pair[1],data,sizeof(data),MSG_WAITALL,(void *)&peer,&length)==2);
+        assert(data[0]=='a' && data[1]=='b');
+        atomic_store_explicit(&context.done,1,memory_order_release);
+        syscall(SYS_futex,&context.done,FUTEX_WAKE_PRIVATE,1,NULL,NULL,0);
+        assert(!pthread_join(sibling,NULL));
+        _exit(0);
+    }
+    assert(!close(notice[1]));
+    char marker;
+    assert(read(notice[0],&marker,1)==1 && marker=='r' && !close(notice[0]));
+    int target=syscall(SYS_pidfd_open,child,0); assert(target>=0);
+    for (;;) {
+        int pending;
+        assert(!ioctl(pair[1],FIONREAD,&pending));
+        if (!pending) break;
+        sched_yield();
+    }
+    int copy=syscall(SYS_pidfd_getfd,target,pair[1],0);
+    if (copy<0) fprintf(stderr,"pidfd shared-wait copy errno=%d\n",errno);
+    assert(copy>=0 && fcntl(copy,F_GETFD)==FD_CLOEXEC);
+    int type=0; socklen_t length=sizeof(type);
+    assert(!getsockopt(copy,SOL_SOCKET,SO_TYPE,&type,&length) && type==SOCK_STREAM);
+    assert(!close(copy) && !close(target) && write(pair[0],"b",1)==1);
+    exited(child,0);
+    assert(!close(pair[0]) && !close(pair[1]));
+    puts("PASS pidfd_getfd preserves shared-table MSG_WAITALL target");
+}
 static void pidfd_type_test(void) {
     int file=memfd_create("pidfd-type",MFD_CLOEXEC);
     int stream[2],pair[2];
@@ -821,6 +873,7 @@ static void pidfd_type_test(void) {
 }
 static void pidfd_copy_test(void) {
     pidfd_copy_read();
+    pidfd_copy_shared_wait();
     pidfd_copy_watch(1);
     pidfd_copy_watch(0);
     pidfd_copy_position();

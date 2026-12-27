@@ -1936,8 +1936,10 @@ void descriptors_buffer_control(struct thread *t,const struct supervisor_control
 
 static int pidfd_export_allowed(struct thread *t,struct thread *actor) {
     struct foreign_duplicate *copy=t->descriptors.foreign;
-    if (!copy || actor->pid!=copy->target || actor->resources.files!=copy->files) return -ESRCH;
-    return inspect_allowed(t->pid,actor->pid,0) ? 0 : -EPERM;
+    struct thread *target=copy ? find_thread(copy->target) : NULL;
+    if (!copy || !target || target->resources.files!=copy->files
+            || actor->resources.files!=copy->files || actor->tgid!=target->tgid) return -ESRCH;
+    return inspect_allowed(t->pid,target->pid,0) ? 0 : -EPERM;
 }
 
 static void pidfd_export_complete(struct thread *t,struct md_task_helper_result result) {
@@ -1968,6 +1970,14 @@ static int pidfd_export(struct thread *t) {
     if (copy->files==t->resources.files) return MD_PIDFD_LOCAL_DUP;
     struct thread *actor=find_thread(copy->target);
     if (!actor || copy->source.table!=actor->resources.files) return -ESRCH;
+    /* A ptrace borrow can interrupt a target blocked in a native receive,
+     * changing MSG_WAITALL into a short read. A same-table thread is an
+     * equivalent OFD carrier and leaves the pidfd target's call untouched. */
+    for (struct thread *peer=threads;peer;peer=peer->next)
+        if (peer!=actor && peer->pid && peer->tgid==actor->tgid
+                && peer->resources.files==copy->files && task_action_borrowable(peer,t)) {
+            actor=peer; break;
+        }
     copy->object=md_fd_origins_object(copy->files,number,NULL);
     return task_export_from(t,actor,&copy->source,&number,1,pidfd_export_allowed,pidfd_export_complete);
 }
