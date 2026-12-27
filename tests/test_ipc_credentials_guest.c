@@ -147,18 +147,22 @@ static void datagram_paths(int dir,const struct sockaddr_un *name,pid_t owner) {
 struct receive_slot { int sender,receiver,replacement,synchronize; };
 static _Atomic int reuse_reader_phase,reuse_worker_phase,reuse_queued;
 static int reuse_ready_fd=-1,reuse_go_fd=-1;
+static void reuse_timeout_line(const char *line) {
+    size_t size=strlen(line);
+    if (write(STDERR_FILENO,line,size)!=(ssize_t)size) _exit(128+SIGALRM);
+}
 static void reuse_alarm(int sig) {
     (void)sig;
     int reader=atomic_load(&reuse_reader_phase),worker=atomic_load(&reuse_worker_phase);
-    if (reader==1) write(2,"reuse timeout: reader inside recv\n",sizeof("reuse timeout: reader inside recv\n")-1);
-    else if (reader==2) write(2,"reuse timeout: reader returned\n",sizeof("reuse timeout: reader returned\n")-1);
+    if (reader==1) reuse_timeout_line("reuse timeout: reader inside recv\n");
+    else if (reader==2) reuse_timeout_line("reuse timeout: reader returned\n");
     if (worker==1) {
-        if (atomic_load(&reuse_queued)) write(2,"reuse timeout: queue still nonempty\n",sizeof("reuse timeout: queue still nonempty\n")-1);
-        else write(2,"reuse timeout: worker polling\n",sizeof("reuse timeout: worker polling\n")-1);
-    } else if (worker==2) write(2,"reuse timeout: queue emptied\n",sizeof("reuse timeout: queue emptied\n")-1);
-    else if (worker==3) write(2,"reuse timeout: descriptor replaced\n",sizeof("reuse timeout: descriptor replaced\n")-1);
-    else if (worker==4) write(2,"reuse timeout: second byte sent\n",sizeof("reuse timeout: second byte sent\n")-1);
-    _exit(142);
+        reuse_timeout_line(atomic_load(&reuse_queued) ? "reuse timeout: queue still nonempty\n"
+                                                   : "reuse timeout: worker polling\n");
+    } else if (worker==2) reuse_timeout_line("reuse timeout: queue emptied\n");
+    else if (worker==3) reuse_timeout_line("reuse timeout: descriptor replaced\n");
+    else if (worker==4) reuse_timeout_line("reuse timeout: second byte sent\n");
+    _exit(128+SIGALRM);
 }
 static void *reuse_receive_slot(void *arg) {
     struct receive_slot *s=arg;
