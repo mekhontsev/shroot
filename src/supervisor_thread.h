@@ -408,6 +408,7 @@ struct supervisor_debug_state {
     struct debug_wait_output *wait_output;
     int wait_waking;
     int replay_entry;
+    int quiesce_restart;
 };
 
 struct supervisor_identity_transfer {

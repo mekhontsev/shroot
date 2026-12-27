@@ -181,6 +181,11 @@ long quiesce_trace(int request,pid_t pid,void *address,void *data) {
 
 int quiesce_event(struct md_task_quiesce *barrier,pid_t pid,int status,const struct rusage *usage) {
     struct thread *interrupted=find_thread(pid);
+    /* A barrier's INTERRUPT may finish a traced syscall with an internal
+     * restart result. Preserve that stop, but not as a guest debugger exit. */
+    if (interrupted && interrupted->debug.call_active && md_task_quiesce_interrupting(barrier,pid)
+            && WIFSTOPPED(status) && WSTOPSIG(status)==(SIGTRAP|0x80))
+        interrupted->debug.quiesce_restart=1;
     /* A service wake belongs to its wait continuation even when a barrier
      * collected it. Transparent resume can restart the kernel wait while its
      * owner still believes a wake is outstanding. Replay the existing stop. */

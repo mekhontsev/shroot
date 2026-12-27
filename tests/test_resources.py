@@ -705,12 +705,30 @@ def main():
         if args.case == "ipc-custody":
             check_ipc_custody(fixture, run)
             return
-        control = check("native Unix address output", fixture + " --address-output", "PASS Unix address output")
+        control = check("native Unix address output", fixture + " --address-output basic",
+                        "PASS Unix address output")
         order = re.search(r"^SHROOT_ADDRESS_FIRST_WRITE (length|address)$", control["output"], re.M)[1]
+        check("native Unix address listeners", fixture + " --address-output listeners",
+              "PASS Unix address listeners")
+        for spelling in range(5):
+            for message in range(2):
+                check(f"native Unix address reuse spelling={spelling} message={message}",
+                      fixture + f" --address-output reuse {spelling} {message}",
+                      f"PASS Unix address reuse spelling={spelling} message={message}")
         check("native Unix ancillary span", fixture + " --control-span", "PASS Unix control span")
         for entry in (0, 1):
             claimed = run[:1] + ["--env", f"SHROOT_MACHINE_ENTRY={entry}"] + run[1:]
             paths = claimed[:1] + ["--env", "SHROOT_TEST_ADDRESS_FIRST_WRITE=" + order] + claimed[1:]
+            check(f"guest Unix address output entry={entry}",
+                  shlex.join(paths + ["--address-output", "basic"]), "PASS Unix address output")
+            check(f"guest Unix address listeners entry={entry}",
+                  shlex.join(claimed + ["--address-output", "listeners"]),
+                  "PASS Unix address listeners")
+            for spelling in range(5):
+                for message in range(2):
+                    check(f"guest Unix address reuse entry={entry} spelling={spelling} message={message}",
+                          shlex.join(claimed + ["--address-output", "reuse", str(spelling), str(message)]),
+                          f"PASS Unix address reuse spelling={spelling} message={message}")
             check(f"guest socket paths entry={entry}", shlex.join(paths + ["--socket-paths"]),
                   "PASS socket paths:")
             check(f"guest Unix ancillary span entry={entry}",

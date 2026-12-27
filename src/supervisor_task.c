@@ -1571,6 +1571,7 @@ void task_exec_event(struct thread *t,pid_t pid,unsigned event) {
     /* Exec retires the old syscall instruction. Its completion belongs
      * to the executing thread, not a replaced leader's interrupted call. */
     t->debug.replay_entry=0;
+    t->debug.quiesce_restart=0;
     t->debug.host_completed_pc=0;
     t->seccomp.trace.stage=GUEST_TRACE_NONE;
     t->debug.adapter=t->debug.call_active;

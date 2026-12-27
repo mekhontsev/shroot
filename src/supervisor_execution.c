@@ -2494,6 +2494,7 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
         if (replay && !registers(pid,&regs)) return;
         if (guest_trace_syscall(t,&info,replay ? &regs : NULL)) return;
         if (info.op==PTRACE_SYSCALL_INFO_ENTRY) {
+            t->debug.quiesce_restart=0;
             if (t->debug.replay_entry) { t->debug.replay_entry=0; resume(pid,0); return; }
             t->debug.call_active=debugger_traces_syscalls(md_debugger_resume_request(debugger,pid));
             if (t->debug.call_active && t->entered && t->image.process_image
@@ -2502,6 +2503,14 @@ void execution_syscall_event(struct thread *t,pid_t pid,int status,const struct 
             int pending=debug_host_policy_pending(t,&info);
             if (pending<0) { CHECK(pending==-ESRCH); t->resume_lost=1; return; }
             if (pending) { if (pending==1) resume(pid,0); return; }
+            if (t->debug.quiesce_restart) {
+                t->debug.quiesce_restart=0;
+                if (md_syscall_restarting(info.exit.rval)) {
+                    /* Finish the interrupted kernel wait before publishing its exit. */
+                    t->debug.replay_entry=1;
+                    resume(pid,0); return;
+                }
+            }
             if (debug_syscall_observed(t,&info)) return;
         } else if (debug_syscall_exit(t,NULL)) return;
         resume(pid,0); return;

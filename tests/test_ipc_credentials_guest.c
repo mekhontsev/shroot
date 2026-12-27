@@ -13,12 +13,15 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/epoll.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -141,22 +144,72 @@ static void datagram_paths(int dir,const struct sockaddr_un *name,pid_t owner) {
     CHECK(recv(server,&data,1,MSG_DONTWAIT)==-1 && errno==EAGAIN);
     CHECK(!close(pin) && !close(server) && !close(client));
 }
-struct receive_slot { int sender,receiver,replacement; };
+struct receive_slot { int sender,receiver,replacement,synchronize; };
+static _Atomic int reuse_reader_phase,reuse_worker_phase,reuse_queued;
+static int reuse_ready_fd=-1,reuse_go_fd=-1;
+static void reuse_alarm(int sig) {
+    (void)sig;
+    int reader=atomic_load(&reuse_reader_phase),worker=atomic_load(&reuse_worker_phase);
+    if (reader==1) write(2,"reuse timeout: reader inside recv\n",sizeof("reuse timeout: reader inside recv\n")-1);
+    else if (reader==2) write(2,"reuse timeout: reader returned\n",sizeof("reuse timeout: reader returned\n")-1);
+    if (worker==1) {
+        if (atomic_load(&reuse_queued)) write(2,"reuse timeout: queue still nonempty\n",sizeof("reuse timeout: queue still nonempty\n")-1);
+        else write(2,"reuse timeout: worker polling\n",sizeof("reuse timeout: worker polling\n")-1);
+    } else if (worker==2) write(2,"reuse timeout: queue emptied\n",sizeof("reuse timeout: queue emptied\n")-1);
+    else if (worker==3) write(2,"reuse timeout: descriptor replaced\n",sizeof("reuse timeout: descriptor replaced\n")-1);
+    else if (worker==4) write(2,"reuse timeout: second byte sent\n",sizeof("reuse timeout: second byte sent\n")-1);
+    _exit(142);
+}
 static void *reuse_receive_slot(void *arg) {
     struct receive_slot *s=arg;
+    const char *start_pause=getenv("SHROOT_TEST_REUSE_START_PAUSE_US");
+    if (start_pause) {
+        char *end=NULL;
+        unsigned long us=strtoul(start_pause,&end,10);
+        CHECK(end!=start_pause && !*end && us<=1000000);
+        const struct timespec delay={.tv_sec=us/1000000,.tv_nsec=(us%1000000)*1000};
+        CHECK(!nanosleep(&delay,NULL));
+    }
     /* EVENT_WAIT: WAITALL consumed the first byte and holds the original
      * description. The fixture watchdog bounds a stalled receiver. */
+    atomic_store(&reuse_worker_phase,1);
     for (;;) {
         int queued;
         CHECK(!ioctl(s->receiver,FIONREAD,&queued));
+        atomic_store(&reuse_queued,queued);
         if (!queued) break;
-        sched_yield();
+        /* This is an observation, not a workload: let the receiving thread
+         * enter the kernel instead of flooding its supervisor with ioctls. */
+        const struct timespec wait={.tv_nsec=1000000};
+        nanosleep(&wait,NULL);
+    }
+    atomic_store(&reuse_worker_phase,2);
+    if (reuse_ready_fd>=0) {
+        char byte;
+        CHECK(write(reuse_ready_fd,"r",1)==1);
+        CHECK(read(reuse_go_fd,&byte,1)==1 && byte=='g');
+    }
+    if (s->synchronize) {
+        struct sock_filter code[]={BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW)};
+        struct sock_fprog filter={1,code};
+        CHECK(!syscall(SYS_seccomp,SECCOMP_SET_MODE_FILTER,
+            s->synchronize==1 ? SECCOMP_FILTER_FLAG_TSYNC : 0,&filter));
     }
     CHECK(dup3(s->replacement,s->receiver,O_CLOEXEC)==s->receiver);
+    atomic_store(&reuse_worker_phase,3);
+    const char *pause=getenv("SHROOT_TEST_REUSE_PAUSE_US");
+    if (pause) {
+        char *end=NULL;
+        unsigned long us=strtoul(pause,&end,10);
+        CHECK(end!=pause && !*end && us<=1000000);
+        const struct timespec delay={.tv_sec=us/1000000,.tv_nsec=(us%1000000)*1000};
+        CHECK(!nanosleep(&delay,NULL));
+    }
     CHECK(write(s->sender,"b",1)==1);
+    atomic_store(&reuse_worker_phase,4);
     return NULL;
 }
-static void receive_address_reuse(int message,unsigned spelling) {
+static void receive_address_reuse(int message,unsigned spelling,int synchronize) {
     int pair[2],p[2];
     CHECK(!socketpair(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0,pair) && !pipe2(p,O_CLOEXEC));
     struct sockaddr_un sender={.sun_family=AF_UNIX},observed={0};
@@ -168,19 +221,146 @@ static void receive_address_reuse(int message,unsigned spelling) {
     if (spelling==4) n=sizeof("md-guest-peer-")-1;
     socklen_t size=offsetof(struct sockaddr_un,sun_path)+1+(unsigned)n;
     CHECK(!bind(pair[0],(void *)&sender,size) && write(pair[0],"a",1)==1);
-    struct receive_slot slot={pair[0],pair[1],p[0]};
+    struct receive_slot slot={pair[0],pair[1],p[0],synchronize};
     pthread_t thread; CHECK(!pthread_create(&thread,NULL,reuse_receive_slot,&slot));
     char data[2]={0};
     struct iovec iov={data,sizeof(data)};
     struct msghdr m={.msg_iov=&iov,.msg_iovlen=1,.msg_name=&observed,.msg_namelen=sizeof(observed)};
+    atomic_store(&reuse_reader_phase,1);
     ssize_t r=message ? recvmsg(pair[1],&m,MSG_WAITALL) :
         recvfrom(pair[1],data,sizeof(data),MSG_WAITALL,(void *)&observed,&m.msg_namelen);
+    atomic_store(&reuse_reader_phase,2);
     if (r!=2) fprintf(stderr,"address reuse message=%d spelling=%u result=%zd errno=%d\n",message,spelling,r,errno);
     CHECK(r==2 && !memcmp(data,"ab",2));
     CHECK(m.msg_namelen==size && !memcmp(&observed,&sender,size));
     CHECK(!pthread_join(thread,NULL));
     CHECK(write(p[1],"c",1)==1 && read(pair[1],data,1)==1 && data[0]=='c');
     CHECK(!close(pair[0]) && !close(pair[1]) && !close(p[0]) && !close(p[1]));
+}
+static void monitor_address_reuse(const char *self,int parent) {
+    int output[2]; CHECK(!pipe2(output,O_CLOEXEC));
+    pid_t child=fork(); CHECK(child>=0);
+    if (!child) {
+        CHECK(setsid()>=0);
+        CHECK(dup2(output[1],STDOUT_FILENO)==STDOUT_FILENO);
+        CHECK(dup2(output[1],STDERR_FILENO)==STDERR_FILENO);
+        close(output[0]); close(output[1]);
+        if (parent) execl(self,self,"--address-output","monitored",NULL);
+        else execl("/bin/sh","sh","-c",
+            "unset SHROOT_TEST_KERNEL_PROFILE\n\"$1\" --address-output reuse 0 0",
+            "sh",self,NULL);
+        _exit(127);
+    }
+    close(output[1]);
+    int pidfd=(int)syscall(SYS_pidfd_open,child,0); CHECK(pidfd>=0);
+    int ep=epoll_create1(EPOLL_CLOEXEC); CHECK(ep>=0);
+    struct epoll_event event={.events=EPOLLIN,.data.u32=0};
+    CHECK(!epoll_ctl(ep,EPOLL_CTL_ADD,output[0],&event));
+    event.data.u32=1;
+    CHECK(!epoll_ctl(ep,EPOLL_CTL_ADD,pidfd,&event));
+    unsigned pending=3;
+    while (pending) {
+        struct epoll_event ready[2];
+        int count=epoll_wait(ep,ready,2,-1); CHECK(count>0);
+        for (int index=0;index<count;++index) {
+            if (ready[index].data.u32==0) {
+                char text[4096]; ssize_t n=read(output[0],text,sizeof(text)); CHECK(n>=0);
+                if (n) CHECK(write(STDERR_FILENO,text,(size_t)n)==n);
+                else { CHECK(!epoll_ctl(ep,EPOLL_CTL_DEL,output[0],NULL)); pending&=~1U; }
+            } else {
+                CHECK(!epoll_ctl(ep,EPOLL_CTL_DEL,pidfd,NULL)); pending&=~2U;
+            }
+        }
+    }
+    int status; CHECK(waitpid(child,&status,0)==child);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status)==0);
+    close(ep); close(pidfd); close(output[0]);
+    puts("PASS monitored Unix address reuse");
+}
+static void trace_address_reuse(void) {
+    pid_t child=fork(); CHECK(child>=0);
+    if (!child) {
+        CHECK(!ptrace(PTRACE_TRACEME,0,NULL,NULL));
+        CHECK(!raise(SIGSTOP));
+        CHECK(signal(SIGPIPE,SIG_IGN)!=SIG_ERR);
+        CHECK(signal(SIGALRM,reuse_alarm)!=SIG_ERR);
+        alarm(20);
+        receive_address_reuse(0,0,0);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child,&status,__WALL)==child);
+    CHECK(WIFSTOPPED(status) && WSTOPSIG(status)==SIGSTOP);
+    CHECK(!ptrace(PTRACE_SETOPTIONS,child,NULL,
+        (void *)(uintptr_t)(PTRACE_O_TRACECLONE|PTRACE_O_TRACESYSGOOD|PTRACE_O_EXITKILL)));
+    CHECK(!ptrace(PTRACE_SYSCALL,child,NULL,NULL));
+    for (;;) {
+        pid_t tid=waitpid(-1,&status,__WALL);
+        CHECK(tid>0);
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            if (tid!=child) continue;
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status)==0);
+            break;
+        }
+        CHECK(WIFSTOPPED(status));
+        int signal=WSTOPSIG(status);
+        int deliver=signal==SIGALRM || signal==SIGPIPE ? signal : 0;
+        CHECK(signal==SIGTRAP || signal==(SIGTRAP|0x80) || signal==SIGSTOP || deliver);
+        CHECK(!ptrace(PTRACE_SYSCALL,tid,NULL,(void *)(uintptr_t)deliver));
+    }
+    puts("PASS traced Unix address reuse");
+}
+static void interrupt_address_reuse(void) {
+    int start[2],ready[2],go[2];
+    CHECK(!pipe2(start,O_CLOEXEC) && !pipe2(ready,O_CLOEXEC) && !pipe2(go,O_CLOEXEC));
+    pid_t child=fork(); CHECK(child>=0);
+    if (!child) {
+        close(start[1]); close(ready[0]); close(go[1]);
+        char byte;
+        CHECK(read(start[0],&byte,1)==1 && byte=='s');
+        reuse_ready_fd=ready[1]; reuse_go_fd=go[0];
+        CHECK(signal(SIGPIPE,SIG_IGN)!=SIG_ERR);
+        CHECK(signal(SIGALRM,reuse_alarm)!=SIG_ERR);
+        alarm(20);
+        receive_address_reuse(0,0,0);
+        _exit(0);
+    }
+    close(start[0]); close(ready[1]); close(go[0]);
+    CHECK(!ptrace(PTRACE_SEIZE,child,NULL,
+        (void *)(uintptr_t)(PTRACE_O_TRACECLONE|PTRACE_O_EXITKILL)));
+    CHECK(write(start[1],"s",1)==1);
+    int status;
+    CHECK(waitpid(child,&status,__WALL)==child);
+    CHECK(WIFSTOPPED(status) && (unsigned)status>>16==PTRACE_EVENT_CLONE);
+    unsigned long worker=0;
+    CHECK(!ptrace(PTRACE_GETEVENTMSG,child,NULL,&worker) && worker>0);
+    CHECK(!ptrace(PTRACE_CONT,child,NULL,NULL));
+    CHECK(waitpid((pid_t)worker,&status,__WALL)==(pid_t)worker);
+    CHECK(WIFSTOPPED(status));
+    CHECK(!ptrace(PTRACE_CONT,(pid_t)worker,NULL,NULL));
+    char byte;
+    CHECK(read(ready[0],&byte,1)==1 && byte=='r');
+    CHECK(!ptrace(PTRACE_INTERRUPT,child,NULL,NULL));
+    CHECK(waitpid(child,&status,__WALL)==child);
+    CHECK(WIFSTOPPED(status) && (unsigned)status>>16==PTRACE_EVENT_STOP);
+    CHECK(!ptrace(PTRACE_CONT,child,NULL,NULL));
+    CHECK(write(go[1],"g",1)==1);
+    for (;;) {
+        pid_t tid=waitpid(-1,&status,__WALL);
+        CHECK(tid>0);
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+            if (tid!=(pid_t)worker) {
+                CHECK(tid==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+                break;
+            }
+        } else {
+            CHECK(WIFSTOPPED(status));
+            CHECK(!ptrace(PTRACE_CONT,tid,NULL,(void *)(uintptr_t)
+                (WSTOPSIG(status)==SIGALRM ? SIGALRM : 0)));
+        }
+    }
+    close(start[1]); close(ready[0]); close(go[1]);
+    puts("PASS interrupted Unix address reuse");
 }
 static int check_name_size(int server,int client,socklen_t expected) {
     /* With overlapping outputs the last write wins. Compare the guest
@@ -268,11 +448,6 @@ static void listener_names(void) {
     }
 }
 static void socket_output(void) {
-    listener_names();
-    for (unsigned spelling=0;spelling<5;++spelling) {
-        receive_address_reuse(0,spelling);
-        receive_address_reuse(1,spelling);
-    }
     struct sockaddr_un address={.sun_family=AF_UNIX},peer_address;
     int n=snprintf(address.sun_path+1,sizeof(address.sun_path)-1,"shroot-output-%d",getpid());
     CHECK(n>0 && (size_t)n<sizeof(address.sun_path)-1);
@@ -322,7 +497,6 @@ static void socket_output(void) {
     puts("PASS Unix address output: truncation, error order, accepted and received queue consumption");
 }
 static void socket_paths(void) {
-    socket_output();
     CHECK(!mkdir("/tmp/socket-paths",0700));
     int dir=open("/tmp/socket-paths",O_PATH|O_DIRECTORY|O_CLOEXEC); CHECK(dir>=0);
     CHECK(!rename("/tmp/socket-paths","/tmp/socket-moved"));
@@ -1973,7 +2147,49 @@ int main(int argc,char **argv) {
     if (argc==3 && !strcmp(argv[1],"--io")) { io_contract((unsigned)atoi(argv[2])); return 0; }
     if (argc==2 && !strcmp(argv[1],"--nonunix-rights")) { alarm(20); nonunix_rights(); return 0; }
     if (argc==2 && !strcmp(argv[1],"--control-span")) { alarm(20); control_span(); return 0; }
-    if (argc==2 && !strcmp(argv[1],"--address-output")) { alarm(20); socket_output(); return 0; }
+    if (argc==3 && !strcmp(argv[1],"--address-output")) {
+        alarm(20);
+        if (!strcmp(argv[2],"basic")) socket_output();
+        else if (!strcmp(argv[2],"listeners")) {
+            listener_names();
+            puts("PASS Unix address listeners");
+        } else if (!strcmp(argv[2],"stress")) {
+            for (unsigned i=0;i<1000;++i) receive_address_reuse(0,0,0);
+            puts("PASS native Unix address reuse stress");
+        } else if (!strcmp(argv[2],"tsync")) {
+            CHECK(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+            receive_address_reuse(0,0,1);
+            puts("PASS Unix address reuse with TSYNC");
+        } else if (!strcmp(argv[2],"split-filter")) {
+            CHECK(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+            receive_address_reuse(0,0,2);
+            puts("PASS Unix address reuse with split filter");
+        } else if (!strcmp(argv[2],"monitored") || !strcmp(argv[2],"monitored-parent")) {
+            alarm(0);
+            monitor_address_reuse(argv[0],!strcmp(argv[2],"monitored-parent"));
+        } else if (!strcmp(argv[2],"traced")) {
+            alarm(30);
+            trace_address_reuse();
+        } else if (!strcmp(argv[2],"interrupted")) {
+            alarm(30);
+            interrupt_address_reuse();
+        } else CHECK(0);
+        return 0;
+    }
+    if (argc==5 && !strcmp(argv[1],"--address-output") && !strcmp(argv[2],"reuse")) {
+        char *end=NULL;
+        unsigned long spelling=strtoul(argv[3],&end,10);
+        CHECK(end!=argv[3] && !*end && spelling<5);
+        end=NULL;
+        unsigned long message=strtoul(argv[4],&end,10);
+        CHECK(end!=argv[4] && !*end && message<2);
+        /* Report the failing write if a peer disappears during this race. */
+        CHECK(signal(SIGPIPE,SIG_IGN)!=SIG_ERR);
+        CHECK(signal(SIGALRM,reuse_alarm)!=SIG_ERR);
+        receive_address_reuse((int)message,(unsigned)spelling,0);
+        printf("PASS Unix address reuse spelling=%lu message=%lu\n",spelling,message);
+        return 0;
+    }
     if (argc==4 && !strcmp(argv[1],"--boundary-fixture")) { boundary_fixture(argv[2],argv[3]); return 0; }
     if (argc==5 && !strcmp(argv[1],"--address-fixture")) { addressed_fixture(argv[2],argv[3],argv[4]); return 0; }
     if (argc==8 && !strcmp(argv[1],"--address-send")) {
@@ -2012,6 +2228,12 @@ int main(int argc,char **argv) {
         done(child); puts("PASS native peers across PID namespace with protected memory and prctl denied"); return 0;
     }
     CHECK(argc==1);
+    listener_names();
+    for (unsigned spelling=0;spelling<5;++spelling) {
+        receive_address_reuse(0,spelling,0);
+        receive_address_reuse(1,spelling,0);
+    }
+    socket_output();
     socket_paths();
     pid_t mounted=fork(); CHECK(mounted>=0);
     if (!mounted) { socket_mount_paths(argv[0]); _exit(0); }
