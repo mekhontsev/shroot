@@ -5,7 +5,7 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 
-from fixture_executor import FixtureExecutor
+from fixture_executor import FixtureExecutor, FixtureWatchdog
 from test_oci_services import Suite
 
 
@@ -74,10 +74,10 @@ def main():
     parser.add_argument('--entry', choices=('both', 'lazy', 'base'), default='both')
     parser.add_argument('--diagnostics', action='store_true')
     FixtureExecutor.add_argument(parser)
-    args = parser.parse_args()
+    args = FixtureWatchdog.parse(parser)
     selected = [item for item in cases(args.group) if not args.case or item[0] in args.case]
     assert selected, 'No selected policy cases'
-    suite = Suite(args.output, args.build, executor=args.executor)
+    suite = Suite(args.output, args.build, executor=args.executor, external_watchdog=args.external_watchdog)
     mount = '/tmp/md-policy-' + suite.report['id']
     try:
         if args.scratch:
@@ -110,7 +110,7 @@ def main():
                             *(['--diagnostics'] if args.diagnostics else []),
                             '--env', 'SHROOT_MACHINE_ENTRY=' + str(entry),
                             '--env', 'SHROOT_TEST_REPORT_ENTRY=1',
-                            '--bind-ro', binaries, mount, '--deadline-seconds', '60', '--',
+                            '--bind-ro', binaries, mount, *args.launch_deadline(60), '--',
                             mount + '/libshroot_guest_' + fixture + '.so', *options), timeout=75, quiet=True)
                         prefix = 'SHROOT_ENTRY_ADMISSION '
                         admissions = record['admissions'] = [

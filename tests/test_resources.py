@@ -10,7 +10,7 @@ import statistics
 import tempfile
 import uuid
 from kernel_profile import KernelProfile
-from fixture_executor import (FixtureExecutor, FixtureWatchdog, check_installed_comparison, fixture_records,
+from fixture_executor import (FixtureExecutor, FixtureWatchdog, bounded_shell, check_installed_comparison, fixture_records,
                               guest_command, probe_native_capability)
 from test_ipc_credentials_runtime import custody_cases
 
@@ -52,26 +52,27 @@ def main():
     result = {**executor.state, "root": root, "case": args.case, "checks": []}
     result['kernelProfile'] = profile.evidence
 
-    def launch_deadline(seconds):
-        # Only watchdogs belong here. Cancellation tests supply their own
-        # protocol deadline even when an outside observer owns the workload.
-        return () if args.external_watchdog else ("--deadline-seconds", str(seconds))
-
     def deadline(seconds):
-        return "".join(" " + word for word in launch_deadline(seconds))
+        return "".join(" " + word for word in args.launch_deadline(seconds))
 
     def native_capability(name):
         def observe(argv, quiet, timeout):
-            return executor.execute(shlex.join(argv), timeout)
+            return executor.execute(shlex.join(argv), args.wall_timeout(timeout))
         return probe_native_capability(observe, result, executable("resource_guest"), name)
 
     def check(name, command, contains=None, patterns=(), exit_code=0, absent_patterns=(), kernel=None, profile_log=None,
-              entry_mode=None, failures=None):
+              entry_mode=None, failures=None, watchdog=None):
+        timeout = args.wall_timeout(120)
+        if watchdog is not None:
+            limit = args.wall_timeout(watchdog)
+            command = bounded_shell(executor, command, limit, kill_after=5)
+            if executor.mode == "local":
+                timeout = limit
         command = (kernel or profile).shell(command)
         entry = {"name": name, "command": command, "passed": False}
         result["checks"].append(entry)
         try:
-            value = executor.execute(command, args.wall_timeout(120), capture='--diagnostics' in command)
+            value = executor.execute(command, timeout, capture='--diagnostics' in command)
         except Exception as error:
             entry["error"] = str(error)
             raise
@@ -91,7 +92,7 @@ def main():
             try:
                 output = value['output']
                 if profile_log:
-                    diagnostic = executor.execute(shlex.join(['head', '-c', '65536', profile_log]))
+                    diagnostic = executor.execute(shlex.join(['head', '-c', '65536', profile_log]), args.wall_timeout(120))
                     assert diagnostic['exitCode'] == 0, 'Cannot read redirected profile admission'
                     output += '\n' + diagnostic['output']
                     entry['profileLog'] = profile_log
@@ -293,7 +294,7 @@ def main():
             for entry, mode in enumerate(('base', 'lazy')):
                 runner = shlex.join([executable("run"), *selected.options,
                                     '--statistics', '--env', f'SHROOT_MACHINE_ENTRY={entry}',
-                                    '--user', '0:0', '--store', root + '/store', *launch_deadline(90),
+                                    '--user', '0:0', '--store', root + '/store', *args.launch_deadline(90),
                                     '--', '/bin/test']) + ' '
                 value = check(f'guest kernel contract {name} entry={entry}', runner + 'kernel-profile',
                               'PASS kernel profile guest:', kernel=selected, entry_mode=mode)
@@ -476,9 +477,9 @@ def main():
         # Keep high-volume syscall diagnostics outside the bounded command output;
         # otherwise successful termination can lose its required PASS marker.
         try:
-            check("guest buffered group exit", "timeout -k 5 105 " + guest_run + " --diagnostics --store " + root
+            check("guest buffered group exit", guest_run + " --diagnostics --store " + root
                   + f"/store{deadline(90)} -- /bin/test buffer-exit /tmp 2>" + root + "/buffer-exit.log",
-                  "PASS buffered group exit", profile_log=root + "/buffer-exit.log")
+                  "PASS buffered group exit", profile_log=root + "/buffer-exit.log", watchdog=105)
         finally:
             executor.download(root + "/buffer-exit.log",
                                args.build / "buffer-exit.log", overwrite=True)
@@ -501,11 +502,11 @@ def main():
                 # EVENT_WAIT: idle and continuously active trees must expire
                 # and reap all peers; the busy group ignores graceful TERM.
                 # Outer-timeout recovery has a different exit status.
-                value = check("guest terminal cleanup " + workload + suffix, "timeout -k 5 15 " + guest_run
+                value = check("guest terminal cleanup " + workload + suffix, guest_run
                               + " --store " + root
                               + "/store --deadline-seconds 2 -- /bin/test buffer-" + workload + suffix + " /tmp",
                               "READY buffered parked group",
-                              patterns=(r"guest-runtime: launch deadline expired",), exit_code=125,
+                              patterns=(r"guest-runtime: launch deadline expired",), exit_code=125, watchdog=15,
                               absent_patterns=(r"supervisor failure", r"cleanup deadline expired",
                                                r"lost retained memory executor"))
                 match = re.search(r"^TRACEES (\d+(?: \d+){8})$", value["output"], re.MULTILINE)
@@ -531,8 +532,8 @@ def main():
                                if guest else executable("resource_guest") + " mutation-signal " + root + "/native")
                     # EVENT_WAIT: the launch deadline bounds signal stress and cleanup.
                     check(f"mutation signals protected={protected} restart={restart} guest={guest}",
-                          "timeout -k 5 105 " + command + f" {protected} {restart}",
-                          "PASS mutation under signals:")
+                          command + f" {protected} {restart}",
+                          "PASS mutation under signals:", watchdog=105)
         for protected in range(2):
             for restart in (0, 1, 2, 3, 4, 6, 8, 14, 16, 18, 22):
                 for guest in (False, True):
@@ -541,8 +542,8 @@ def main():
                                if guest else executable("resource_guest") + " shared-memory " + root + "/native")
                     # EVENT_WAIT: fixed shared-memory stress, bounded by the launch deadline.
                     check(f"shared memory signals protected={protected} mode={restart} guest={guest}",
-                          "timeout -k 5 105 " + command + f" {protected} {restart}",
-                          "PASS shared memory under signals:")
+                          command + f" {protected} {restart}",
+                          "PASS shared memory under signals:", watchdog=105)
 
     def check_exec_custody():
         check("native processor controls", executable("resource_guest") + " processor-state",
@@ -686,7 +687,7 @@ def main():
             check("guest " + name + " " + mode, shlex.join([
                 *launcher, guest_run, "--user", "0:0", "--store", store, *binding,
                 "--env", f"SHROOT_MACHINE_ENTRY={enabled}", "--env", "SHROOT_TEST_REPORT_ENTRY=1",
-                *launch_deadline(60), "--", "/bin/test", *arguments]),
+                *args.launch_deadline(60), "--", "/bin/test", *arguments]),
                 marker, entry_mode=mode)
 
     def check_ancillary(origins_only=False):
@@ -702,7 +703,7 @@ def main():
             check_origin_guest()
             return
         run = [guest_run, "--store", root + "/ipc-store",
-               "--user", "0:0", *launch_deadline(90), "--", "/bin/test"]
+               "--user", "0:0", *args.launch_deadline(90), "--", "/bin/test"]
         if args.diagnostics:
             run.insert(1, "--diagnostics")
         if args.case == "ipc-custody":
@@ -937,12 +938,12 @@ def main():
                   + root + "/historical.tar.zst " + root + "/historical-restored")
             check("historical portable metadata", executable("test_schema") + " --check-history-backup "
                   + root + "/historical-restored", "PASS historical metadata and attributes survive portable backup")
-            check("native inode publication", "timeout -k 5 90 " + executable("test_publication")
+            check("native inode publication", executable("test_publication")
                   + " " + root + "/publication-unit",
-                  "PASS promoted body enters existing shared-source snapshots and COW")
-            check("native leaf ownership", "timeout -k 5 90 " + executable("test_native_leaf")
+                  "PASS promoted body enters existing shared-source snapshots and COW", watchdog=90)
+            check("native leaf ownership", executable("test_native_leaf")
                   + " " + root + "/native-leaf-unit",
-                  "PASS promotion and COW retain private host metadata")
+                  "PASS promotion and COW retain private host metadata", watchdog=90)
             check("native metadata backup", executable("image") + " backup "
                   + root + "/native-leaf-unit/store " + root + "/native-leaf.tar.zst")
             check("native metadata restore", executable("image") + " restore "
@@ -969,14 +970,14 @@ def main():
                       + root + "/durability-source " + store)
                 check("guest durability " + mode, shlex.join([guest_run, "--user", "0:0",
                       "--bind", root + "/durability-attached", "/attached", "--store", store,
-                      *launch_deadline(90), "--", "/bin/test", mode]), "PASS guest durability calls:")
+                      *args.launch_deadline(90), "--", "/bin/test", mode]), "PASS guest durability calls:")
             if args.case == "durability":
                 return
         if args.case in ("all", "control-event"):
-            check("remote FD filter admission", "timeout -k 5 40 " + executable("fd_filter_remote"),
-                  "PASS remote FD filter:")
-            check("control event ownership", "timeout -k 5 60 " + executable("control_event"),
-                  "PASS mixed native wakeups and coalesced generations")
+            check("remote FD filter admission", executable("fd_filter_remote"),
+                  "PASS remote FD filter:", watchdog=40)
+            check("control event ownership", executable("control_event"),
+                  "PASS mixed native wakeups and coalesced generations", watchdog=60)
         if args.case in ("all", "control-event", "wait-fast-paths"):
             check("wait fixture directories", "mkdir -p " + root + "/wait-source/bin")
             check("wait fixture image", "cp " + executable("wait_guest") + " " + root + "/wait-source/bin/waits")
@@ -1052,11 +1053,11 @@ def main():
                   + root + "/fair-source " + root + "/fair-store --preserve-ownership")
             for user in ("0:0", "1000:1000"):
                 for workload in ("", "descriptors", "birth", "birth-namespace", "helpers"):
-                    check("guest event fairness " + user + " " + workload, "timeout -k 5 25 " + guest_run
+                    check("guest event fairness " + user + " " + workload, guest_run
                           + " " + ("--diagnostics " if args.diagnostics else "")
                           + "--user " + user + " --store "
                           + root + f"/fair-store{deadline(20)} -- /bin/test " + workload,
-                          "PASS worker completions under continuous ptrace stops")
+                          "PASS worker completions under continuous ptrace stops", watchdog=25)
             if args.case == "event-fairness":
                 return
         if args.case == "private-memory":
@@ -1407,7 +1408,7 @@ def main():
               + " -- /bin/root-test attached", "PASS guest roots")
         if args.compare_installed:
             result["comparison"] = {}
-            candidates = {name: guest_command(binary, root + '/store', *launch_deadline(60))
+            candidates = {name: guest_command(binary, root + '/store', *args.launch_deadline(60))
                           for name, binary in (('installed', 'shroot'), ('candidate', guest_run))}
             for workload in ("metadata", "spawn"):
                 program = ['--', '/bin/test', workload, '/tmp']

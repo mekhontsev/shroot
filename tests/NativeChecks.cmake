@@ -4,6 +4,10 @@ if(CMAKE_CROSSCOMPILING AND NOT SHROOT_CROSS_TEST_MANIFEST)
     return()
 endif()
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
+option(SHROOT_TEST_EXTERNAL_WATCHDOG "Delegate fixture wall timeouts to an enclosing process-tree observer" OFF)
+if(SHROOT_TEST_EXTERNAL_WATCHDOG)
+    set(fixture_watchdog --external-watchdog)
+endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/list_unittests.py")
 add_test(NAME fixture_contracts COMMAND "${Python3_EXECUTABLE}" -m unittest discover
@@ -14,7 +18,7 @@ set(component_runner "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_component.py")
 find_program(SHROOT_HERD7 herd7)
 if(SHROOT_HERD7)
     add_test(NAME model_exchange_ordering COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_exchange_ordering.py" --herd "${SHROOT_HERD7}")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_exchange_ordering.py" ${fixture_watchdog} --herd "${SHROOT_HERD7}")
     set_tests_properties(model_exchange_ordering PROPERTIES LABELS model TIMEOUT 100)
 endif()
 add_custom_target(shroot-check-fixtures DEPENDS
@@ -31,14 +35,14 @@ function(shroot_component name target)
     math(EXPR outer_watchdog "${fixture_WATCHDOG} + 10")
     add_dependencies(shroot-check-fixtures ${target})
     add_test(NAME component_${name} COMMAND "${Python3_EXECUTABLE}" "${component_runner}"
-        --timeout ${fixture_WATCHDOG} -- $<TARGET_FILE:${target}> ${fixture_UNPARSED_ARGUMENTS})
+        ${fixture_watchdog} --timeout ${fixture_WATCHDOG} -- $<TARGET_FILE:${target}> ${fixture_UNPARSED_ARGUMENTS})
     set_tests_properties(component_${name} PROPERTIES LABELS component TIMEOUT ${outer_watchdog})
 endfunction()
 # Each command in these runners has its own watchdog. Explicitly disable the
 # CTest default so adding a command cannot consume another command's budget.
 function(shroot_command_suite name labels runner)
     add_test(NAME "${name}" COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${runner}.py" ${ARGN})
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${runner}.py" ${fixture_watchdog} ${ARGN})
     set_tests_properties("${name}" PROPERTIES LABELS "${labels}" TIMEOUT 0)
 endfunction()
 foreach(name socket_routes host_open process_limits task_status guardian pid_namespace mapping_reader
@@ -187,7 +191,7 @@ function(shroot_unittests name)
     string(REPLACE "\n" ";" cases "${cases}")
     foreach(case IN LISTS cases)
         add_test(NAME ${name}_${case} COMMAND "${Python3_EXECUTABLE}" "${source}"
-            "${CMAKE_CURRENT_BINARY_DIR}" "${case}" -v)
+            ${fixture_watchdog} "${CMAKE_CURRENT_BINARY_DIR}" "${case}" -v)
         set_tests_properties(${name}_${case} PROPERTIES LABELS integration TIMEOUT 180)
     endforeach()
 endfunction()
@@ -247,4 +251,11 @@ if(SHROOT_STATIC_RUNTIME AND SHROOT_SQLITE STREQUAL "bundled")
         shroot_command_suite(bundle_${case} integration bundle "${CMAKE_CURRENT_BINARY_DIR}"
             --case ${case} --cmake "${CMAKE_COMMAND}" --readelf "${CMAKE_READELF}")
     endforeach()
+endif()
+
+# CTest also has per-test limits, including for executables without a runner.
+# Leave the manifest and all protocol deadlines intact in observed runs.
+if(SHROOT_TEST_EXTERNAL_WATCHDOG)
+    get_property(registered_tests DIRECTORY PROPERTY TESTS)
+    set_tests_properties(${registered_tests} PROPERTIES TIMEOUT 0)
 endif()

@@ -37,6 +37,10 @@ class FixtureWatchdog:
         """Bounds for the harness only; protocol deadlines do not use this."""
         return None if self.external_watchdog else seconds
 
+    def launch_deadline(self, seconds):
+        """A launch watchdog, never a deadline under test (e.g. cancellation)."""
+        return () if self.external_watchdog else ('--deadline-seconds', str(seconds))
+
 
 def deadline_seconds(value):
     seconds = int(value)

@@ -631,7 +631,7 @@ class GuestFixtureTest(unittest.TestCase):
                     raise LaunchObserved
                 return dict(output='', exitCode=0)
 
-            executor = Mock(root='/fixture', state={}, evidence={}, execute=execute)
+            executor = Mock(mode='local', root='/fixture', state={}, evidence={}, execute=execute)
             with tempfile.TemporaryDirectory() as build:
                 argv = ['resources', build, '--case', case, '--executor', 'local']
                 if external:
@@ -645,8 +645,9 @@ class GuestFixtureTest(unittest.TestCase):
         for case in ('mount-capacity', 'launch-cancel'):
             normal, bound = launch(case, False)
             observed, timeout = launch(case, True)
-            self.assertEqual(bound, 120)
+            self.assertEqual(bound, 15 if case == 'launch-cancel' else 120)
             self.assertIsNone(timeout)
+            self.assertNotIn('timeout', observed)
             index = normal.index('--deadline-seconds')
             if case == 'launch-cancel':
                 self.assertEqual(normal[index + 1], '2')

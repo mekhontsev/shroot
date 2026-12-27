@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from fixture_executor import FixtureWatchdog
 
 
 MODELS = Path(__file__).with_name("litmus")
@@ -15,7 +16,7 @@ WEAKEN = {
 }
 
 
-def verify(command):
+def verify(command, timeout):
     with tempfile.TemporaryDirectory(prefix="shroot-herd-") as tmp:
         cases = {}
         for name in ("ExchangePark", "NativePark", "NativeClaimPark", "RetireParkLSE",
@@ -32,7 +33,7 @@ def verify(command):
                 weak.write_text(source.replace(header, "AArch64 " + weak.stem + "\n", 1)
                                 .replace(before, after, 1))
                 cases[weak] = "Sometimes"
-        result = subprocess.run([*command, *cases], capture_output=True, text=True, timeout=90)
+        result = subprocess.run([*command, *cases], capture_output=True, text=True, timeout=timeout)
         observed = re.findall(r"^Observation (\w+) (Never|Sometimes|Always) (\d+) (\d+)$",
                               result.stdout, re.MULTILINE)
         expected = [(path.stem, outcome) for path, outcome in cases.items()]
@@ -52,6 +53,6 @@ if __name__ == "__main__":
     frontend = parser.add_mutually_exclusive_group()
     frontend.add_argument("--herd", default="herd7", help="herdtools7 executable")
     frontend.add_argument("--jerd", type=Path, help="upstream jerd.js bundle (requires Node.js)")
-    args = parser.parse_args()
+    args = FixtureWatchdog.parse(parser)
     verify(["node", MODELS / "run_jerd.cjs", args.jerd] if args.jerd
-           else [args.herd, "-model", "aarch64.cat"])
+           else [args.herd, "-model", "aarch64.cat"], args.wall_timeout(90))

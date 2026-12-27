@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """A dependency reconfigure preserves outputs until its source or patch changes."""
+import argparse
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from fixture_executor import FixtureWatchdog, add_external_watchdog
 
 
 PATCH = '''diff --git a/src/value.c b/src/value.c
@@ -18,6 +21,8 @@ PATCH = '''diff --git a/src/value.c b/src/value.c
 
 
 class PatchedSource(unittest.TestCase):
+    watchdog = FixtureWatchdog()
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='shroot source ')
         self.addCleanup(temporary.cleanup)
@@ -31,7 +36,7 @@ class PatchedSource(unittest.TestCase):
         command = ['cmake', f'-Dupstream={self.upstream}', f'-Doutput={self.output}',
                    f'-Dpatch={self.patch}', f'-DGIT_EXECUTABLE={shutil.which("git")}',
                    '-P', str(Path(__file__).resolve().parents[1] / 'lwip/prepare.cmake')]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(command, capture_output=True, text=True, timeout=self.watchdog.wall_timeout(30))
         self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
 
     def test_unchanged_inputs_do_not_touch_generated_files(self):
@@ -67,4 +72,7 @@ class PatchedSource(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    unittest.main()
+    parser = argparse.ArgumentParser(add_help=False)
+    add_external_watchdog(parser)
+    _, rest = parser.parse_known_args(namespace=PatchedSource.watchdog)
+    unittest.main(argv=[sys.argv[0], *rest])

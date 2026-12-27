@@ -1,15 +1,17 @@
 """Read declarative os-release metadata without starting a guest."""
+import argparse
+from functools import partial
 import io
 import json
 from pathlib import Path
 import subprocess
-import sys
 import tarfile
 import tempfile
+from fixture_executor import FixtureWatchdog
 
-def inspect(cli, files, check_transport=False):
+def inspect(cli, files, check_transport=False, *, timeout=30):
     def query(*args):
-        return subprocess.check_output([cli, *args], timeout=30)
+        return subprocess.check_output([cli, *args], timeout=timeout)
 
     with tempfile.TemporaryDirectory(prefix="shroot-logo-") as tmp:
         archive, store = Path(tmp) / "root.tar", Path(tmp) / "image"
@@ -32,15 +34,19 @@ def inspect(cli, files, check_transport=False):
 
 
 if __name__ == "__main__":
-    cli = Path(sys.argv[1]).resolve() / "shroot"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path)
+    args = FixtureWatchdog.parse(parser)
+    read = partial(inspect, args.build.resolve() / "shroot", timeout=args.wall_timeout(30))
+
     vendor = b'PRETTY_NAME="Vendor OS"\nVERSION_ID=42\nLOGO=vendor-logo\n'
     assets = {"usr/lib/os-release": vendor}
     expected = {"prettyName": "Vendor OS", "versionId": "42", "logo": "vendor-logo"}
-    assert inspect(cli, assets, check_transport=True) == expected
-    assert inspect(cli, {**assets, "etc/os-release": "../usr/lib/os-release"}) == expected
+    assert read(assets, check_transport=True) == expected
+    assert read({**assets, "etc/os-release": "../usr/lib/os-release"}) == expected
     override = b'PRETTY_NAME="Work \\"OS\\""\nLOGO=/usr/share/icons/hicolor/48x48/places/vendor-logo.png\n'
-    assert inspect(cli, {**assets, "etc/os-release": override}) == {
+    assert read({**assets, "etc/os-release": override}) == {
         "prettyName": 'Work "OS"', "versionId": "", "logo": "/usr/share/icons/hicolor/48x48/places/vendor-logo.png"}
-    assert inspect(cli, {"etc/os-release": b"PRETTY_NAME='$(not-executed)'\nLOGO=unknown\n"})["prettyName"] == "$(not-executed)"
-    assert inspect(cli, {"etc/os-release": b"x"*17000, **assets}) == {"prettyName": "", "versionId": "", "logo": ""}
+    assert read({"etc/os-release": b"PRETTY_NAME='$(not-executed)'\nLOGO=unknown\n"})["prettyName"] == "$(not-executed)"
+    assert read({"etc/os-release": b"x"*17000, **assets}) == {"prettyName": "", "versionId": "", "logo": ""}
     print("PASS offline OS presentation: precedence, symlink, quoting, logo, missing and oversized data")
