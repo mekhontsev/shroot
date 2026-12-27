@@ -238,13 +238,20 @@ Alpine, `--depth 1` exercises level three; the default adds levels three and fou
 recursion, then `test_nested_runtime.py BUILD --case nested --depth N` checks the
 chosen additional levels. This is a test-plan choice, not a runtime depth limit.
 
-For deep qualification under an outer process-tree observer, the local component,
-resource, signal-checkpoint, nested, native-suite, library, registry, OCI image, client, relocated bundle
-and external-folder runners accept `--external-watchdog`. A bundle forwards
-it to its client test. This replaces command wall timeouts, not protocol deadlines or expected results. It does
-not pass a depth, option or environment variable to the program under test.
-The outer runner records elapsed time, checks progress across the owned process
-tree, and handles cancellation; lack of output alone is not evidence of a hang.
+For a full suite under an external process-tree observer, configure the test
+build with `-DSHROOT_TEST_EXTERNAL_WATCHDOG=ON` before staging it. This removes
+CTest wall limits and supplies `--external-watchdog` to the local fixture
+runners. Passing the flag to a single runner does not disable a parent CTest
+timeout. The observer owns cancellation and records elapsed time. See the
+[offline VM](../kernel-compatibility.md#arm64-kernel-vm-checks) for `--idle-timeout` and the independent
+VM deadline. Use `--ctest '.*'` instead of a raw CTest guest command for
+automatic continuation after a stall. Its host watchdog bounds each CTest
+case, restarting the budget at each verbose `RUN` or `PASS` progress line in
+a composite case. Silence on the console alone is not evidence of a hang.
+
+The switch does not change protocol deadlines, expected results or the guest
+environment. It is cached by CMake; restore `-DSHROOT_TEST_EXTERNAL_WATCHDOG=OFF`
+(the default) before using the build without an observer.
 
 In ordinary runs, bound each command independently. Register runners that
 already do this with `shroot_command_suite`: CTest must not charge later

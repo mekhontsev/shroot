@@ -599,6 +599,28 @@ The VM brings up loopback but has no external NIC. Use `--memory-mib` for
 larger boot archives. `--timeout` is the external watchdog, not a guest assertion.
 On expiry the report remains failed and retains the observed admissions and
 watchdog duration; the serial log shows which workload actually started.
+For an isolated suite using [external observation](tests/README.md), add
+`--idle-timeout 300` with a longer `--timeout`. VM init samples userspace
+processes and their CPU clocks outside the runtimes. An unchanged sample
+over the interval fails the workload even if kernel messages are printing.
+Choose an interval longer than legitimate idle waits. CPU activity alone
+cannot distinguish a busy loop from useful work; the independent VM deadline
+still bounds that case. No sampling is done without `--idle-timeout`.
+
+For serial CTest qualification of a staged build, replace `--guest-args ...`
+with `--ctest '.*'` (or a test name regex) and supply `--idle-timeout`. The
+rootfs must contain the same source and build trees at the same absolute
+paths, their dependencies and `/usr/bin/ctest`. Host CTest selects non-benchmark
+tests. Ordinary failures advance inside the guest. On inactivity, init logs
+thread wait states and powers off the VM. If a boot ends during a known test,
+the driver records that test as interrupted and boots a clean VM for the
+unstarted names. Ambiguous serial records or a boot without progress stop
+the run. Each boot retains its report and log; `suite.json` distinguishes
+results from pending tests. Interruptions always fail qualification.
+The host also bounds each started case independently (`--case-timeout`, default
+600 seconds), so a busy loop cannot hold the whole suite until the VM deadline.
+An expired case is interrupted, not retried or treated as a passing skip.
+
 The default accelerator is TCG. Use `--accel kvm` on ARM64 Linux with access
 to `/dev/kvm` or `--accel hvf` on Apple silicon. Both run the same ARM64
 Linux kernel and Linux-built fixtures with the host CPU model. The runner

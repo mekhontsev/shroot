@@ -2,11 +2,13 @@
 #include <arpa/inet.h>
 #include <asm/hwcap.h>
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
 #include <linux/rtnetlink.h>
 #include <net/if.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,6 +142,90 @@ static void run_argv(void) {
     execv(args[0],args);
 }
 
+static void report_threads(int proc,pid_t pid) {
+    char path[48];
+    snprintf(path,sizeof(path),"%d/task",pid);
+    int fd=openat(proc,path,O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+    if (fd<0) return;
+    DIR *tasks=fdopendir(fd);
+    if (!tasks) { close(fd); return; }
+    struct dirent *entry;
+    while ((entry=readdir(tasks))) {
+        pid_t tid=atoi(entry->d_name);
+        if (!tid) continue;
+        fprintf(stderr,"VM stall pid=%d tid=%d",pid,tid);
+        const char *fields[]={"comm","wchan","syscall"};
+        for (unsigned i=0;i<sizeof(fields)/sizeof(*fields);++i) {
+            snprintf(path,sizeof(path),"%d/%s",tid,fields[i]);
+            int file=openat(fd,path,O_RDONLY|O_CLOEXEC);
+            if (file<0) continue;
+            char value[256];
+            ssize_t size=read(file,value,sizeof(value)-1);
+            close(file);
+            if (size<=0) continue;
+            value[size]=0;
+            value[strcspn(value,"\n")]=0;
+            fprintf(stderr," %s=%s",fields[i],value);
+        }
+        fputc('\n',stderr);
+    }
+    closedir(tasks);
+}
+
+/* This init has exactly one userspace workload. Its descendants can create
+ * sessions and even nested runtimes. Sample their clocks outside all of them;
+ * neither console silence nor unrelated kernel work indicates progress. */
+struct activity { unsigned long long pids, cpu_ns; };
+static struct activity sample_activity(int diagnose) {
+    struct activity a={0};
+    DIR *proc=opendir("/proc"); assert(proc);
+    for (;;) {
+        errno=0;
+        struct dirent *entry=readdir(proc);
+        if (!entry) { assert(!errno); break; }
+        pid_t pid=atoi(entry->d_name);
+        if (pid<=1) continue;
+        /* A workload launched by init can still have pgrp 0. Kernel
+         * threads, unlike userspace tasks, have no executable. */
+        char path[32], first;
+        snprintf(path,sizeof(path),"%d/exe",pid);
+        if (readlinkat(dirfd(proc),path,&first,1)<0) {
+            assert(errno==ENOENT || errno==ESRCH);
+            continue;
+        }
+        if (diagnose) report_threads(dirfd(proc),pid);
+        clockid_t clock;
+        struct timespec cpu;
+        int error=clock_getcpuclockid(pid,&clock);
+        if (!error && clock_gettime(clock,&cpu)) error=errno;
+        if (error) { assert(error==ESRCH || error==EINVAL); continue; }
+        a.pids+=pid;
+        a.cpu_ns+=cpu.tv_sec*1000000000ULL+cpu.tv_nsec;
+    }
+    closedir(proc);
+    return a;
+}
+static int wait_until_exit_or_stall(pid_t child,long seconds) {
+    struct pollfd p={.fd=(int)syscall(SYS_pidfd_open,child,0),.events=POLLIN};
+    assert(p.fd>=0 && seconds>0);
+    struct activity previous=sample_activity(0);
+    for (;;) {
+        /* EVENT_WAIT: child exit or a full interval to compare tree activity. */
+        int r=ppoll(&p,1,&(struct timespec){.tv_sec=seconds},NULL);
+        if (r<0 && errno==EINTR) continue;
+        assert(r>=0);
+        if (r) { close(p.fd); return 1; }
+        struct activity now=sample_activity(0);
+        if (now.pids==previous.pids && now.cpu_ns==previous.cpu_ns) {
+            close(p.fd);
+            fprintf(stderr,"VM fixture stalled: no process-tree activity for %ld s\n",seconds);
+            sample_activity(1);
+            return 0;
+        }
+        previous=now;
+    }
+}
+
 /* Minimal init for the isolated QEMU test environment. */
 int main(void) {
     if (getpid() != 1 || getuid() != 0) return 2;
@@ -170,6 +256,12 @@ int main(void) {
     const char *disk=strstr(command," shroot.store_disk=");
     if (disk) mount_store_disk((unsigned)strtoul(disk+sizeof(" shroot.store_disk=")-1,NULL,10));
     assert(!chown("/work", 1000, 1000));
+    const char *idle=strstr(command," shroot.idle_timeout=");
+    long interval=idle ? strtol(idle+sizeof(" shroot.idle_timeout=")-1,NULL,10) : 0;
+    if (idle) {
+        assert(interval>0);
+        printf("VM process-tree watchdog: idle interval %ld s\n",interval);
+    }
     pid_t child = fork(); assert(child >= 0);
     if (!child) {
         const char *nofile=strstr(command," shroot.nofile=");
@@ -200,8 +292,9 @@ int main(void) {
     }
     int status = -1;
     /* EVENT_WAIT: exact contract child exit; host VM deadline bounds a hang. */
-    pid_t result;
-    do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+    pid_t result=-1;
+    if (!idle || wait_until_exit_or_stall(child,interval))
+        do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
     int ok = result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
     if (disk || !ok) report_store_space("after fixture");
     printf("%s kernel contract in VM status=%d\n", ok ? "PASS" : "FAIL", status);

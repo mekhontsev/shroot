@@ -11,6 +11,7 @@ import tempfile
 import time
 import uuid
 from image_fixture_io import copy_hashed, file_sha256 as sha256
+from vm_ctest import run_suite, run_vm_case_watchdog
 
 
 def contract_archive(work, init, fixture, argv=None):
@@ -79,17 +80,24 @@ def write_archive(root, archive, init, binaries, argv, host_initramfs=(), report
     return archive
 
 
-def run_vm(command, serial, timeout, report, store):
+def run_vm(command, serial, timeout, report, store, case_timeout=None):
     marker = 'SHROOT_ENTRY_ADMISSION '
     expired = None
-    with serial.open('wb') as log:
+    if case_timeout is not None:
         try:
-            # EVENT_WAIT: wait for this VM to power off; run kills and reaps it on timeout.
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log,
-                                    stderr=subprocess.STDOUT, timeout=timeout)
+            status = run_vm_case_watchdog(command, serial, timeout, case_timeout, report)
         except subprocess.TimeoutExpired as error:
             expired = error
-            report['watchdogSeconds'] = timeout
+    else:
+        with serial.open('wb') as log:
+            try:
+                # EVENT_WAIT: wait for this VM to power off; run kills and reaps it on timeout.
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=log,
+                                        stderr=subprocess.STDOUT, timeout=timeout)
+                status = result.returncode
+            except subprocess.TimeoutExpired as error:
+                expired = error
+                report['watchdogSeconds'] = timeout
     output = serial.read_text(errors='replace')
     print(output, end='', flush=True)
     if store:
@@ -109,7 +117,7 @@ def run_vm(command, serial, timeout, report, store):
         raise expired
     if report.get('invalidAdmissionRecords'):
         raise RuntimeError(f'Incomplete or malformed VM admission record; see {serial}')
-    return result.returncode, output
+    return status, output
 
 
 ACCELERATORS = {
@@ -138,6 +146,12 @@ def parse_options(argv):
     parser.add_argument('--host-initramfs', type=Path, action='append', default=[],
                         help='Trusted uncompressed newc host archive; repeat in extraction order')
     parser.add_argument('--timeout', type=int, default=180, help='External VM watchdog in seconds')
+    parser.add_argument('--idle-timeout', type=int,
+                        help='Fail the isolated VM after a sample interval without process-tree activity')
+    parser.add_argument('--ctest', metavar='REGEX',
+                        help='Run matching non-benchmark tests serially; continue after a stalled VM')
+    parser.add_argument('--case-timeout', type=int, default=600,
+                        help='Host watchdog per CTest case or verbose RUN/PASS progress (default: 600 s)')
     parser.add_argument('--memory-mib', type=int, help='VM RAM: default 1024 MiB for rootfs import, 512 otherwise')
     parser.add_argument('--nofile', type=int, help='Set the test user soft and hard FD limits before dropping privileges')
     parser.add_argument('--local-peer', action='store_true',
@@ -174,6 +188,12 @@ def parse_options(argv):
         args = parser.parse_args(argv)
     if args.cpu is not None and (not args.cpu or args.accel != 'tcg'):
         parser.error('--cpu requires a nonempty TCG CPU model')
+    if args.idle_timeout is not None and not 0 < args.idle_timeout < args.timeout:
+        parser.error('--idle-timeout must be positive and shorter than --timeout')
+    if args.ctest is not None and (not args.runtime_rootfs or not args.idle_timeout or args.guest_args is not None):
+        parser.error('--ctest requires --runtime-rootfs and --idle-timeout, without --guest-args')
+    if args.case_timeout <= 0:
+        parser.error('--case-timeout must be positive')
     return parser, args
 
 
@@ -183,7 +203,7 @@ def main():
     store = runtime and not args.direct
     if args.memory_mib is None:
         args.memory_mib = 1024 if args.runtime_rootfs else 512
-    if args.runtime_rootfs and not (args.guest_args and args.guest_args[0].startswith('/')):
+    if args.runtime_rootfs and args.ctest is None and not (args.guest_args and args.guest_args[0].startswith('/')):
         parser.error('--runtime-rootfs requires an absolute guest command in --guest-args')
     if args.host_initramfs and not (args.runtime_rootfs or args.fixture):
         parser.error('--host-initramfs requires --runtime-rootfs or --fixture')
@@ -214,6 +234,16 @@ def main():
         parser.error('the launcher command boundary is supplied by the runner')
     work = (args.build / ('kernel-vm-' + uuid.uuid4().hex)).resolve()
     work.mkdir(parents=True)
+    if args.ctest is not None:
+        run_suite(args.build.resolve(), args.ctest, work,
+                  lambda path, command: boot_vm(args, path, command))
+    else:
+        boot_vm(args, work, args.guest_args)
+
+
+def boot_vm(args, work, guest_args):
+    runtime = args.runtime_guest or args.runtime_rootfs
+    store = runtime and not args.direct
     report = {'passed': False, 'kernelOracleOnly': args.fixture is not None}
     try:
         init = args.build / 'libshroot_guest_vm_init.so'
@@ -248,10 +278,10 @@ def main():
                                 '--env', f'SHROOT_MACHINE_ENTRY={int(args.outer == "lazy")}',
                                 '--bind-create', '/runtime', '/runtime', '--bind-create', source, target,
                                 '--', *argv]
-                command = args.guest_args if args.runtime_rootfs else ['/contract', *(args.guest_args or [])]
+                command = guest_args if args.runtime_rootfs else ['/contract', *(guest_args or [])]
                 report['runtimeArgv'] = [*argv, *command]
         else:
-            report['fixtureArgv'] = ['/contract', *(args.guest_args if args.guest_args is not None else ['/work'])]
+            report['fixtureArgv'] = ['/contract', *(guest_args if guest_args is not None else ['/work'])]
             binaries = {'contract': args.fixture}
         if args.store_module:
             report['storeModules'] = []
@@ -271,6 +301,9 @@ def main():
         report.update({'kernelSha256': sha256(args.kernel), 'initSha256': staged['init']})
         boot = ('console=ttyAMA0 rdinit=/init panic=-1 shroot.kernel_fixture=1 random.trust_cpu=on'
                 f' shroot.epoch={int(time.time())}')
+        if args.idle_timeout is not None:
+            boot += f' shroot.idle_timeout={args.idle_timeout}'
+            report['idleTimeoutSeconds'] = args.idle_timeout
         if args.nofile is not None:
             boot += f' shroot.nofile={args.nofile}'
         if args.local_peer:
@@ -285,7 +318,7 @@ def main():
         if args.cpu is not None:
             cpu = args.cpu
         disk_args = []
-        if disk_requested:
+        if args.store_disk_mib is not None or args.store_snapshot is not None:
             if args.store_snapshot:
                 disk = args.store_snapshot.resolve()
                 report['scratchDisk'] = {'snapshotSha256': sha256(disk), 'sizeBytes': disk.stat().st_size}
@@ -308,11 +341,16 @@ def main():
                    '-kernel', str(args.kernel.resolve()), '-initrd', str(archive),
                    *disk_args, '-append', boot]
         report['command'] = command
-        status, output = run_vm(command, work / 'serial.log', args.timeout, report, store)
+        status, output = run_vm(command, work / 'serial.log', args.timeout, report, store,
+                                case_timeout=args.case_timeout if args.ctest is not None else None)
         results = [line for line in output.splitlines(keepends=True)
                    if line.startswith(('PASS kernel contract in VM ', 'FAIL kernel contract in VM '))]
         if status or results != ['PASS kernel contract in VM status=0\n']:
             raise RuntimeError(f'VM contract failed (QEMU exit {status}); see {work}/serial.log')
+        if args.idle_timeout is not None:
+            marker = f'VM process-tree watchdog: idle interval {args.idle_timeout} s'
+            if marker not in output.splitlines():
+                raise RuntimeError('VM init did not confirm the requested process-tree watchdog')
         if store:
             expected = ([args.outer] if args.outer else []) + ['base' if args.base else 'lazy']
             actual = [record['admittedMode'] for record in report['admissions']]
