@@ -94,11 +94,12 @@ wake sources. Typed metadata is captured under the descriptor-table turn, which
 is released before blocking. After the first writer, the original FIFO descriptor
 itself supplies native poll readiness; ignored data does not cause virtual-wake
 spinning. Mixed epoll preserves level, edge and one-shot subscriptions.
-The poll selector is admitted only in processes acquiring an initial-reader
-description; other processes retain their ordinary syscall path. Variable-size
-poll vectors borrow contiguous capacity from the existing shared request mapping.
-No extra guest FD or per-request mmap is needed; exhausted mapping capacity is
-an explicit allocation error.
+The initial-reader description participates in the shared readiness policy.
+Native-only waits can stay direct. A mixed poll stages the vector through the
+shared request mapping. Before blocking, it releases the transport slot and
+keeps kernel operands on the adapter stack for up to 256 entries or in a
+leased private mapping for larger vectors. Collection reacquires a slot;
+preparing storage does not restart the timeout.
 
 ## Limits
 
@@ -119,7 +120,7 @@ guest launches is not a supported pin-lifetime contract.
 
 `test_service_runtime.c` exercises permissions, nonblocking open errors, data
 readiness, EOF, blocking peer rendezvous, O_RDWR, hardlinks, rename, unlink/reopen
-and name reuse under actual shell UID 2000. It also covers 300-entry poll vectors,
+and name reuse under the selected executor. It also covers 300-entry poll vectors,
 select, LT/ET/oneshot epoll, ignored interests, temporary signal masks/EINTR and
 mixed native signalfd. `test_fifo_runtime.py` exchanges data between independent
 launches, repeats after both owners exit, and transfers a reader between protected

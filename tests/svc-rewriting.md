@@ -165,7 +165,7 @@ at each covered entry stage, with context, altstack, restart and filter checks.
 The stock Go stress combines file IO, UDP, concurrent child exec/reaping, GC,
 preemption and CPU profiling, with and without an application seccomp filter.
 
-`test_cooperative_runtime.py --machine-entry` runs the existing complete entry
+`test_cooperative_runtime.py BUILD --machine-entry` runs the complete entry
 contract. `test_svc_patch.py` and `test_svc_libc.py`
 run the stock assembly/Go/libc fixtures directly, without the laboratory tracer.
 `test_cooperative_libc.py` compares stock-libc workloads under native, optional
@@ -376,8 +376,9 @@ not evidence that lazy entry ran. Run just these controls with
 
 Arbitrary self-modifying code, externally writable aliases, simultaneous
 debugger ownership and SVE/SME/MTE/PAC/BTI are not certified by these tests.
-Frame, guard and code-pool alignment covers 4/16/64 KiB pages; actual device
-execution coverage is 4 KiB, not proof of a complete 64 KiB host launch.
+Frame, guard and code-pool alignment covers 4/16/64 KiB pages. The
+[qualified hosts](README.md#qualified-hosts) include 4 and 16 KiB systems;
+neither establishes a complete 64 KiB host launch.
 Site and pool metadata grow on publication and are independently copied on fork.
 Allocation failure or an address space with no reachable free gap retains Base.
 A new pool cannot be added under an IP-sensitive guest filter whose existing

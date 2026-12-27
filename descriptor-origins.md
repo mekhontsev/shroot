@@ -12,7 +12,9 @@ File-table annotations and the publication boundary between kernel descriptors a
 ## Descriptor And Cwd Annotations
 
 `fd_origins` is a sparse metadata table keyed by guest FD number. It retains
-anchors and descriptor flags, never readable/writable descriptions or offsets.
+anchors and descriptor flags, not a second data stream or a copy of the
+kernel offset. [Path origins](mount-views.md#path-origins) describes when
+an anchor pins the open directory description itself.
 The owner follows CLONE_FILES independently of both CLONE_FS and mount-view
 ownership. A fork without CLONE_FILES copies annotations; shared owners see one
 table. Registry and in-flight request pins keep it alive without counting as
@@ -352,10 +354,12 @@ describes the separate allocation checks and remaining restrictions.
 
 A zero-initialized caller-owned record is queued or immediately ready, then
 explicitly started. Completion follows the exact kernel result and its metadata
-publication, and signals the newly ready successor's retained eventfd token.
-No successor pointer crosses event-loop ownership. The token duplicates the
-nonblocking eventfd once per event loop, not per request; loop shutdown or FD
-reuse cannot redirect a later wake. A saturated eventfd already has a wake pending.
+publication, and signals the newly ready successor's retained wake token.
+No successor pointer crosses event-loop ownership. Once per loop, not per
+request, the token duplicates its nonblocking eventfd or both ends of the
+filesystem worker's wake pipe. Loop shutdown or FD reuse cannot redirect a
+later wake or leave a pipe writer without a reader. A saturated channel
+already has a wake pending.
 Cancelling a queued or ready record removes it; cancelling a running record
 only records intent. It continues to own its turn until the kernel operation
 is confirmed complete. Cancellation or a timeout does not prove that a descriptor

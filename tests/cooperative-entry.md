@@ -80,7 +80,7 @@ command above. Its options include:
 - `--rounds N --scale N --workloads ...` for workload families.
 - `--reference-build BUILD --reference-kernel` for interleaved candidate and
   reference runtimes, both with lazy entry and explicit Base.
-- `--proot-prefix PREFIX` for the same-shell-UID PRoot control.
+- `--proot-prefix PREFIX` for the same-UID Termux PRoot control.
 - `--sandbox` for actual argument-dependent kernel filters around timed calls.
 - `--directory-mode logical|imported` for distinct directory representations.
 - `--condition TEXT` for charging or concurrent activity.

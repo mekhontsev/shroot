@@ -13,6 +13,11 @@ admitted policy snapshot; Base does not register fresh filtered callers.
 - [Call Contract](#call-contract)
 - [Stop Ownership](#stop-ownership)
 - [Execution Ownership](#execution-ownership)
+  - [Native Memory Effects](#native-memory-effects)
+  - [Shared Dispatch](#shared-dispatch)
+  - [Native FD Plans](#native-fd-plans)
+  - [Wait And Wake Protocol](#wait-and-wake-protocol)
+  - [Bounded Resource Reuse](#bounded-resource-reuse)
 - [Sandboxes And Debuggers](#sandboxes-and-debuggers)
 - [Machine-Code Frontend](#machine-code-frontend)
 - [Verification And Performance](#verification-and-performance)
@@ -52,8 +57,7 @@ their publication replaces or clears the hint. Revocation clears it as well:
 internal adapters may remain live after lazy identity publication stops.
 Shared address spaces query the
 kernel on every entry; generic API callers retain their own identity check.
-Neither a cached guest PID nor thread-local libc layout is used. These changes
-do not enlarge worker bursts or spin budgets.
+Neither a cached guest PID nor thread-local libc layout is used.
 
 The private frame pool reserves its address space at image entry, but protects
 each stack's 64 KiB guard on first use, under that slot's exclusive ownership.
@@ -566,7 +570,7 @@ interrupted owner until signal delivery distinguishes a handler from an ignored
 signal. None of these checks adds work to an uninterrupted native data syscall.
 
 A resident epoll wait in a shared file table duplicates its native queue in the
-caller under the existing table turn. The exact journal receipt publishes an
+caller under the existing table turn. The exact journal receipt publishes a
 temporary loan before that turn is released. An uninterrupted wait needs no
 export to the supervisor. If another task displaces that loan, preserve the
 queue from the loan itself under the mutator's turn. The application number
@@ -993,7 +997,14 @@ uncertain, provisional, channel and typed-wrapper slots are not native authority
 regular IO additionally requires a known regular-file kind. A dup3 destination
 must also have an unambiguous selector observation.
 
-Close and duplication start at the task owner unless the resident caller saw the
+For a shared table, a successful duplicate can offer one local close of
+the exact unannotated, unmarked result slot. A competing table operation
+withdraws an unused offer or waits for the claimed close's completion.
+Only a contested completion needs a separate receipt. This grants neither
+a general shared-table view nor permission to close a replacement.
+
+When local execution is unavailable, close and duplication start at the
+task owner unless the resident caller saw the
 filesystem worker issue the source FD or holds its native lease. Tagged words
 of recent worker-issued slots only select the destination. Inherited FDs, reuse, or a
 different range of numbers need no synchronization of hints: both owners validate
@@ -1347,8 +1358,8 @@ inherit the successful drain or timeout of the previous fence.
 Only a successful check of the revoked entries establishes that they are idle.
 Cancelling the last waiter or failing to read the slots establishes nothing.
 Rearming entry invalidates the result even if the old fence is still releasing peers.
-Already admitted operations complete before kernel
-filter installation. Revocation disables discovery immediately and retains
+The fence drains unfinished admission and publication, not already admitted
+waits with retained completion owners. Revocation disables discovery immediately and retains
 unfinished admission/code writes if a task's stop is lost to exit or exec.
 Another stopped member of that address space completes retirement before
 debugger exposure or filter admission; an incomplete write is not a drained
@@ -1500,8 +1511,9 @@ The first eligible observation publishes the entry independently of the
 invocation's fast-path eligibility. TASK routes, invalid arguments and tracked
 or shared memory are not publication exclusions. The entry selects a direct
 handler or the existing Base owner for each call using its number, arguments,
-policy and current resource ownership. Original-stack operations and native IO
-retain the Caller route. Code admission still requires a private executable
+policy and current resource ownership. Original-stack operations return to
+the caller's kernel continuation; eligible native IO can use the journal.
+Code admission still requires a private executable
 source and a reachable resident gate; publication alone is not acceleration.
 
 The stock musl/glibc fixtures exercise cancellation, signal abandonment,
@@ -1512,9 +1524,10 @@ documents publication, signal semantics and verification boundaries.
 
 ## Verification And Performance
 
-`test_cooperative_runtime.py BUILD` runs buffer/execution-window contracts, the
+`python3 tests/test_cooperative_runtime.py BUILD` runs buffer/execution-window contracts, the
 filesystem dispatcher and a protocol guest through the actual bootstrap and
-supervisor with the selected App or Shell fixture executor. The guest checks pointer/partial-write faults,
+supervisor. The default executor is local. The Android test adapter also
+supports app and shell execution. The guest checks pointer/partial-write faults,
 native FD operations, signals and reentry, fork/exec, thread/slot churn,
 dumpability, credentials, mounts/chroot, private PID namespaces, debugger fallback
 and actual TSYNC denials. It checks kernel continuations including argument- and
@@ -1601,10 +1614,11 @@ to `cooperativeCompleted`; that total is not an SVC-free syscall count.
 completions. `MD_EXECUTION` reports task entries, retired calls, explicit kernel
 promotions and journaled native actions. `MD_CHECKPOINT`, `MD_BUFFER` and
 `MD_PTRACE` distinguish the remaining kernel-control costs. `MD_ENTRY_SYSCALL`
-breaks task entries down by original syscall number, separately from Base's
-`MD_SYSCALL` interceptions; their sum equals `MD_EXECUTION taskEntries`.
-Use
-`benchmark_readiness.py --statistics` for separate instrumented runs; ordinary
+breaks task entries down by original syscall number. Sum its `calls` values
+to compare with `MD_EXECUTION taskEntries`; do not add the separate
+`MD_SYSCALL` trace and notification counts.
+Use `python3 tests/benchmark_readiness.py --build BUILD --store STORE --statistics`
+for separate instrumented runs; ordinary
 paired timing runs must omit that option.
 Current device qualification and its scope are recorded in the
 [task-channel acceptance](tests/svc-rewriting.md#common-entry-acceptance).
@@ -1660,6 +1674,7 @@ The stock-libc runner measures real guest pointers, task identity, lifecycle
 and completion ownership. See the
 [measurement workflow](tests/cooperative-entry.md).
 
-No storage-format change, runtime dependency, ART integration or kernel newer
-than 5.4 is required. Extending SVC-free execution to more syscall families and
-delivering additional policy actions in userspace remain separate work.
+Resident SVC entry requires AArch64 atomics (`HWCAP_ATOMICS`), a host page
+size no larger than the 64 KiB guard and a reachable code pool. If preparation
+fails, the runtime retains Base. Entry selection does not change the storage
+format or require a modified libc.

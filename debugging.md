@@ -27,7 +27,7 @@ inspection, continuation and detach check the existing owner, not new-attach
 permission. Memory peek/poke retains its independent permission check and
 native kernel access ceiling.
 
-Exec admission always selects the distribution's original `PT_INTERP`.
+Debugging a distribution program does not replace its original `PT_INTERP`.
 Stock `libthread_db` matches libc's private thread layout and realtime signal
 handling. Debugger ownership suspends lazy SVC entry in the inferior; other
 untraced processes retain their normal admission. This is shared by all
@@ -324,7 +324,8 @@ than waiting indefinitely for an exit that still needs ptrace continuation.
 
 This is a bounded nested-debugging implementation, not complete ptrace emulation.
 Attach cannot cross supervised launches or target Android processes.
-Pidfd-based virtual waits and __WNOTHREAD wait selection are not implemented.
+Pidfd selection and `__WNOTHREAD` are not implemented for virtual trace
+events. This does not prevent the kernel from applying them to real children.
 SYSEMU_SINGLESTEP still needs implementation. Seccomp-PC mutation coverage includes skipping the instruction
 after SVC, independently and together with argument changes, not arbitrary
 debugger control-flow rewrites.
@@ -334,12 +335,12 @@ relinquishes its physical tracing ownership.
 
 ## Regression Coverage
 
-The development fixture runs stock Ubuntu GDB 15.1 with breakpoints, source
+The development fixture runs stock GDB with breakpoints, source
 stepping, locals, backtraces, a thread breakpoint, signal delivery, fork detachment,
 child exec and normal exit. Reading symbols alone is not a passing debugger test.
 Raw-instruction stepping and unsupported-request coverage remain separate work.
 
-`test_thread_identity_runtime.py --debuggers` checks recursive pthread mutexes,
+`test_thread_identity_runtime.py BUILD STORE --debuggers` checks recursive pthread mutexes,
 shared-memory clone TID publication and child clearing under stock strace and
 GDB in a PID namespace, including nondumpable callers. It requires both fixture
 completion and normal debugger exit.
@@ -357,7 +358,7 @@ function output and Callgrind instruction counts.
 The `shared-files-debugger` case stops two `CLONE_FILES` children, then opens
 virtual proc and inotify descriptors in their debugger. It requires unchanged
 registers, siginfo and masks, no extra wait events, successful detach and normal
-child exits. The same fixture also passes natively under Android's shell identity.
+child exits. Run the native control under the same identity.
 The `task_quiesce` and `fd_filter_remote` fixtures cover the underlying borrowed-stop
 restoration, protected targets, restart boundaries and rejected seccomp operations.
 The `syscall-exec` case requires paired entry/exit stops with the exec event
@@ -383,8 +384,9 @@ The perf capability check opens a task-clock event and requires a positive
 counter; a kernel permission denial is recorded as unavailable, not a successful
 profile or a runtime workaround.
 
-`test_kernel_contract.py` runs one static binary directly under shell and inside
-Shroot on the same kernel. It compares waitid WNOWAIT, invalid waits, late TRACEME
+`test_kernel_contract.py` runs one static binary directly and inside Shroot
+under the same [executor](tests/README.md#fixture-transports). It compares
+waitid WNOWAIT, invalid waits, late TRACEME
 while the parent or another parent thread is in a native wait, ptrace
 option errors, syscall-info sizing and signal suppression/replacement,
 wait4/waitid signal interruption and SA_RESTART with SIGCHLD masked, plus
@@ -409,18 +411,15 @@ must not fire; a fixture timeout is not accepted as successful reaping.
 
 ## Tool Compatibility
 
-On the tested NX809J/API 36 kernel 6.12, Shroot under UID 2000 passes these
-workflows with Ubuntu GDB 15.1, LLDB 18.1.3, strace 6.8 and Valgrind 3.22.
-Debian GDB 16.3 also completes sibling attach, all-thread backtraces and detach
-for Blender with a rendered viewport and after a forced X11 client disconnect.
-The gdbserver workflow uses an explicitly selected Debian 16.3 binary. Ubuntu's
-gdbserver 15.1 hits the same ARM64 SVE register assertion in both Shroot and PRoot;
-the corresponding [upstream fix](https://gnu.googlesource.com/binutils-gdb/+/1137625d46f3840dd7cb7f8519ec9dcba0acd53e)
-is in 16.3. The runtime does not mask CPU features to accommodate that tool bug.
+Ubuntu's gdbserver 15.1 can hit an ARM64 SVE register assertion independently
+of Shroot. Use a binary with the
+[upstream fix](https://gnu.googlesource.com/binutils-gdb/+/1137625d46f3840dd7cb7f8519ec9dcba0acd53e),
+such as Debian's gdbserver 16.3. Pass `--gdbserver-binary PATH` to
+`test_debugger_runtime.py` to test it without replacing the installed package.
+The runtime does not mask CPU features to accommodate the tool.
 
-Termux PRoot 5.1.107.92 passes basic attach, debugger-owner exit, ordinary GDB,
-LLDB, gdbserver 16.3, strace, gprof and Callgrind on the same device. Its tested
-seize/interrupt, syscall-information, mixed-wait, EXITKILL, non-leader inferior-exec
-and GDB sibling-attach workflows fail or time out. The task-clock perf event is
-available to shell/Shroot but denied to Termux/PRoot. These observations cover
-the recorded tool versions and scenarios, not every debugger or kernel.
+For an interactive multithreaded target, attach GDB to Blender from a
+sibling process, obtain all-thread backtraces and detach. Check both a live
+viewport and a forced X11 disconnect. Compare under the same host UID and
+policy: a denied task-clock event measures host permissions, not debugger
+compatibility.

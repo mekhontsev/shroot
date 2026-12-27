@@ -5,7 +5,10 @@
 UTS, IPC, PID/proc, logical filesystems, terminals and cgroups. These userspace contracts do not grant host kernel namespace authority.
 
 - [UTS And IPC Ownership](#uts-and-ipc-ownership)
+- [Poll And Epoll](#poll-and-epoll)
+- [SysV IPC And User Namespaces](#sysv-ipc-and-user-namespaces)
 - [PID and Proc Views](#pid-and-proc-views)
+- [USB Device Provider](#usb-device-provider)
 - [Logical Filesystems](#logical-filesystems)
 - [Limited Mqueue Mounts](#limited-mqueue-mounts)
 - [Private Terminal Views](#private-terminal-views)
@@ -38,6 +41,8 @@ and subscriber retirement use one source lock; pending generations coalesce
 without per-event allocation. Sysctl placements and unopened provider prototypes
 have no carrier FD. Concurrent captures of one open publish a single sealed
 carrier, while independent opens retain different carrier identities.
+
+### Poll And Epoll
 
 `control_epoll` is a typed open-description authority and virtual-interest
 collector used by selected guest queues. Existing file tables, duplication, copied/shared tables and queued
@@ -127,6 +132,8 @@ limit, falling back to native proc limits when cross-task prlimit is denied;
 the limit is not cached and application prlimit calls retain their own filter.
 The [FIFO contract](fifos.md) covers initial hangup suppression and transfer.
 
+### SysV IPC And User Namespaces
+
 `ipc_namespace` independently owns lazy SysV semaphore/message and shared-memory
 authorities. The initial namespace is store-scoped across launches; NEWIPC has a
 fresh identity with separate keys and object lookup. Namespace destruction
@@ -138,7 +145,8 @@ Shared-memory mappings retain the authority that admitted them, independently of
 the task's current IPC namespace. Unshare does not detach those mappings. Fork,
 partial unmap, shmdt and address-space retirement account against each mapping's
 original authority. Fork and exit batch database updates per authority, not per
-mapping. No mapping copy or extra data path is introduced.
+mapping. No mapping copy or extra data path is introduced. See
+[shared memory](shared-memory.md#system-v) for attachment and locking semantics.
 
 Namespace candidates are prepared before clone/unshare executes. A confirmed
 kernel birth/exit event publishes them; failure retires only the candidates.
@@ -760,7 +768,7 @@ them through the common topology stream transaction. Private changes do not
 propagate upstream; unbindable mounts reject bind cloning. Namespace copies
 retain or downgrade relationships according to user-namespace authority.
 Local mountinfo resolves live masters through family membership. Foreign graph
-snapshots still need complete master retirement after the last peer disappears.
+snapshots can retain a stale master after the last peer disappears.
 Bind dispatch ignores unrelated mount flags rather than interpreting them as a
 second propagation/remount operation; bind policy derives from the source.
 New filesystem mounts and legacy remounts discard `MS_REC` at the syscall boundary; recursive
@@ -799,7 +807,7 @@ permission independently of FD closure or later remount. Mprotect cannot restore
 that permission. An earlier mapping from an executable mount keeps its original
 rights, matching the kernel's per-VMA policy rather than a retroactive remount.
 
-The address-space owner records only noexec intervals. Split/replacement, unmap,
+The noexec policy tracks only restricted intervals. Split/replacement, unmap,
 remap and fork share its existing resource turn; successful kernel results
 publish preallocated metadata. Failed calls preserve the old intervals. Ordinary
 read/write and non-replacing anonymous mmap remain native, with no policy record.

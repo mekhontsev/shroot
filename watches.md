@@ -39,7 +39,7 @@ Without observers, mutations append no event rows. The last reader's closure
 retires its instance; process death releases presence through kernel FD lifetime.
 No persisted subscriber counter, heartbeat or timer cleans up stale owners.
 Storage admission and version handling belong to the shared
-[schema owner](inode-store.md#storage-evolution), not the watch subsystem.
+[schema owner](inode-store.md#storage-compatibility), not the watch subsystem.
 
 Native inotify on the database WAL wakes the worker; it reads only committed journal
 rows after acquiring store admission. Store-root commit markers carry journal
@@ -283,7 +283,9 @@ See [fixture commands](tests/filesystem-workflows.md#production-watch-checks).
 - Native data events identify an object, not the logical dentry used to open it.
   Directory projection reports its currently linked aliases, including multiple
   hardlink names. Delayed IO around rename/unlink is not exact Linux dentry history.
-  Namespace-driven ctime/parent-mtime updates remain incomplete.
+  Guest creation, removal and rename update the parent directory's mtime
+  even without watchers. Not all namespace changes reproduce POSIX ctime;
+  see [storage transactions](inode-store.md#transactions).
 - Publication markers identify private operations, not individual file
   descriptions. They suppress matched internal OPEN/CLOSE pairs but cannot
   reconstruct independent events already coalesced by kernel inotify.

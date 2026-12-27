@@ -446,7 +446,7 @@ See [namespace providers](namespace-providers.md) and
 
 ## Application Integration
 
-Graphics, audio, gamepads, files and command access are explicit host connections.
+Graphics, audio, gamepads, USB devices, files and command access are explicit host connections.
 The integrating application owns authorization, presentation and protocol
 registration. Shroot receives socket routes, attached files or directories, environment
 values and optional opaque lifetime descriptors. It does not acquire a desktop,
@@ -457,6 +457,10 @@ admission endpoint. Android authenticates the executor and transfers the connect
 FD to the protocol server; protocol bytes and SCM_RIGHTS then travel directly,
 without a stream proxy. X11 still requires its cookie, and independent Wayland
 clients open independent connections. See [shared memory](shared-memory.md).
+
+The optional [USB provider](namespace-providers.md#usb-device-provider)
+publishes the host's selected devices and supplies a native descriptor on open.
+The host owns permission prompts; transfers use the kernel, not the provider.
 
 An explicit `--socket-host-path` route connects to the host pathname directly.
 In an attached directory the namespace walker instead selects the socket

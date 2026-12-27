@@ -8,6 +8,12 @@ publication and operations requiring a stopped task retain their native control
 paths. Neither entry mode changes the executor's real UID or SELinux policy.
 
 - [Execution And State](#execution-and-state)
+  - [Native IO And Selectors](#native-io-and-selectors)
+  - [Stop Ownership And Shared Buffers](#stop-ownership-and-shared-buffers)
+  - [Filesystem Requests](#filesystem-requests)
+  - [FD Result Publication](#fd-result-publication)
+  - [Broker Admission And Cancellation](#broker-admission-and-cancellation)
+  - [Statistics And Raw Gates](#statistics-and-raw-gates)
 - [Guest Kernel Interfaces](#guest-kernel-interfaces)
 - [Protected Metadata](#protected-metadata)
 - [Image Admission And Logical Credentials](#image-admission-and-logical-credentials)
@@ -125,7 +131,8 @@ RELEASE requires a separate checkpoint when the lease was supplied at entry.
 Before task-affine admission, a signal-delivery stop retires an unexecuted
 notification if it wins the race with the requested ptrace interruption.
 Blocking calls retain kernel EINTR and SA_RESTART semantics. For nonblocking
-metadata (`fstat`, `newfstatat`, `readlinkat`), a notification wait must not add
+metadata (`MD_FS_METADATA_CALLS` in [the syscall catalogue](src/syscall_catalog.h)),
+a notification wait must not add
 spurious EINTR to the underlying operation. A signal can cancel that wait even
 before NOTIF_RECV. The cold recovery path checks the stopped instruction,
 reenters the original SVC under the existing signal shield, and observes its
@@ -211,8 +218,8 @@ unfinished job pending and never joins its blocking syscall. Atomic completion
 publication precedes retirement; cancellation interrupts the operation before
 joining. Both paths retain buffers and received-FD custody until the worker exits.
 
-Data IO, common memory operations, futexes, clocks and signals pass directly to
-the kernel. `MD_DOMAIN_KERNEL_CALLS` and `MD_DOMAIN_KERNEL_ARGUMENTS` describe
+Unselected data IO, memory operations, futexes, clocks and signals pass directly
+to the kernel. `MD_DOMAIN_KERNEL_CALLS` and `MD_DOMAIN_KERNEL_ARGUMENTS` describe
 additional calls requiring no adaptation or observation in any guest domain.
 The domain checker and seccomp filter consume these same definitions. Argument
 predicates compare the full 64-bit value; other commands retain the dispatcher.
@@ -436,7 +443,13 @@ queue needs an O_NONBLOCK query. Vector validation, logical signal priority,
 partial reads and blocking waits retain the same signal-operation owner.
 Deferred events retain their captured accounting across debugger attachment
 changes; replay neither queries it again nor inherits another event's values.
-For more than four members, kernel collection checks one round-robin TID on two
+While robust cleanup guards an exit, the collector checks that task with
+`waitid(WNOWAIT)` and collects other members individually. The final status
+must not become visible to the real parent before cleanup. A separate check
+finds newborn stops before registration.
+
+Outside guarded cleanup, for more than four members, directed collection
+checks one round-robin TID on two
 of every three discovery passes, then prefers fresh SIGCHLD hints and up to four
 recently stopped TIDs (including alternating caller/helper checkpoints). These
 queries share a budget of 64, or the population above 64 members, capped at 1024.
@@ -583,8 +596,8 @@ and receives with heap-backed temporary storage retain their output/cleanup cont
 
 ### Filesystem Requests
 
-All guest filesystem operations, including opens/reopens and root changes, use this
-transport before admission when their inputs can be captured. The task-local
+Task-local filesystem requests, including opens/reopens and root changes, use
+this transport when their inputs can be captured. The task-local
 path leases, submits and releases a slot through the shared control channel when
 available. Operations needing stopped kernel context retain signal-neutral
 checkpoints and the same completion owner. No temporary guest FD, socket, mmap
@@ -845,8 +858,9 @@ its shared kernel position. Enumeration retains a separate delivery contract.
 
 ### Broker Admission And Cancellation
 
-`namespace_broker.c` handles ordinary openat/fsopen/newfstatat/fstat/readlinkat/getdents64 notifications in the
-namespace worker, alongside adapter RPC. The worker alone owns SQLite and the
+`namespace_broker.c` handles `openat`, `fsopen`, `getdents64` and the
+`MD_FS_METADATA_CALLS` notifications in the namespace worker, alongside
+shared-buffer requests and native host RPC. The worker alone owns SQLite and the
 sealed-image catalogue; `fs_engine.c` also dispatches shared-buffer requests. Eligible notifications
 copy paths page by page, retain exact-task descriptors and validate notification
 IDs before execution and result publication. The optional kernel synchronous-wakeup
@@ -884,7 +898,7 @@ task phase, notification IDs, raw/normalized call sites, numeric arguments and
 retained result ownership. It does not read pointed-to guest data, enable syscall
 tracing or wait for the worker lock. These diagnostics are available without
 `--diagnostics`; ordinary successful calls do not emit them.
-Directory reads use the engine's deferred-position contract. Their existing
+Direct notification directory reads use the engine's deferred-position contract. Their existing
 file-table/OFD turn spans output copying, notification reply and cursor commit.
 An invalid notification, rejected kernel reply or failed/partial copy cannot
 consume records; only a successful accepted reply advances the retained OFD.
@@ -1125,7 +1139,8 @@ executable identity, including for FUSE-backed programs. An anonymous sealed
 carrier must not replace the path used by the loader for `$ORIGIN`; the retained
 image is not reopened by pathname.
 
-`--admit-elf /absolute/guest/path` can explicitly select one ordinary ELF for a
+The low-level namespace runner's `--admit-elf /absolute/guest/path` option
+can explicitly select one ordinary ELF for a
 launch-local sealed snapshot and logical set-ID metadata. The filesystem service
 owns the catalogue: path lookup, object reopening, hardlinks and FD metadata agree
 on that admitted object. Reads use immutable bytes and independent open
@@ -1196,9 +1211,9 @@ Neither chroot mechanism creates a mount namespace. Guest `CLONE_NEWNS` separate
 copies the worker-owned mount view and FS context before publication; it does
 not create a host kernel namespace or change the selected Android identity.
 
-Stock Debian Chromium passes three fresh-profile headless JavaScript/DOM runs
-and PNG production with its normal helper and no sandbox-disabling flags. Tests
-observe installed application filters and require process completion. This is
+The [Chromium fixture](tests/browser/README.md) checks fresh-profile headless
+JavaScript/DOM execution and PNG production with the normal helper and no
+sandbox-disabling flags. It checks installed filters and process completion. This is
 application execution, not security equivalence to a native Linux sandbox.
 Interpreter/library admission, mapped-code protection, complete descriptor/root
 confinement and domain-authenticated filesystem authorization are not established.

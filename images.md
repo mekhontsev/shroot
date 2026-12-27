@@ -52,7 +52,7 @@ environment returns its fixed path without pre-opening SQLite, so it does not
 block launch-time preparation or the control of an older running launch.
 Formats before 17 and
 unknown future revisions are rejected without deletion. See
-[storage evolution](inode-store.md#storage-evolution).
+[storage compatibility](inode-store.md#storage-compatibility).
 
 Named environments use catalog record format 2: `id` is the stable environment
 UUID and `store` is an independent UUID key under `instances/`. Existing format-1
@@ -61,7 +61,7 @@ New installs and restores allocate independent keys. Both are resource identitie
 not native storage revisions. Catalog publication uses the existing synced
 temporary-file/atomic-rename protocol; an error after publication does not
 authorize deleting the committed store. Older managers reject format 2 instead
-of silently selecting a different path. No working-store switch is exposed yet.
+of silently selecting a different path.
 
 Launch options end at the first positional argument or an explicit `--`.
 `run` combines Entrypoint and Cmd; supplied arguments replace Cmd. Use
@@ -96,9 +96,10 @@ a prepared private IPv4/IPv6 network or guest-managed routed topology. The
 default is host. Run, exec and login share this profile without changing host
 interfaces. See [network options](networking.md#command-line).
 
-An instance is a normal guest store. Existing shell, PTY and graphical recipes
-can use it through `--store`, including their explicit graphics routes and
-sealed-helper admission. Closing a launch does not delete its store or volumes;
+An instance is a normal guest store. Pass its path to `shroot run`,
+`shroot exec` or `shroot login`. Shell, PTY and graphical launches can supply
+their own attachments and [socket routes](library.md#connect-to-a-host-unix-socket).
+Closing a launch does not delete its store or volumes;
 cancellation uses the existing process-tree guardian. Image configuration does
 not create a second launch supervisor or a global current distribution.
 
@@ -121,10 +122,11 @@ layer; batching that directory flush does not make a partial layer visible.
 
 `image_oci.c` selects descriptors, `image_json.c` uses the existing SQLite JSON
 parser, `image_io.c` verifies SHA-256 and bounded archive streams, and
-`image_layer.c` applies names through the inode API. Libarchive, zlib, Zstandard, liblzma
-and the SHA-256-only Mbed TLS component link only into the offline image tool,
-not the supervisor or syscall adapter. Sources and licenses are pinned in
-`image-dependencies.cmake` and included in installed bundles' license notices.
+`image_layer.c` applies names through the inode API. The image worker owns
+the [archive codecs](image-dependencies.cmake) and [HTTP/TLS stack](cmake/ImageHttp.cmake).
+The worker, supervisor and filesystem service also link a separate
+[SHA-256/HMAC subset](digest-dependencies.cmake). This does not bring archive
+decoding or HTTPS into the supervisor or the guest syscall adapter.
 
 Descriptor sizes/digests and uncompressed diff_ids are checked before applying
 each layer. Private input snapshots prevent a verified source blob being replaced
@@ -213,8 +215,10 @@ An object has a stable logical device/inode and a separate current native
 backing. Names and hardlinks refer to the logical object. A sealed image supplies
 immutable regular-file backings through source directory FDs; snapshots copy
 namespace metadata and directory/symlink objects, not regular file bodies.
-Native hardlinks are not required. Source paths and device/inode pairs are
-validated when an instance owner opens them.
+Native hardlinks are not required. At admission, the
+[storage owner](inode-store.md#storage-compatibility) validates the source
+directories and binds persistent volume labels to live devices. A changed
+host device number alone does not invalidate a store after reboot.
 
 `--layers DIRECTORY` selects an existing shared layer pool. `image_pool.c` stores
 regular-file bodies by verified uncompressed layer digest and archive-entry ordinal.
@@ -431,11 +435,12 @@ have relinquished their references; capacity exhaustion is explicit.
 Native host hardlinks require the host's permission;
 the inode store's logical hardlink emulation does not apply to host volumes.
 Guest mount operations, logical OverlayFS and the supported proc/devpts/sysfs,
-mqueue and cgroup providers compose into this same namespace-owned view.
+mqueue, cgroup and [FUSE](fuse.md) providers compose into this same
+namespace-owned view. Use [external FUSE trees](fuse.md#external-trees)
+for files served by a host process instead of a bound directory.
 They do not grant native Android mount authority or filesystem confinement.
 Shared mount propagation uses the common peer/slave topology. Foreign graph
 views still need complete master retirement after the last peer disappears.
-FUSE remains unsupported.
 
 ## Checks
 
@@ -445,20 +450,6 @@ public API/CLI independently of an APK. They cover names, dependency cleanup,
 locking, redirect credentials, TLS validation, digest failures, cancellation,
 execution and backup/restore using disposable local inputs.
 
-The optional [MagicDesk CLI fixture](https://github.com/mekhontsev/magicdesk/blob/develop/tests/shroot/test_environment_cli.py) exercises the installed APK's
-named CLI through actual UID 2000: public Alpine/Debian pulls, independent stores,
-run/exec/login, writable/readonly directory attachments, portable backup/restore
-and dependency-aware prune followed by execution of the independent restore.
-A real guest HTTP request retains an active store while removal and backup must
-return EBUSY; both become available after that process exits.
-This integration workflow needs no Termux execution or Desktop session.
-
-`test_environment_workflows.py` extends this to account login, fresh APT/APK
-GUI package installation, independent concurrent operations, helper-owned file
-exchange, X11/Wayland editing and clipboard, and relaunch after backup, deletion
-and restoration. It uses the installed APK and ordinary Start recipes under
-actual UID 2000; its virtual display has no Desktop session or HOME lease.
-
 `test_oci.py` covers codecs, metadata, whiteouts, links, malformed inputs,
 digest failures, concurrent shared-layer publication, independent equal files,
 repeated-layer aliases, unreachable-source cleanup and self-contained backup.
@@ -466,11 +457,10 @@ repeated-layer aliases, unreachable-source cleanup and self-contained backup.
 hardlink aliases, retained FDs, mmap and file watches. `test_mounts.c` checks
 cross-boundary resolution, readonly retained FDs, cursor publication, nested
 topology, parent IDs, covered descriptors and roots inside native attachments.
-`test_oci_runtime.py` imports real Alpine and Debian OCI layouts and runs both
-through the production guest runtime under actual UID 2000, without Desktop.
-It reimports into the same layer pool, checks independent modifications and
-launches restored userspace without lower dependencies. Reports retain image
-digests, command output and the selected device/build.
+For Android packaging, see the [installed CLI and graphical workflows](tests/README.md#named-environment-workflows)
+and the [OCI integration fixture](https://github.com/mekhontsev/magicdesk/blob/develop/tests/shroot/test_oci_runtime.py).
+The latter checks repeated imports into a shared layer pool, independent
+modifications and startup after restoring without the original layers.
 
 Mount identity comes from one launch-local filesystem view: inode root, guest SHM,
 native attachments and exposed native mounts share statx and proc mount tables.
@@ -485,8 +475,8 @@ writing its result to stdout; a slow reader cannot hold a filesystem transaction
 `test_service_runtime.c` checks descriptor reopening and path identity, native
 O_DIRECT, capability/securebits transitions, file capabilities, POSIX ACLs,
 initial stack boundaries, protected copies, application seccomp precedence and
-the [shared-memory contract](shared-memory.md). Passing a suite
-with staged native helpers does not establish APK packaging; `--build` records
-that distinction and verifies uploaded binary hashes in its report.
+the [shared-memory contract](shared-memory.md). Run
+`python tests/test_service_runtime.py BUILD --layout LOCAL_LAYOUT` to create
+two disposable stores. Testing staged helpers does not verify APK packaging.
 
 The image format contract is [OCI image-spec](https://github.com/opencontainers/image-spec).

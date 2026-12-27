@@ -85,7 +85,7 @@ Use `shroot login --help` for launch options, or see the
 [Termux:X11 example](library.md#use-termuxx11) to connect a graphical application.
 
 If you might need to downgrade Shroot, back up your environments **before**
-upgrading. Opening an environment can [update its metadata](inode-store.md#storage-evolution)
+upgrading. Opening an environment can [update its metadata](inode-store.md#storage-compatibility)
 to a revision older engines cannot read.
 
 With the environment stopped, back it up and restore it under a new name:
@@ -231,33 +231,35 @@ syscall implementations. To select Base explicitly for a launch, pass
 See [cooperative entry](cooperative-entry.md) for admission,
 signals, sandbox filters and performance controls.
 
-For workload timings rather than syscall counts, see the
-[Alpine comparison with PRoot and native chroot](tests/performance.md).
+See [how to compare builds](tests/performance.md) and
+[compare against PRoot and native chroot](tests/performance.md#alpine-on-android).
 
 ## Recursive Execution
 
-On Android, an ordinary Termux UID runs Alpine in Shroot. Alpine builds Shroot
-with musl and uses it to launch Debian. The full native functional suite runs
-from Debian: its glibc build starts a third guest for debugger and signal tests,
-and a fourth for fork/exec/wait tests in all four Base/lazy SVC combinations of
-the two innermost runtimes.
-
-Each level has its own supervisor and store. No nesting mode or extra host
-privileges are needed. Deep test runs use longer time limits; see
+Shroot can run inside another Shroot environment. For example, start Alpine
+in Termux, build Shroot there against musl, then use that build to run Debian.
+Debian can in turn run the glibc build of Shroot. Each level has its own
+supervisor and store, with no nesting mode or extra host privileges. See
 [recursive test coverage](tests/README.md#nested-runtime).
 
 ## Storage And Integration
 
 The host launches Shroot; Shroot's ELF loader loads guest programs from the
-environment store. SQLite holds guest names, inode identities, permissions
-and layer relationships; native files hold their data. Shared image
-layers and copy-on-write environments do not depend on host hardlink or mount
-privileges. Installed stores retain their identity across runtime updates.
+environment store. Private files, directories and symlinks can stay in native
+subtrees. A [sparse SQLite catalogue](inode-store.md#ownership) tracks roots,
+aliases, shared objects and metadata the host cannot represent directly.
+Shared image layers and copy-on-write environments do not require host
+hardlink or mount privileges. Installed stores retain their identity across
+runtime updates.
 
 `libshroot` manages installation, import, launch, cancellation, backup and cleanup.
 Guest execution runs out of process: the library does not install signal
 handlers or a syscall adapter into its host. Runtime thread topology stays
 internal, and each launch retains its chosen identity and environment.
+
+To [connect to a host Unix socket](library.md#connect-to-a-host-unix-socket),
+route one guest address to the service or attach a directory when clients
+need to discover sockets. An exact route does not expose the directory.
 
 An optional [USB provider](namespace-providers.md#usb-device-provider) lets
 unmodified `libusb` applications discover and open devices shared by the host.

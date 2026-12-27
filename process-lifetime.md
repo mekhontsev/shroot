@@ -9,8 +9,9 @@ independent of Android terminal windows, graphical hosts and Desktop sessions.
 `namespace_run.c` creates a guest guardian. The native supervisor starts its
 namespace worker after forking the guest, before acknowledging guest readiness.
 The worker opens its store, image catalogue and RPC endpoint on its own thread.
-An eventfd publishes readiness or an exact startup error; the 30-second limit
-is a failure bound, not a delay. No SQLite connection is inherited by the guest.
+An eventfd publishes readiness or an exact startup error. A completed
+[preparation stage](filesystem-service.md#ownership) renews the 30-second
+stall deadline. No SQLite connection is inherited by the guest.
 
 After fork the supervisor owns the attach socket before allocating the first
 task record. Until it acknowledges readiness, the child cannot enter the
@@ -152,10 +153,12 @@ shutdown has its own bounded join and process-failure path.
 
 ## Robust Mutex Ownership
 
-User and logical PID namespaces use managed `set_robust_list`/`get_robust_list`:
+Android app-UID launches and tasks in logical PID namespaces use managed
+`set_robust_list`/`get_robust_list`:
 the owner TID in a guest mutex need not match the native TID, and Android may
-deny native registration. Shell outside a logical PID namespace keeps the native
-kernel path. Original guest seccomp admission and process-inspection checks
+deny native registration. Other tasks, including ordinary Linux and Android
+Shell launches in the native PID view, keep the kernel path.
+Original guest seccomp admission and process-inspection checks
 still apply. Ordinary futex waits and wakes are not intercepted for this feature;
 priority inheritance is a separate unsupported contract in logical PID views.
 
@@ -294,14 +297,14 @@ context and returns the terminal event to its owner, not to stale registers. Ado
 transfers reaping to the next real parent or the supervisor. This does not add
 ordinary read/write interception, periodic scans or synthetic child notices.
 
-`test_thread_identity_runtime.py --case robust` tests eleven cases both directly
+`test_thread_identity_runtime.py BUILD STORE --case robust` tests eleven cases both directly
 and in a logical PID namespace with stock glibc/musl. `--native-control` compares
 the same static fixture outside Shroot. On the qualified 6.12.23 device, native
 nonleader exec does not publish owner death for the tested process-shared mutex;
 the native Shell path retains this limitation, while managed cleanup passes.
 The `robust-futex` component suite additionally covers private-child birth,
 reaping, blocked wait/signalfd readers, coalesced/directed notifications,
-SA_NOCLDWAIT and cleanup faults. Current receipts are in
+SA_NOCLDWAIT and cleanup faults. See
 [host execution](tests/host-execution.md#robust-mutex-qualification).
 `supervisor-state` covers pre-commit barrier release for pending broker work,
 resumption of stopped providers, exact event replay and exclusion of an already
@@ -310,8 +313,9 @@ while a competing descriptor-table owner remains held.
 
 ## Verification And Limits
 
-`test_lifecycle.c` builds an Android/Bionic driver and a Debian/glibc guest fixture.
-The driver observes the executor independently under UID 2000. SCM_RIGHTS passes
+`test_device.py` runs the host driver and guest fixture from `test_lifecycle.c`
+under the selected [Android executor](tests/README.md#fixture-transports).
+The driver observes the guest from outside its namespace. SCM_RIGHTS passes
 pidfds for exact exit checks; socket and child-stop handshakes establish checkpoints
 without sleeps. Tests cover double-fork/setsid descendants using the namespace
 after root exit, root exit/signal status, concurrent launches, rapid orphaning,
@@ -322,18 +326,14 @@ budget and repeated bootstrap admission failures. An outer subreaper verifies
 that neither leaves descendants. Missing guest-only kernel operations must not
 become supervisor or shared-shell failures.
 
-Coverage is NX809J / API 36 / Linux 6.12.23 under actual UID 2000. Other kernels,
-Android releases and SELinux policies need verification. This is not cgroup
-containment: hostile guests, killing the guardian itself, uninterruptible kernel IO,
+Process supervision is not cgroup containment. Hostile guests, killing the
+guardian itself, uninterruptible kernel IO,
 resource exhaustion and deliberate ancestry escape are not guaranteed to clean up.
 Failures never trigger broad UID/process-group kills or privilege escalation.
-Terminal ownership remains in the shared PTY service. Detaching its Android
-window does not cancel a launch; explicitly closing its PTY does.
-
-The installed CLI was exercised in the shared terminal on an ordinary virtual
-display: guest tty identity, interactive job control, Ctrl+Z, foreground resume,
-Ctrl+C, detached-window execution and return to the Android shell after guest
-exit. These checks do not establish arbitrary shells' job-control compatibility.
+The terminal host owns the PTY. Detaching a window while retaining its PTY
+must not cancel a launch. Check terminal integration separately: verify the
+guest TTY, suspend a job with Ctrl+Z, resume it with `fg`, interrupt it with
+Ctrl+C and exit to the host shell.
 
 References: [subreapers](https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html),
 [pidfd-aware waits](https://man7.org/linux/man-pages/man2/waitpid.2.html),

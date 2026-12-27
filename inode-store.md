@@ -1,12 +1,13 @@
 # Inode Store
 
 The inode store is the runtime's hierarchical namespace model, **not a kernel
-filesystem or mount namespace**. It represents shared-inode links under the
-shell SELinux hard-link restriction without copying data, claiming host links,
-changing identity or special-casing dpkg.
+filesystem or mount namespace**. It represents multiple names for one inode
+even when the host denies hard links, without copying data or changing the
+launcher's identity.
 
 - [Ownership](#ownership)
-- [Storage Evolution](#storage-evolution)
+- [Storage Compatibility](#storage-compatibility)
+- [Retained Views And Overlays](#retained-views-and-overlays)
 - [Native Publication](#native-publication)
 - [Paths And Directories](#paths-and-directories)
 - [Directory Cursors](#directory-cursors)
@@ -78,7 +79,7 @@ connection journal policy and rebuildable lookup indexes;
 their ancestors against current caller and mount policy. Routes share the
 metadata cache's exact ancestor-object and parent/name dependencies; unrelated
 row writes do not flush every route. Rollback and foreign commits invalidate
-the snapshot as before;
+the snapshot;
 `inode_cache.c` owns bounded metadata caching and row-dependency invalidation;
 `inode_store.c` defines namespace operations, `inode_directory.c` implements
 directory cursors, `inode_socket.c` implements socket publication and address
@@ -106,36 +107,32 @@ Format 17 uses WAL and includes durable allocation inventory,
 scoped namespace views, logical owners/modes, POSIX ACLs, file capabilities,
 unambiguous file-path history, stable identities, backing history,
 immutable sources, socket addresses, FIFO ownership, device type/rdev, transactional namespace
-counters and the [watch event journal](watches.md). Formats before 17 require a separately prepared store;
-opening one never rewrites or deletes it. Bind retains a name until
+counters and the [watch event journal](watches.md). Socket bind retains a name until
 unlink, including stale listeners; existing connections survive unlink/rebind.
 
-## Storage Evolution
+## Storage Compatibility
 
 Format 17 is the compatibility baseline. SQLite `application_id=0x53485254`
 identifies Shroot, `user_version=17` identifies the storage family, and the
-`properties` row `schema-revision` identifies the metadata revision (initially 1,
-currently 7). Revision 2 adds native-publication intents and large directory-cookie
-mappings. Revision 3 replaces fixed overlay-attribute slots with named logical
-xattrs, preserving existing overlay values and tombstones. Guest `trusted.*`
-attributes use the same inode identity and guest capability checks; they do not
-require Android trusted-xattr permissions. Revision 4 adds stable directory-entry
-identities for exact descriptor paths, backfilled from the existing namespace.
-Revision 5 admits store-relative shared-source paths; absolute rows remain readable.
-Revision 6 retains logical xattrs of open-unlinked native files. A private random
-identity on the retained inode keys these attributes, independently of inode-number
-reuse; exclusive maintenance collects the records after all store custodians exit.
-Revision 7 records the two native owner pairs, ordered publication intents
-with type and directory mtimes, and scope-wide cookie positions. Existing
-stores use 0:0 for both pairs and keep issued cookie values. For an older
-pending move, exclusive admission observes the parent's available mtime
-before the SQL step. Recovery uses this timestamp; a time lost before the
-upgrade cannot be recovered. The metadata steps do not move installed
-data or change image import identity. Older engines reject the upgraded
-revision rather than interpreting native subtrees as missing objects.
-Admission validates those markers before current-schema namespace queries or
-journal changes. Unknown families, missing markers and newer revisions fail;
-there is no reader/writer implementation for formats 14-16 or automatic deletion.
+`properties` row `schema-revision` identifies the metadata revision. Admission
+checks these markers before current-schema queries or journal changes.
+This runtime admits revisions 1 through 7 of family 17. Unknown families,
+missing markers and newer revisions fail without deleting the store.
+Back up before upgrading if you need to run an older engine: it cannot
+open a revision it does not understand.
+
+An upgrade preserves installed data, image import identity, overlay attributes
+and tombstones, absolute or store-relative source references and issued directory
+cookies. It backfills missing directory-entry identities from the namespace
+and defaults missing native owner pairs to 0:0. If a pending publication lacks
+a parent mtime, exclusive admission reads the available mtime before the SQL
+step. Recovery cannot reconstruct a timestamp lost before admission.
+
+Guest `trusted.*` xattrs use logical inode identity and guest capability checks,
+not Android trusted-xattr permissions. For an open, unlinked native file a
+private random identity on the retained inode keys its logical xattrs even
+across inode-number reuse. Exclusive maintenance collects these records after
+all store custodians exit.
 
 Ordinary admission does not run `integrity_check`, `quick_check`,
 `foreign_key_check`, a namespace-wide audit or file-content hashing. Full audit
@@ -242,22 +239,18 @@ existing instance paths. Forward upgrades are the supported direction; an older
 runtime rejects a newer revision rather than guessing compatibility. Storage
 compatibility does not require preserving obsolete internal APIs or wire formats.
 
-### Future Offline Snapshots
+### Store Identity And Cloning
 
-The existing immutable-source/COW mechanism is the storage foundation, not a
-user snapshot feature. Object IDs and logical hardlinks are independent of native
+Object IDs and logical hardlinks are independent of native
 bodies. Cloning a sealed store retains direct source references, including when
 the source was itself a clone; a read never walks a history chain. Each view still
 has at most 255 external source directories. This is not unlimited history.
 
 The named-environment catalog separates stable environment identity from its
-working-store key. A future offline restore can publish a prepared working store
-and atomically replace that reference without renaming shared source directories
-or changing application identities. It must first establish exclusive ownership,
-keep both old and new dependencies until publication is resolved, and refresh
-cached launch plans. Existing launches retain their captured store; changing a
-catalog record cannot retarget them. No switching command, snapshot catalog,
-process checkpoint or cross-store transaction engine is implemented now.
+working-store key. Existing launches retain their captured store; changing a
+catalog record cannot retarget them. Cloning a sealed store is not a process
+checkpoint or a user-facing snapshot switch. To move a writable environment,
+use [backup and restore](images.md#rootfs-archives-and-backup).
 
 ## Retained Views And Overlays
 
@@ -715,12 +708,15 @@ Collisions, exhaustion, missing capacity or a cold transfer require reconstructi
 neither an extra FD nor process-local state is required for correctness.
 
 An optional synchronous delivery callback runs after the read transaction and
-before cursor advancement. Rejected or cancelled delivery leaves the offset
-unchanged; successful delivery precedes the native seek. The namespace owner
+before cursor advancement. A rejected copy or cancellation before delivery
+leaves the offset unchanged; successful delivery precedes the native seek. The namespace owner
 serializes that entire operation, including delivery, against other read/seek
 requests. SQLite locks are not held during delivery. A failure after publication
-is not permission to replay the read. RPC uses local delivery followed by its
-existing uncertain-reply contract; notifications copy directly to the caller.
+is not permission to replay the read. RPC reserves the next position until
+the client acknowledges the copy. A missing acknowledgement after sending
+the records is not a rejection: the worker commits the reserved position
+to avoid duplicating a possibly delivered batch. Notifications copy directly
+to the caller.
 
 The cursor is the actual backing directory's open-file-description offset,
 not a client ID or service-side FD map. Thus dup, fork, exec and SCM_RIGHTS share
@@ -997,8 +993,8 @@ This is not a physical power-cut test. `durability_guest` exercises actual sysca
 routing with plain and nondumpable/filtered callers, tmpfs, overlay remounts and
 native attachments. `test_resources.py BUILD --case durability` runs both.
 
-`test_inodes.c` runs on the Termux build host and as a Debian/glibc process under
-real shell UID 2000 in `u:r:shell:s0` on NX809J / API 36 / Linux 6.12.23 / 4 KiB:
+Run `ctest --test-dir BUILD -R '^component_inodes_' --output-on-failure`
+for the host checks in `test_inodes.c`. The fixture covers:
 
 - Open-before/after-link identity, shared writes/mappings/locks, modes, unlink to
   zero, name reuse and retained descriptors after reopening the namespace.
@@ -1027,11 +1023,9 @@ real shell UID 2000 in `u:r:shell:s0` on NX809J / API 36 / Linux 6.12.23 / 4 KiB
   detached directories, directory link counts and real search/write permissions.
 - Relative/absolute/dangling/cyclic symlinks, hard-linked symlink inodes, follow
   flags, O_PATH, readlink truncation and the 40-link traversal boundary.
-- 189 path/flag/mutation comparisons against ordinary POSIX syscall results.
-  On the build host those are direct kernel calls; in the Debian fixture the
-  reference calls pass through the existing guest path adapter. Host comparison
-  and device comparison are separate evidence, not independent kernel oracles
-  inside the guest.
+- Path, flag and mutation comparisons against POSIX syscall results. Run
+  the fixture outside Shroot for an independent kernel reference. Inside a
+  guest, the reference calls themselves pass through the guest path adapter.
 - Eleven deterministic SIGKILL boundaries: create after object sync, and
   create/link/unlink/rename/exchange before and after namespace commit.
   Precommit checkpoints flush actual dirty database pages and verify a nonempty
@@ -1053,16 +1047,16 @@ timeout cancels a stuck fixture; it is not a settling delay. Process-kill tests
 do **not** establish power-loss correctness. No phone reboot or system change
 is involved.
 
-`test_import.c` covers contents, modes, timestamps, symlinks, source independence,
-path and resource limits, ACLs, unsupported metadata, observed source mutation, overlap rejection and
-three additional deterministic import SIGKILL boundaries. It also imports the
-prepared Debian fixture under shell UID 2000 and checks selected files and the
-namespace audit. Both current Android identities deny source hard-link creation:
-the fixture reports that alias-import branch as LIMIT rather than substituting
-copies. A separate fixture supplies a repeated source identity to exercise
-promotion and path reuse without relying on host hardlinks. Use a Linux host
-with native hard-link support for the independent source control. FIFO import
-is covered on the Termux host; shell policy blocks creating that source fixture.
+`component_import` runs `test_import.c` for contents, modes, timestamps,
+symlinks, source independence, path and resource limits, ACLs, unsupported
+metadata, source mutation, overlap rejection and three deterministic import
+SIGKILL boundaries. `test_device.py` also imports a prepared Debian tree and
+checks selected files and the namespace audit under the selected Android identity.
+
+If host policy denies hard-link or FIFO creation, the fixture reports
+`LIMIT` for that source control. A separate fixture supplies a repeated source
+identity to exercise promotion and path reuse without native hardlinks.
+Run the independent control on a filesystem that permits creating the links.
 Guest FIFO names and transport use the [named-pipe contract](fifos.md).
 Directory RPC paging, inherited/shared cursors, concurrent readers, lost replies
 and service restart are covered in `test_rpc.c`.

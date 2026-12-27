@@ -261,8 +261,8 @@ Mounted inode filesystems retain backing custody separately from their placement
 Bind and namespace copies share that custody, not a SQLite connection or mount
 policy. A worker-local storage cache opens an additional connection only on first
 use; the initial-store path needs neither a cache lookup nor an allocation.
-The cache retains at most 16 connections in LRU order. Scoped users exclude
-eviction; cold admission and mount retirement release connections whose backing
+The LRU cache targets 16 connections. Scoped users prevent eviction, so active
+connections can exceed that target. Admission and mount retirement release connections whose backing
 custody has no other owner. Watches own independent connections and can outlive
 cache eviction. No cache sweep or filesystem probe is added to ordinary data IO.
 Path traversal, roots, metadata, object IDs and reopen select the mounted store.
@@ -505,11 +505,14 @@ production integration boundaries remain separate from the tested transfer.
 ### Self-Contained Origin Custody
 
 `ipc_capsule` packages the same captured origins and actual data descriptions
-into an immutable kernel-owned carrier. It requires a creation-time ORIGINS_V1
+into an immutable kernel-owned carrier. It requires an ORIGINS_V1 destination
 binding. The filesystem worker validates captured backing identities, issues
-the directional route and serializes with `fs_origin_transfer`. No source
-registry, live launch, RPC exchange or per-message persistent record is needed
-to receive a published capsule.
+the directional route and serializes portable origins with `fs_origin_transfer`
+or the typed descriptor parcel. Receiving a portable capsule needs no source
+registry, live launch, RPC exchange or per-message persistent record.
+Nonportable vectors retain their annotations in the local IPC scope instead.
+The carrier pins that record through a pipe; a receiver without the matching
+local record gets `EXDEV`, not descriptors stripped of their origins.
 
 `fd_bundle` stores each node as one seqpacket with its writer closed before
 publication. A leaf holds up to 253 rights; larger metadata vectors use bounded
@@ -543,10 +546,11 @@ This authentication assumes trusted runtime custody of the store's private IPC
 directory. It is not isolation from a hostile process with the same real UID
 that can read or alter that directory. Native FD, in-flight and Unix queue-graph
 limits remain explicit errors; the runtime does not raise them or substitute
-unannotated delivery. Ordinary guest traffic uses NATIVE. Ancillary sends and
-the receive adapter handle explicitly bound ORIGINS_V1 connections, including
-mixed credentials. Addressed datagrams retain native semantics unless their
-actual peer matches the binding. Unadapted consumers need a separate policy.
+unannotated delivery. Production filesystem owners offer ORIGINS_V1.
+[Application ancillary transport](ipc-credentials.md#application-ancillary-transport)
+defines selection for connections, socketpairs and individual datagram
+destinations. External peers retain native rights. Ordinary payload IO
+neither negotiates a transport nor builds a capsule.
 
 `--case origin-transfer` checks an independent exec sender exiting before a
 fresh receiver exists, 253 mixed and all-unknown data rights, readonly/copied
@@ -559,7 +563,8 @@ and 600 rights, invalid shape and partial construction failure.
 ### Authenticated Origin Transfer
 
 `ipc_origins` owns asynchronous capsule preparation and import on the existing
-filesystem worker. Its event-loop owner admits at most 16 requests. It creates
+filesystem worker. Its event-loop owner keeps at most 16 requests active and
+queues further requests in admission order. It creates
 no listener, control exchange, timer or additional thread. Its copied launch ID
 is diagnostic metadata, not authentication; the capsule's epoch key and actual
 socket binding authenticate the transfer.
@@ -575,10 +580,10 @@ descriptions or serializing origins. Completion exposes the selected format;
 malformed or stale bindings remain errors rather than a native fallback.
 Closing or reusing a guest socket number after capture cannot retarget the
 prepared send. Preparation neither sends application bytes nor changes a
-connection's creation-time format agreement.
+connection's selected format.
 
 Receive retains the actual socket and carrier in another immutable two-FD
-capture. After validating the creation-time binding, the worker authenticates,
+capture. After validating the destination binding, the worker authenticates,
 imports and peeks through `ipc_capsule`. It returns one annotated
 `received_fds` owner, not metadata for caller-selected descriptors. Repeated
 receives share native data offsets; known origins retain their backing leases
@@ -709,15 +714,14 @@ export fail with ETOOMANYREFS even with free slots. The guest fixture verifies
 this explicit failure and unchanged caller descriptors; the runtime neither
 raises the limit nor retries a potentially consumed message.
 
-Production authorities still offer NATIVE. Source handling of explicit
-credentials and addressed/mixed ancillary sends, unadapted consumers, native
-mount-ID maps and mutable topology/transaction ordering remain separate contracts.
+See [explicit credential messages](ipc-credentials.md#explicit-credential-messages)
+for sender identity and the distinction between adapted and native sends.
 
 ## Path Origins
 
 The filesystem engine accepts optional `md_fs_anchor` origins for its captured
-base descriptors. Each anchor retains the exact mount view, mount, an O_PATH
-reference and the backing store's `inode_lifetime`. This owner keeps the existing
+base descriptors. Each anchor retains the exact mount view, mount, backing
+identity and store's `inode_lifetime`. This owner keeps the existing
 store/source directory descriptors and maintenance leases after the originating
 worker closes its SQLite connection. Capturing or retaining origins duplicates
 none of those descriptors. The SQLite connection, prepared queries, transaction
@@ -737,10 +741,12 @@ A guest O_PATH description is not such a private reference: sharing it would
 delay the guest's final close. Other calls allocate no anchor; RPC clients cannot serialize pointers
 or claim a view. The transport must obtain provenance from trusted task resources.
 
-A native attachment opens an existing object through the walk's retained
-descriptor, not a second lookup of its name. A plan can take that descriptor
-directly. A completed regular-file or directory open can reuse the walk's
-private path descriptor as its anchor when the opened object matches.
+A native attachment normally opens an existing object through the walk's
+retained descriptor. A plan can take that descriptor directly. A completed
+regular-file or directory open can reuse the walk's private path descriptor
+when the opened object matches. On hosts that report private O_PATH events,
+eligible opens instead open the final name once relative to the retained
+parent and verify the resulting descriptor against the selected object.
 Creation at a missing name is exclusive at the host boundary. If a competing
 creator wins a nonexclusive request, the worker repeats the guest walk once
 so the new object gets its own symlink, mount and access checks. A second
@@ -754,9 +760,12 @@ including an absolute symlink resetting traversal. Link and rename cannot join
 different mount instances. stat metadata and reopen retain the origin's mount ID
 and readonly policy rather than inferring them from the current view.
 
-Anchors neither retain readable/writable descriptions nor replace the input FD
-for data operations. Directory offsets, FIFO peers and flock/OFD-lock release
-remain kernel-owned. Anchor-capture failure closes the result FD and any pending
+Anchors normally pin a path with O_PATH. A managed regular-file slot can
+carry identity without an extra pin. Where a private O_PATH close could
+generate a [watch event](watches.md#namespace-events), a directory anchor
+can hold a duplicate of the open directory description. The anchor never
+replaces the input FD for data operations or manages its offset.
+Anchor-capture failure closes the result FD and any pending
 FIFO rendezvous descriptor. It does not undo earlier filesystem mutations or
 authorize a retry.
 

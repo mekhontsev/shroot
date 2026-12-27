@@ -7,8 +7,8 @@ OCI images, mount views, storage semantics and file-watch workflows. Use disposa
 - [OCI And Filesystem View Checks](#oci-and-filesystem-view-checks)
 - [Native Names And Publication](#native-names-and-publication)
 - [Resource Ownership Checks](#resource-ownership-checks)
-- [OCI And Service Workflows](#oci-and-service-workflows)
-- [Distribution Controls](#distribution-controls)
+- [OCI and service checks](../images.md#checks)
+- [Distribution qualification](validation-matrix.md)
 - [Watch Transport Controls](#watch-transport-controls)
 - [Production Watch Checks](#production-watch-checks)
 
@@ -24,7 +24,7 @@ reuse, descriptor-cache admission across foreign writes, and bounded SQLite FD
 retention with exact release after the final connection.
 
 `test_resources.py BUILD --case durability` runs inode-owner and real guest
-checks under the selected shell UID. It covers data/WAL sync failures, allocation
+checks under the selected executor's UID. It covers data/WAL sync failures, allocation
 reserve publication and reuse, four concurrent writers, directory-watch events,
 snapshot-local inventory and modeled loss of uncheckpointed WAL. Guest calls run
 with ordinary and nondumpable/seccomp-filtered processes, including retained
@@ -59,7 +59,7 @@ Frozen SQL for each format-17 revision and sparse-metadata literals are
 independent of current creation code. Tests compare upgraded/fresh schemas,
 read migrated attributes through hardlinks, inject ENOSPC and death around
 revision commits, and reject full
-audits or schema admission on file-operation paths. The shell runner also checks
+audits or schema admission on file-operation paths. The suite also checks
 an independently generated OCI snapshot, native-revision export/restore and distinct source
 dependencies across persistent scopes. Reopened COW generations must address
 their original source bodies directly and keep independent writes.
@@ -70,8 +70,8 @@ inherited descriptors and reads the image through local and foreign proc paths.
 It checks metadata, inode identity, writable-open rejection and proc-image
 reexec. `test_landlock_guest.c` denies execution of attached and unlinked fresh
 copies through preopened descriptors. Run both as guest `0:0` and `2000:2000`;
-both exercise native-name allocation. These run under the same real shell UID,
-not Android root. The fixture executable must belong to the selected guest user
+both exercise native-name allocation. Changing the guest UID does not change
+the host executor. The fixture executable must belong to the selected guest user
 for its sticky-directory link/unlink controls.
 
 These are process-death and injected-error checks, not physical power-loss tests.
@@ -82,7 +82,8 @@ its sandbox enabled; it is not replaced by filesystem component assertions.
 
 Build `resource_guest` and `test_task_resources` with
 `SHROOT_BUILD_TESTS=ON`. Run the resource owner directly for component
-checks; the device runner compares actual shell UID 2000 with intercepted guests:
+checks. The runner compares native controls with intercepted guests under
+the [selected executor](README.md#fixture-transports), local by default:
 
 ```sh
 python tests/test_resources.py BUILD
@@ -90,8 +91,9 @@ python tests/test_resources.py BUILD --case fs-buffer
 ```
 
 The runner owns disposable stores and removes them unless `--keep` is selected.
-`--compare-installed` adds matched metadata/spawn controls against the installed
-runtime; instrumented counters remain separate from timings. See
+For the full suite with the Android Shell adapter, `--executor shell --compare-installed`
+adds matched metadata/spawn controls against the installed runtime.
+Instrumented counters remain separate from timings. See
 [resource verification](../resource-tests.md) for detailed assertions.
 This guide indexes those checks rather than maintaining a second copy:
 
@@ -146,20 +148,20 @@ resource suite. In particular:
 - Carrier agreement cannot change an existing NATIVE connection into ORIGINS_V1.
   Native peers must never receive private framing.
 
-The [resource verification guide](../resource-tests.md#message-origin-association-candidate)
+The [resource verification guide](../resource-tests.md#message-origin-checks)
 retains candidate semantics, rejected alternatives and quota comparisons.
 
 ## Watch Transport Controls
 
 ```sh
-python tests/test_watch_runtime.py build/shroot-image-tests --contracts
+python tests/test_watch_runtime.py BUILD --contracts
 ```
 
-The production watch runner also executes the Bionic transport controls built
+The production watch runner also executes the native transport controls built
 by CMake's `SHROOT_BUILD_TESTS`: `watch_queue`, `watch_read` and
-`watch_activation`. They run through the shared executor selected by
-`--executor app|shell` or `SHROOT_TEST_EXECUTOR`. App execution requires the
-matching fixture-enabled debug APK; release APKs do not package these tests.
+`watch_activation`. Use the local executor or choose an Android adapter
+through `--executor` or `SHROOT_TEST_EXECUTOR`. Only the Android app adapter
+requires a matching fixture-enabled debug APK.
 
 The single-owner queue retains whole inotify records, adjacent coalescing,
 bounded overflow and rejected-delivery state. Its stream socket carries readiness only.
@@ -208,7 +210,7 @@ a real kernel that reports `O_PATH` activity to cover observable private
 pins; a syscall profile alone cannot reproduce those events.
 
 Configure Shroot with `-DSHROOT_BUILD_TESTS=ON`, then build
-`bootstrap supervisor run service watch_guest watch_launch watch_store
+`bootstrap supervisor run service capabilities watch_guest watch_launch watch_store
 watch_queue watch_read watch_activation`.
 `test_watch_runtime.py BUILD_DIRECTORY` stages immutable production binaries
 through the shared fixture executor, imports a fresh disposable store owned by
@@ -269,7 +271,7 @@ fixture with that userspace's libc. Pass its `rootfs.tar.gz` as `--rootfs`.
 The archive supplies both `/bin/watch` and its matching loader; without
 `--rootfs` the runner stages the native build's watch executable.
 Use `--contracts` with the additional CMake targets `test_inodes test_import
-test_rpc` for namespace/import/RPC regressions under the same shell identity.
+test_rpc` for namespace/import/RPC regressions under the same executor identity.
 Host-policy exclusions in the import fixture remain reported as LIMIT.
 
 The GIO fixture links the stock Linux library and requires its inotify backend,

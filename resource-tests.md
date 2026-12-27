@@ -2,7 +2,13 @@
 
 [Native architecture](architecture.md) | [Resource model](process-resources.md)
 
-Focused native and guest checks for the [process-resource model](process-resources.md). Run commands from the repository root; BUILD selects the prepared fixture directory.
+Focused native and guest checks for the [process-resource model](process-resources.md).
+Script names below are relative to `tests/`. From the repository root, replace
+`BUILD` with the prepared fixture directory and select a case, for example:
+
+```sh
+python3 tests/test_resources.py BUILD --executor local --case supervisor-state
+```
 
 - [Verification](#verification)
 - [Resource Ordering And Publication](#resource-ordering-and-publication)
@@ -14,7 +20,7 @@ Focused native and guest checks for the [process-resource model](process-resourc
 - [Proc Custody](#proc-custody)
 - [Native Handoff Controls](#native-handoff-controls)
 - [Optional Parcel Experiments](#optional-parcel-experiments)
-- [Message-Origin Association Candidate](#message-origin-association-candidate)
+- [Message-Origin Checks](#message-origin-checks)
 - [Root And Filesystem Checks](#root-and-filesystem-checks)
 
 ## Verification
@@ -251,7 +257,7 @@ still succeed, both in ordinary and nondumpable callers.
 
 ## Descriptor Custody
 
-`test_resources.py --case fd-custody` checks the production buffered O_PATH path.
+`test_resources.py BUILD --case fd-custody` checks the production buffered O_PATH path.
 A CLONE_FILES caller opens and closes successfully with KILL_THREAD filters on
 connect, recvmsg or an openat argument marker. Internal transport is not an
 application call; the caller then executes the explicitly denied guest operation
@@ -271,8 +277,8 @@ children must reuse that exact channel, and termination cannot add descriptors.
 Stable backing-name delivery remains covered by `fs_anchor` and `fs_dispatch`;
 arbitrary native and anonymous sources retain their separate delivery tests.
 
-`--case fd-lifecycle` measures alternatives natively under UID 2000, outside
-the default suite. Redirecting registers invokes cleanup at a live ptrace stop,
+`--case fd-lifecycle` measures alternatives natively under the selected
+executor, outside the default suite. Redirecting registers invokes cleanup at a live ptrace stop,
 but not at PTRACE_EVENT_EXIT after ordinary exit, seccomp KILL_THREAD or SIGKILL.
 The surviving CLONE_FILES peer still owns the socket. A live task's real close
 filter can also reject cleanup with EPERM. This matches the kernel's
@@ -282,7 +288,7 @@ an exit event is not an opportunity to run another userspace syscall.
 The same fixture reopens retained O_PATH references through a dumpable provider's
 `/proc/PID/fd/N`. Deleted regular files, directories and symlinks retain their
 native device/inode/type, even for a nondumpable receiver with one free FD slot.
-Zero slots return EMFILE; a protected provider returns EACCES on the tested device.
+Zero slots return EMFILE. Access to a protected provider can fail with EACCES.
 A fixed-size register request/reply prototype performs that delivery with socket,
 connect and recvmsg forbidden by real KILL filters. Its control exchange consumes
 no receiver FD. Source descriptors remain pinned until the exact child exit.
@@ -298,8 +304,8 @@ inherited close denial and a nondumpable source. They also demonstrate two
 admission problems: the application's clone filter prevents helper creation,
 and copying the source table keeps unrelated pipe writers alive until helper
 exit. This is not a transparent replacement for task-local RPC. Exact Unix
-socket peer diagnostics are probed separately; creation of NETLINK_SOCK_DIAG
-returns EACCES under the tested shell policy. Neither mechanism is a runtime
+socket peer diagnostics are probed separately; host policy may deny creation
+of NETLINK_SOCK_DIAG with EACCES. Neither mechanism is a runtime
 dependency or a reason to elevate the executor.
 
 The lifecycle fixture also checks the kernel basis for table-owned **export-only**
@@ -505,11 +511,10 @@ Final checks cover exact descriptor balance, returned stack leases, source
 teardown and pipe EOF. These checks compose real helper capture with the common
 origin snapshot and received-FD custody; they do not enable application framing.
 
-The guest receive adapter binds authenticated origins to actual custody on
-explicitly selected ORIGINS_V1 connections. Ordinary production connections
-still select NATIVE. Direct application-control output remains native:
-receive-to-scratch followed by copying would change partial-copy installation
-semantics. Actual adapter coverage is described under
+The production filesystem service offers ORIGINS_V1. The guest receive
+adapter binds authenticated origins to actual custody on selected connections
+and registered datagram destinations. Native peers keep kernel SCM_RIGHTS.
+For guest adapter coverage see
 [authenticated origin transfer](mount-views.md#authenticated-origin-transfer).
 
 `--case ipc-origins` composes authenticated import, immutable source custody and
@@ -543,7 +548,8 @@ service-side close alone is not cancellation of the guest receive queue.
 
 `--case fs-dispatch` joins scalar register control and shared request buffers to
 the production filesystem worker, request context and descriptor-origin
-publication. Under actual UID 2000, 504 cases cover files/directories/symlinks
+publication. The report counts completed cases, including those with exec
+and shared file tables. The fixture covers files/directories/symlinks
 removed before delivery, dumpable/protected receivers, zero/one free slots,
 receiver death before admission, during execution or before delivery, and
 registry-entry replacement while a result is retained. A 201-byte pathname is
@@ -785,15 +791,15 @@ or descriptor identity.
 in Base and Lazy. Inherited task directories are checked before and after the
 first page has been read. Only an authorized reader advances the shared cursor.
 It also checks snapshots and umask queries with CLONE_FILES callers
-killed by filters at the former task-local write/read points. Ordinary and
+killed by filters on task-local writes or reads. Ordinary and
 nondumpable callers leave the peer's exact FD set unchanged. Large-argv checks
 cover chunking, rejected copying, O_PATH, CLOEXEC, read-only data, native seek and
 zero/one available result slots with RPC socket calls forbidden. O_PATH keeps
 the native proc inode and zero size, while readable snapshots retain all image
 bytes. Protected full-table fstat/fstatat/statx checks include path/FD identity
-and the translated mount ID. The native
-nondumpable auxv control reports EACCES on this device; the positive guest check
-remains required. Worker checks additionally cancel construction at every stage
+and the translated mount ID. A native EACCES for the nondumpable auxv
+control does not waive the positive guest check. Worker checks additionally
+cancel construction at every stage
 and require its own descriptor count to return to baseline.
 Resource checks also cover mount-table O_PATH flags and fstat with one result
 slot, path metadata/statfs/mknod/chdir/truncate with no free slots, admitted protected watch queues,
@@ -884,9 +890,9 @@ production transports.
 The fixture does not raise limits or change identity to hide these differences.
 For the shipped protocol, see [Unix ancillary transport](ipc-credentials.md#application-ancillary-transport).
 
-## Message-Origin Association Candidate
+## Message-Origin Checks
 
-`test_resources.py --case fd-messages` tests a kernel-carried origin association,
+`test_resources.py BUILD --case fd-messages` tests a kernel-carried origin association,
 separately from the application adapter. The native `fd_messages` owner captures an
 ordered origin vector under the sender's table turn and queues the actual rights
 inside a private seqpacket socket. Its kernel cookie selects the retained vector;
@@ -954,16 +960,10 @@ same cancellation and join ownership. Independent-process checks cover custody
 after source exit. Ancillary and addressed sends use the source capture and
 preparation pipeline; the receive adapter expands selected ORIGINS_V1 messages
 through the shared buffered worker and annotated publication contract.
-Connection association
-reuses `ipc_credentials`, including its store boundary and live-owner lease;
-it is not a declaration that a native peer can consume a private carrier.
-The authority's separate creation-time ancillary-format declaration is captured
-in `md_ipc_binding`. It is immutable across aliases and owner changes; accept
-inherits the selected format instead of changing an existing queue's meaning.
-Carrier operations require both an `ORIGINS_V1` binding and a verified private
-peer agreement. A native connection cannot be upgraded by control negotiation.
-The filesystem service offers `ORIGINS_V1`; ordinary native peers retain kernel
-SCM_RIGHTS. See the [production transport contract](ipc-credentials.md#application-ancillary-transport).
+The production adapter uses `md_ipc_binding`, not a private peer handshake.
+Accept inherits the selected connection format; aliases and owner changes
+cannot upgrade a native connection. Named datagrams select by destination.
+See the [production transport contract](ipc-credentials.md#application-ancillary-transport).
 
 `test_task_resources` checks allocation/EMFILE rollback, wrong connection sides,
 duplicate cookies, stale events, malformed monitors, bounded batch retirement
@@ -982,17 +982,16 @@ Queued reuse of a user-bound name with the same destination and kernel PID is
 explicitly ambiguous, not a latest-record lookup. Distinct destinations remain
 distinguishable; a native listener replacement cannot confirm a captured peer.
 
-This adds a real queued FD and send for the lifetime marker. With 253 payload
-rights, native direct sending succeeds at tested source limits 64/252/253 where
-the candidate's marker or outer export fails with ETOOMANYREFS. Limits 254/255
-admit the candidate on this device. Failure cleanup releases all queued writers;
-no quota or identity is changed. Receiver admission and reverse-export costs of
-the other parcel experiments remain relevant. These differences block treating
-the candidate as transparent native SCM_RIGHTS support.
+The lifetime marker adds a real queued FD and send. Compare native direct
+sending of 253 payload rights with the marker and outer export under the
+same source limit. An extra queued FD can cause ETOOMANYREFS when the native
+send succeeds. Failure cleanup must release all queued writers without changing
+quotas or identities. These costs prevent treating the candidate as transparent
+native SCM_RIGHTS support.
 
 An alternative exact `NETLINK_SOCK_DIAG` lookup checks inode and kernel cookie
-without a socket-table dump, but gets EACCES under the tested UID 2000. This is
-recorded as unavailable, not absence of the queried socket. The pipe-lifetime
+without a socket-table dump. EACCES means the lookup is unavailable, not
+that the queried socket is absent. The pipe-lifetime
 candidate needs neither that API nor periodic diagnostics.
 
 ## Root And Filesystem Checks

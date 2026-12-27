@@ -62,7 +62,7 @@ directly under Android before the Shroot variants. Supply a static fixture or
 let the guest compiler build one.
 It distinguishes kernel limitations without weakening the managed-path checks;
 libc accepting a robust attribute alone is not a pass.
-`test_resources.py BUILD --case robust-futex --executor app|shell` tests the
+`test_resources.py BUILD --case robust-futex` tests the
 cleanup cursor and retained-address-space executor independently of libc:
 atomic owner replacement, sleeping-waiter wakeup, exit/SIGKILL/exec, private
 child reaping, coalesced/directed SIGCHLD and subreaper adoption, including
@@ -84,7 +84,8 @@ under signals without SA_RESTART while refreshing an already-open mount table;
 Python's automatic EINTR retry cannot mask that assertion.
 Signal information remains native while stopped and is translated separately
 for debugger observation and delivery to the target.
-Compile the fixture with both stock glibc and musl: `--pid-futex` also checks
+Compile the fixture with both stock glibc and musl. The runner's `--case pi`
+passes `--pid-futex` to the C fixture and checks
 explicit PI rejection at either mutex attribute selection or initialization,
 followed by contended ordinary mutexes, including with `dumpable=0`.
 
@@ -107,8 +108,9 @@ stock Chromium's set-ID sandbox and its no-new-privileges rejection.
 runs C assertions for file capabilities, ACLs, mounts, descriptors, FIFOs and
 shared memory, including persistence across launches and separation between
 stores. File-capability checks compare normal execution, `no_new_privs` and a
-`nosuid` alias of the same executable. Both prepared stores need `/bin/mkdir`
-and `/bin/rmdir` for fixture cleanup. Alternatively, `--layout LAYOUT` creates
+`nosuid` alias of the same executable. Both prepared stores need `/bin/sh` and
+`mkdir` and `rmdir` on the [fixture search path](README.md#fixture-transports).
+Alternatively, `--layout LAYOUT` creates
 two disposable stores from an OCI layout; no guest shell or compiler is needed.
 
 `test_nproc.py BUILD STORE` verifies per-real-UID process/thread quotas, shared
@@ -155,6 +157,6 @@ Use `--fixture PATH` with `test_debugger_runtime.py` to stage the built
 fixture. Real-tool cases still require the tools they exercise.
 `--case seize-stopped` checks the registers seen on attaching to a stopped
 task, one SIGCONT delivery, and the next guest syscall entry and exit.
-`test_nested_runtime.py --depth 2 --entry 1` requires completed Lazy calls
+`test_nested_runtime.py BUILD --depth 2 --entry 1` requires completed Lazy calls
 at the innermost runtime for each `waits`, `signals` or `debugger` case;
 an outer runtime's statistics do not satisfy that check.

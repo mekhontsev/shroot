@@ -4,23 +4,13 @@ A library is a directory of named, independently writable
 environments. The native image owner manages it; the CLI and `libshroot` use the
 same implementation. Names are local to that library, not global distributions.
 
-`shroot os-info /path/to/store` reads distribution presentation without
-starting a guest. It returns JSON with `prettyName`, `versionId` and a
-logo name (empty fields mean unavailable). The guest's
-`/etc/os-release` takes precedence over `/usr/lib/os-release`.
-These values are display hints, not a store identity or a software version
-constraint.
+- [Migrate a PRoot-Distro guest](#migrate-from-proot-distro)
+- [Connect a host socket](#connect-to-a-host-unix-socket), [attach USB devices](#attach-usb-devices) or [use Termux:X11](#use-termuxx11)
+- [Inspect an environment offline](#offline-inspection) or [move the library](#identity-and-storage)
+- [Download a rootfs](#https-rootfs-archives) or [pull a registry image](#registry-downloads)
+- [Stop launches and reclaim space](#lifetime-and-recovery)
 
-`shroot files STORE read|list BYTE_LIMIT PATH... [--next PATH...]` reads
-regular files or lists directories **without starting the guest**. Paths are
-absolute in the guest filesystem; symlinks resolve there too. Each group
-returns its first accessible candidate that fits the byte limit. One output
-line per group contains the zero-based candidate index, a colon, and hex data;
-directory data consists of NUL-terminated names. An empty match is `INDEX:`;
-a miss is `-`. Limits: 128 KiB per group, 64 groups and 4 MiB of raw results.
-`shroot application-roots STORE` prints the guest XDG data roots used by
-`applications`, in precedence order, one hex-encoded path per line. Clients
-decide how to interpret file contents and select presentation assets.
+## Choose A Library
 
 Without options, the standalone CLI uses the absolute `$XDG_DATA_HOME/shroot`,
 or `$HOME/.local/share/shroot` when XDG data home is unset, empty or relative.
@@ -170,6 +160,28 @@ access control. To verify a running server, use
 The test needs `xdpyinfo` and `xev` in the guest and `xdotool` in Termux. It
 checks that the window maps and receives a mouse click and a keystroke.
 
+## Offline Inspection
+
+Use `shroot path NAME` to get the store path for these commands.
+
+`shroot os-info /path/to/store` reads distribution presentation without
+starting a guest. It returns JSON with `prettyName`, `versionId` and a
+logo name (empty fields mean unavailable). The guest's
+`/etc/os-release` takes precedence over `/usr/lib/os-release`.
+These values are display hints, not a store identity or a software version
+constraint.
+
+`shroot files STORE read|list BYTE_LIMIT PATH... [--next PATH...]` reads
+regular files or lists directories **without starting the guest**. Paths are
+absolute in the guest filesystem; symlinks resolve there too. Each group
+returns its first accessible candidate that fits the byte limit. One output
+line per group contains the zero-based candidate index, a colon, and hex data;
+directory data consists of NUL-terminated names. An empty match is `INDEX:`;
+a miss is `-`. Limits: 128 KiB per group, 64 groups and 4 MiB of raw results.
+`shroot application-roots STORE` prints the guest XDG data roots used by
+`applications`, in precedence order, one hex-encoded path per line. Clients
+decide how to interpret file contents and select presentation assets.
+
 ## Identity And Storage
 
 The library contains `names`, `instances`, `images`, `layers`, `cache` and `work`.
@@ -233,14 +245,15 @@ completed blobs; the next pull recovers abandoned download files under the
 catalog lock. `prune` can discard the download cache without affecting imported
 stores. Corrupt completed cache entries fail explicitly; prune before retrying.
 
-JSON responses are bounded to 8 MiB, index nesting to five documents, layers to
-256 per image and aggregate compressed layer data to 64 GiB. Descriptor admission
-also limits each blob to 8 GiB. Connect and stalled-transfer deadlines bound
-network failure, not total installation time. Curl and Mbed TLS are linked
-statically into the image worker only; no network library runs in a guest syscall
-path or is loaded into the embedding application. The image worker uses the
-host's dynamic libc so name resolution follows the host network, including
-Android's system resolver; this does not change guest execution helpers.
+Registry pulls accept JSON documents up to 8 MiB, follow at most five
+index/manifest documents and accept up to 256 layers per image. Compressed
+layers must fit within 64 GiB **in total**. The
+[importer](images.md#import-boundary) also checks decompressed sizes.
+Connection and stalled-transfer deadlines bound network failures, not total
+installation time. The image worker links libcurl and the TLS stack
+statically, but uses the host's dynamic libc for name resolution, including
+Android's system resolver. Neither the guest syscall path nor the embedding
+library loads the HTTP or TLS stack.
 
 ## Lifetime And Recovery
 

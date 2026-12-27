@@ -9,6 +9,7 @@ authentication bypass, payload proxy or second process-identity model.
 - [Connection Identity](#connection-identity)
 - [Application Ancillary Transport](#application-ancillary-transport)
 - [Private Peer Agreement](#private-peer-agreement)
+- [Sending And Receiving Descriptors](#sending-and-receiving-descriptors)
 - [Explicit Credential Messages](#explicit-credential-messages)
 - [D-Bus And Coverage](#d-bus-and-coverage)
 
@@ -92,13 +93,12 @@ live store authority; its last-owner retirement invalidates old associations.
 It is not proof of peer liveness, transport capabilities or a cross-launch
 mount-view ownership contract.
 
-The native `fd_messages` owner uses this directional key with a captured carrier
-cookie for message-origin lookup. It retains O_PATH provenance and a pipe-lifetime
-monitor, never application data descriptions or the carrier. Its registry and
-worker pins have independent lifetimes. This component is covered by model and
-carrier-fixture checks; the application ancillary adapter does not use this
-transport yet. It also does not reclaim the credential-token records described
-below or transfer in-memory mount anchors between supervisors.
+For local-only origins, `fd_messages` uses the directional key and captured
+carrier cookie to find a retained vector of annotations. A pipe monitors the
+carrier's lifetime without the registry holding the carrier open. Registry and
+worker pins have independent lifetimes. This lookup neither reclaims credential
+tokens nor transfers in-memory mount anchors between supervisors. Portable
+origins travel in the carrier itself.
 
 The worker returns that snapshot through the existing mapped byte output,
 without installing an identity memfd in the application table. SO_PEERGROUPS
@@ -188,8 +188,8 @@ invalid and malformed associations remain explicit errors, not an invented
 ordinary read/write nor resource probes acquire a new per-data operation.
 
 Application format and private control agreement are separate contracts.
-Carrier publication, route reading and origin service admission require a
-creation-time `ORIGINS_V1` binding. A successful private ORIGINS agreement alone
+Carrier publication and authenticated import require an `ORIGINS_V1`
+binding for the actual destination. A successful private ORIGINS agreement alone
 cannot upgrade a `NATIVE` connection. Native-binding rejection occurs before
 peeking at a candidate carrier or transferring ownership of caller descriptors.
 Self-contained capsules authenticate an immutable kernel queue with the store
@@ -293,8 +293,8 @@ hostile processes sharing the executor UID, nor guarantees continued peer life.
 The component establishes a private channel to a known launch. The message-route
 contract below supplies that ID for an already selected candidate carrier.
 The socket creator's PID cannot substitute for its current custodian after
-inheritance or SCM_RIGHTS transfer. No production application path opens these
-listeners or opts into the candidate FD carrier yet.
+inheritance or SCM_RIGHTS transfer. Production sends do not open these
+listeners or contact another supervisor.
 
 ### Message Custodian Routing
 
@@ -330,9 +330,10 @@ handles the message. The receiver learns the custodian ID only from the queued
 header, verifies the private channel and presents the real socket/carrier for
 source-side validation. Its reply confirms the local claim, not a transferred
 mount view. This covers creator exit while the custodian supervisor remains
-alive; custody after that supervisor exits remains unresolved.
+alive. The fixture depends on that custodian; production
+[portable capsules](mount-views.md#self-contained-origin-custody) do not.
 
-`test_resources.py --case ipc-peer` covers an independent exec peer, both SQLite
+`tests/test_resources.py BUILD --case ipc-peer` covers an independent exec peer, both SQLite
 connections closing before agreement, epoch/maintenance lifetime, allocation
 rollback, native/foreign-side rejection, malformed/truncated packets, backpressure,
 incompatible requirements, unchanged application payload/rights and exact FD
@@ -349,6 +350,9 @@ Message-route checks additionally cover 253 rights, repeated descriptor-free
 peek with a full FD table, wrong stores/sides, stale nonces, malformed headers,
 last-pin epoch/maintenance lifetime and exact payload EOF. The source registry
 and both SQLite owners may close before the last pin releases its scope.
+
+## Sending And Receiving Descriptors
+
 The source helper can export the application socket and 253 rights at one
 private-table clone, releasing its source-table turn before export. Its caller
 retains the matching origin snapshot. `ipc_origins` retains that capture on the
@@ -476,13 +480,14 @@ table slots are free. The runtime does not raise an application sender's
 quota or replay a consumed message.
 Address checks cover binary abstract names, virtual paths, absolute/relative
 native anchors, zero-right/payload messages, mixed headers, all three sending
-syscalls and full/protected callers. On a shell policy denying native socket-file
+syscalls and full/protected callers. On a host policy denying native socket-file
 creation, the native-anchor fixture verifies final kernel rejection and release;
 successful delivery to a fixture-created native path is explicitly unavailable.
 The same captured-send helper also has a native pathname delivery fixture
-(`libshroot_guest_task_helper_fd.so DIRECTORY --native-anchor`): under the
-Termux app UID it delivers 253 mixed/O_PATH rights from ordinary and protected
-callers with exact FD cleanup. This verifies the mechanism, not shell permission.
+(`libshroot_guest_task_helper_fd.so DIRECTORY --native-anchor`): on a host
+that permits creation it delivers 253 mixed/O_PATH rights from ordinary and
+protected callers with exact FD cleanup. This verifies the mechanism, not
+another executor's permissions.
 The native-consumer cases exercise inherited/exported sockets, rejected adapted
 socket export and exact descriptor balance. The receive matrix additionally
 forbids clone and SO_DOMAIN in both ordinary and nondumpable processes.
@@ -520,7 +525,7 @@ The external-peer fixture covers self claims, denied forgery after dropping
 guest privileges, and protected callers inside a PID namespace.
 
 The common outgoing owner captures source descriptions and task identity and
-releases ordering turns before IO. The peer agreement selects the send path,
+releases ordering turns before IO. The destination binding selects the send path,
 not the entry mode or the mechanism that captured the socket:
 
 - For an authenticated destination, an adapted ancillary or addressed send

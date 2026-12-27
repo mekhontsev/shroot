@@ -8,8 +8,10 @@ limits use the [runtime boundary](../README.md#boundaries).
 
 ## Native Kernel Baseline
 
+Configure the [Android test adapter](README.md#fixture-transports) and use a
+Shell service running as UID 2000 for the `$APP_TESTS` commands below.
 The independent native fixture excludes the guest loader, syscall adapter,
-ptrace and its seccomp filters:
+ptrace and Shroot's seccomp filters:
 
 ```sh
 sh tests/build-isolation-fixture.sh BUILD

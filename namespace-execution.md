@@ -20,7 +20,7 @@ Cancellation, frontend death and service failure use signalfd/pidfd observation
 and bounded termination/reaping. See the [process lifetime contract](process-lifetime.md)
 for ownership, exact guarantees, coverage and remaining limits.
 
-`fs_worker.c` owns SQLite on a supervisor thread, using native Bionic IO.
+`fs_worker.c` owns SQLite on a supervisor thread, using host IO.
 Its private storage never depends on the namespace service it supplies. The
 owner retains the already-selected real UID and uses umask zero after guest fork; creation
 requests contain both the requested mode and the requesting process's kernel
@@ -165,8 +165,8 @@ resolution with partial-batch and short-stream semantics. See the
 
 RPC deadlines bound failure, not kernel IO duration or remote cancellation.
 An error after transmission can leave a committed mutation or advanced directory
-cursor. The adapter never replays it. POSIX callers receive an errno, not an
-exactly-once guarantee; operation receipts/recovery policy remain future work.
+cursor. The adapter never replays it. An errno does not guarantee that the
+operation had no effect.
 
 ## Proc Object Identity
 
@@ -264,9 +264,9 @@ mappings; explicit ACL values use a bounded descriptor payload.
 
 ## Verification
 
-The namespace fixture uses a disposable store and imports a prepared rootfs
-before executing stock guest programs. It does not modify an installed
-environment.
+The [prepared Android fixture](tests/test_device.py) imports a prepared
+Debian rootfs into a disposable store. It compares namespace execution with
+direct execution from the extracted tree under the same [Android executor](tests/README.md#fixture-transports).
 
 `test_namespace.c` verifies actual intercepted syscalls, not direct model calls:
 atomic/exclusive creation, access modes, umask, native hard-link data/FD/mmap/lock
@@ -294,49 +294,25 @@ ACL rejection through both path and FD operations. `test_service_runtime.c`
 checks valid ACLs, named principals, chmod, umask/default inheritance, sockets,
 hardlinks and unlinked descriptors through actual intercepted syscalls.
 
-Unmodified Debian `cp -a` and `tar --xattrs --xattrs-include='user.*'` copy/archive
-and restore payload and user attributes, checked after fresh service starts.
-Strict `cp --preserve=xattr` returns an error attempting to set `security.selinux`
-on the tested firmware in both backends. User attributes are copied, but that
-does not make the command successful. The runner records this native policy
-limit separately; the adapter never conceals or grants the denied label change.
+Debian `cp -a`, `cp --preserve=xattr` and `tar --xattrs --xattrs-include='user.*'`
+must preserve data and user attributes across fresh namespace launches.
+The namespace does not expose the backing file's Android SELinux label.
+The direct control checks the host's denial when `cp --preserve=xattr`
+tries to set `security.selinux`. That expected denial does not apply to the
+[guest copy](filesystem-service.md).
 
 With `--packages`, unmodified Debian dpkg installs the fixture at version 1.0,
 upgrades to 2.0 and purges it. Each phase uses a fresh namespace owner and checks
 committed package state, payload and maintainer-script results. The direct rootfs
-remains unchanged. Unmodified dpkg-deb also extracts the official gzip archive;
-the extracted hard-link pair shares device/inode identity. The direct executor
-retains the same failing hard-link controls as a separate comparison.
+remains unchanged. For the gzip package, the fixture reads the archive's
+declared link type before extraction. A hard link must share device and inode
+with its target; a symlink must retain its link text. The direct control
+uses the host's observed hard-link capability.
 
-This is one fixture lifecycle, not full-distribution compatibility. Separate
-fresh-image APT/APK checks and selected upgrades are documented in the
-[application coverage](tests/validation-matrix.md).
-Arbitrary maintainer scripts, privileged kernel operations,
-broader GTK/Qt workflows, exact hardlink-dentry notifications, object reclamation,
-power loss and Android API 34/16 KiB coverage retain their documented limits.
-[Execution-policy checks](architecture.md#execution-policy) still apply; X_OK
-is not a replacement for full kernel execution policy.
-
-The [software GUI fixture](tests/README.md#prepared-runtime-fixtures)
-also runs from the imported namespace. Its Wayland connection survives the service/guardian/guest launch
-boundary without extra copies retained by those supervisors. Both a native
-memfd and an unlinked namespace file supply wl_shm pixels to an app-UID
-compositor. Android pixel inspection, pointer/key delivery and protocol close
-use the same fixture as the direct backend, without Desktop or root.
-The authenticated GTK profile also imports a 312 MB prepared tree, then runs
-stock `gtk3-demo-application` with actual fonts, icons, keyboard input and clean
-exit. Manual menu/text/child-dialog checks and the bounded automated smoke test
-are distinguished in the main README. No inode-service or syscall changes are
-needed specifically for GTK.
-
-The application profile additionally runs stock Mousepad and Galculator through
-the installed APK's namespace CLI. D-Bus uses its ordinary pathname address with the
-distribution's session policy, activates dconf and retains settings across fresh
-sessions. Mousepad saves edited text that a separate guest launch reads back.
-Focused watch checks separately cover GIO monitoring and D-Bus registration;
-this GUI fixture's network checks cover
-prepared NSS, DNS and authenticated HTTPS. The real package-manager workflows
-use separate officially prepared images.
+These checks cover a package lifecycle, not an entire distribution or a
+graphical desktop. See [package and credential checks](tests/namespaces.md#guest-credential-checks),
+[file monitoring](tests/filesystem-workflows.md#production-watch-checks)
+and [application integration](tests/README.md#named-environment-workflows).
 
 References: [O_PATH and proc descriptor paths](https://man7.org/linux/man-pages/man2/open.2.html),
 [proc descriptor semantics](https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html),

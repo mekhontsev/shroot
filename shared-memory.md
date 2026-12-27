@@ -108,8 +108,8 @@ The interception-memory owner orders attachment publication, detach, destructive
 memory calls and non-CLONE_VM fork. Its resource queue does not hold a mutex
 across a guest wait. Accepted helpers pin that owner, their scratch stack and a
 buffer lease through exact kernel reaping, independently of the initiating task.
-Only confirmed mappings enter the attachment model. A helper opens its own maps
-file and transfers it before mmap; terminal loss of acknowledgement is reconciled
+Only confirmed mappings enter the attachment model. The supervisor retains the
+helper's maps file before mmap; terminal loss of acknowledgement is reconciled
 against the backing device/inode, offset and complete shared range while the
 helper remains at PTRACE_EVENT_EXIT. A register resembling a successful fixed
 mmap is not a commit receipt. When a fixed replacement already has identical
@@ -133,7 +133,8 @@ store's host access boundary, not a kernel IPC namespace or isolation boundary.
 
 Supported calls are shmget (private/keyed, create/exclusive), shmat
 (read-only/read-write, SHM_RND, SHM_REMAP, SHM_EXEC subject to native execution
-policy), shmdt and shmctl IPC_STAT/IPC_SET/IPC_RMID. Permissions use guest credentials;
+policy), shmdt and shmctl IPC_STAT/IPC_SET/IPC_RMID, enumeration and
+[segment locking](#locked-segments). Permissions use guest credentials;
 CAP_IPC_OWNER bypasses access checks but does not grant host authority or ownership
 changes. Protected memory is copied in the guest task with EFAULT semantics.
 
@@ -159,9 +160,10 @@ number of segments; ordinary stat and attach do not inspect page residency.
 
 Huge-page selection and mremap involving an attached segment are not implemented. These
 operations fail explicitly; POSIX semaphores and shared memory are separate APIs.
-Application filters and native policy can deny helper creation, close_range,
-maps inspection, descriptor transfer or mmap. Such denials remain errors; the
-runtime does not relax filters or dumpability. Helper-only termination uses an
+Guest filters apply to the requested IPC operation. Denying a guest `clone`
+or `mmap` does not deny a permitted `shmat`. Host policy still applies to
+helper creation, descriptor cleanup and transfer, maps inspection and mmap.
+The runtime does not relax filters or dumpability. Helper-only termination uses an
 exact KILL_THREAD gate, never a group-directed kill for ordinary completion.
 An application KILL_PROCESS filter still takes precedence. Nested debugger
 events exclude internal helper birth/exit and syscalls; kernel proc enumeration
@@ -171,12 +173,12 @@ authority and task-affine argument transport.
 
 ## Embedded X11 Attachments
 
-Legacy MIT-SHM carries a SysV segment ID, not an FD. The app-UID X server cannot
+Legacy MIT-SHM carries a SysV segment ID, not an FD. A host X server cannot
 resolve that ID in Shroot's virtual IPC namespace. Explicit
 `--socket-resource-path` and `--socket-resource-abstract` routes therefore attach
 one private resource channel before the normal X11 authorization handshake.
-`GuestGraphicalConnection` selects these routes for Shroot X11 launches; ordinary
-routes, Termux and Wayland do not acquire this channel.
+Use these routes only with a server that implements the resource protocol.
+Ordinary socket routes do not acquire this channel.
 
 The authenticated filesystem request captures the connecting task's IPC namespace,
 guest credentials and original stream. The worker holds both the stream and
@@ -273,7 +275,8 @@ retention, swapped request replay, abrupt client teardown and modern
 AttachFd/CreateSegment with both resource and ordinary X11 admission.
 For GLX with lavapipe, require changing frames without the `noshm` bypass.
 
-`test_sysv_runtime.py --case shm-slots --case shm-denied` checks repeated zero-slot
+The [SysV runner](sysv-ipc.md#limits-and-checks) with
+`--case shm-slots --case shm-denied` checks repeated zero-slot
 and one-slot attachment/detachment and rejected shmat, with ordinary and
 virtually nondumpable callers. Failed attachment leaves no logical reference or
 backing FD. Filters reject guest fstat/mmap without rejecting internal attachment
@@ -288,10 +291,10 @@ the next address-space turn verifies both kernel mappings and logical references
 the new image verifies retirement of the old address space's attachments.
 The debugger suite's `gdb-shm` and `strace-shm` run stock tools against actual
 attachments and check that internal helper events do not appear as guest work.
-`test_resources.py --case private-memory` also combines an attachment with
+`test_resources.py BUILD --case private-memory` also combines an attachment with
 private-file JIT repair, fork and native unmap in Base and lazy-entry modes.
 
-`test_resources.py --case mapping-task` is a kernel-only feasibility fixture,
+`test_resources.py BUILD --case mapping-task` is a kernel-only feasibility fixture,
 not the production attachment path. A CLONE_VM helper with a private file table
 can map a provider-owned file into the shared address space without changing
 the caller's descriptors. Checks cover separate-process and same-TGID helpers,

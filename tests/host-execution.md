@@ -38,11 +38,11 @@ Shroot syscall interception. It does not replace the installed supervisor
 or exercise a guest. For a component that links the code under test, rebuild
 that component; for a guest regression, repeat it under the intended runtime.
 
-Build and run standalone checks from this checkout, using the same real host
-identity for the build and execution where required:
+Follow the [standalone build instructions](README.md#standalone-native-checks)
+for your host. To repeat the supervisor component check or the full
+non-benchmark selection with an existing test build:
 
 ```sh
-tests/build.sh build -DCMAKE_BUILD_TYPE=RelWithDebInfo
 python tests/test_resources.py build --executor local --case supervisor-state
 ctest --test-dir build -LE benchmark --output-on-failure
 ```
@@ -84,7 +84,7 @@ This test helper's root requirement does not apply to User-mode Shroot.
 `test_thread_identity_runtime.py BUILD STORE --case robust` compiles the C
 fixture against the store's libc. It checks registration, owner death, recovery,
 exec, child waits and SIGCHLD with and without a logical PID namespace. The
-`robust-futex` component case separately checks retained cleanup and owner
+`component_robust_futex` CTest case separately checks retained cleanup and owner
 lifetimes. See [process workflows](process-workflows.md#thread-identity-and-owner-death) for the
 assertions and [process lifetime](../process-lifetime.md) for the owner.
 

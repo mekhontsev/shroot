@@ -4,6 +4,10 @@ Use this register when adding a syscall, flag or behavior newer than the
 supported baseline. Each entry identifies its owner, fallback or explicit
 failure, and the checks that exercise it.
 
+Test scripts live in `tests/`. Unless a different runner is named,
+`--case NAME` refers to `python3 tests/test_resources.py BUILD --case NAME`.
+See the [test guide](tests/README.md#fixture-transports) for executor selection.
+
 | Looking for | Start here |
 | --- | --- |
 | Required behavior on Linux 5.4 | [Baseline](#baseline) |
@@ -88,12 +92,12 @@ publication, cancellation and watches. No kernel minimum or storage change.
 ### Input And Network Providers
 
 Guest TUN/TAP uses namespace-owned lwIP and the typed device provider, not
-host `/dev/net/tun`, Android VPN APIs or host `CAP_NET_ADMIN`. Its advertised
-ioctls predate 5.15. Socketpairs, eventfd, timerfd and epoll drive bounded IO on
+host `/dev/net/tun`, Android VPN APIs or host `CAP_NET_ADMIN`. Shroot handles the
+guest ioctls. Socketpairs, eventfd, timerfd and epoll drive bounded IO on
 the existing network loop; no newer kernel primitive is required. Virtio-net
 headers, endian/size controls, checksum completion and TCPv4/TCPv6 segmentation
 are implemented in the packet adapter, not delegated to a host TUN driver.
-Legacy bridge, interface-list and ARP ioctls also predate 5.15. Unsupported
+The guest network model also handles bridge, interface-list and ARP ioctls. Unsupported
 offloads and device options fail explicitly. Coverage: `test_lwip_context`,
 `test_network_tun`, `test_network_ethernet.py`, rootless Docker/Podman with stock
 slirp4netns, OpenVPN and a libvirt-managed VM network.
@@ -119,16 +123,22 @@ The optional gamepad bus uses baseline Unix stream/datagram socketpairs,
 eventfd, poll/epoll, SCM credentials and the existing typed descriptor transport.
 Evdev/joydev/uinput and udev discovery are guest providers; no native uinput
 permission, input-driver module, device-node creation or global kernel uevent
-subscription is required. The exported input ioctls predate 5.15. Unsupported
+subscription is required. Unsupported
 device classes fail explicitly. `test_input_devices`, `test_input_uinput`,
 `fs_dispatch --input` and the guest/SDL fixtures cover these boundaries.
+
+The optional [USB device provider](namespace-providers.md#usb-device-provider)
+uses a Unix stream and SCM_RIGHTS for discovery and per-open usbfs descriptors.
+The launcher grants access. Data and ioctls use the actual device FD and
+retain host restrictions. The [hardware check](tests/README.md#usb-hardware-check)
+requires an authorized device, not a higher kernel minimum.
 
 The namespace-local nftables adapter implements a supported subset of the
 [Linux 5.15 nfnetlink ABI](https://github.com/torvalds/linux/blob/v5.15/include/uapi/linux/netfilter/nfnetlink.h)
 over the existing Unix datagram carrier. Generation, tables/chains/rules/sets and
 atomic batches require neither host NETLINK_NETFILTER permission nor CONFIG_NF_TABLES.
-`network_flow` and `network_forward` apply IPv4 TCP/UDP flow filtering and NAT
-using ordinary sockets, epoll, eventfd and nonblocking IO, all predating 5.10.
+`network_flow` and `network_forward` apply TCP/UDP flow filtering and NAT for
+IPv4 and IPv6 using ordinary sockets, epoll, eventfd and nonblocking IO.
 Unsupported expressions fail before publication; direct-flow revocation returns
 `EBUSY`, and native backing ports are not kernel-firewall isolated.
 `test_network_nft` covers protocol framing, atomicity and nonblocking reply
@@ -144,7 +154,7 @@ and existing socket/relay owners. They introduce no newer host dependency.
 Cooperative-entry callers use iteration-bounded spinning followed by the existing
 futex handshake, without a borrowed clock mapping or hardware timer dependency.
 The separate worker retains its monotonic clock and time-bounded service budget.
-These mechanisms predate 5.10. Cooperative runtime/libc fixtures cover execution,
+Cooperative runtime/libc fixtures cover execution,
 cancellation and filter fallback; the debugger fixture also runs stock Callgrind,
 whose loader removes the initial vDSO mapping. No shared-service prerequisite is
 added.
@@ -187,7 +197,7 @@ the packaged RTKit fixture records scheduler `EPERM` rather than masking it.
 Launch cancellation uses baseline `timerfd_create(CLOCK_MONOTONIC)` and
 `timerfd_settime` in the supervisor's existing poll loop. The descriptor is lazy
 for unbounded launches; admission errors fail that launch, never shared services.
-`test_resources.py --case launch-cancel` covers idle/busy, dumpable/protected
+`--case launch-cancel` covers idle/busy, dumpable/protected
 groups, ignored TERM, exact reaping and the distinction from cleanup failure.
 
 `namespace_landlock.c` answers the guest filesystem ABI query with version 1.
@@ -373,7 +383,7 @@ a competing `fork`. It also reads two bits in one bitmap word through
 the live shared table. After the first bit becomes set, the other must
 already be set; the reverse observation could straddle a successful mark.
 CTest's `guest_fd_range_*` groups (or `tests/test_resources.py BUILD --case fd-range`
-for a selected executor) exercises the private batch, shared ranges and
+for a selected executor) exercise the private batch, shared ranges and
 pending `accept4` reservations in both Base and Lazy. Admission is checked
 per launch; the component test covers the journal, not guest execution.
 `range-reserved` requires the flag on the eventual descriptor, not just
@@ -555,8 +565,9 @@ For example, use `--runtime-guest BUILD/libshroot_guest_resource_guest.so
 --guest-args exec-custody /tmp` to check re-exec with a surviving shared-table
 peer. Add `--base` before `--guest-args` for Base entry. Add `--outer base`
 or `--outer lazy` to execute the same fixture inside an independent enclosing
-Shroot store. Use `--fixture` with the same `--guest-args` for the native
-control, with no Shroot layer. The runner records the arguments and, for
+Shroot store. For the native control, use the same binary with
+`--fixture BUILD/libshroot_guest_resource_guest.so --guest-args exec-custody-native /tmp`.
+The runner records the arguments and, for
 store-backed runs, checks the initial admissions against the requested modes
 in outer-to-inner order. The `machine-entry=1` line from `--runtime-probe`
 is not an entry receipt. `SHROOT_ENTRY_ADMISSION` distinguishes requested
@@ -628,28 +639,16 @@ records the accelerator and does not fall back silently. In particular,
 wall-clock limits on nested CTest commands can expire under TCG even when
 the same fixture and runtime pass on KVM.
 
-On ARM64 QEMU with Debian 5.10.223 (`5.10.0-32-arm64`) and Ubuntu 5.15.225
-(`5.15.0-208-generic`), the Alpine 3.23 minirootfs runs `apk info -e musl`,
-a shell pipeline and a copy/compare, in both Base and
-Lazy and in Lazy inside Base. Debian trixie-slim runs `dpkg-query -W libc6`
-and a GNU tar create/delete/extract/content check in both modes and in Base
-inside Lazy. These are distribution smoke tests, not the full nested suite
-or Android firmware measurements.
-
-The same L1 CTest selection passed 305/305 on each kernel
-(ARM64 QEMU/HVF, 4 KiB pages, UID 1000, ext4 snapshot, Lazy admitted,
-`-j 1 -LE 'benchmark|recursive'`). The reports identify the fixture and
-supervisor by SHA-256 prefixes `15a4c8fcc26a` and `1684ff378871`. They record
-admission, not per-call statistics.
-
-The full L2 runs (outer Base, inner Lazy) had failures on both kernels.
-Every failing case passed in a later full or focused run. Those runs used
-different builds and do not establish a full L2 pass on one build. See the
-[test guide](tests/README.md#arm64-kernel-comparison) for checks and evidence.
+For distribution smoke tests, run `apk info -e musl`, a shell pipeline and a
+copy/compare in Alpine. In Debian, run `dpkg-query -W libc6` and check file
+contents after a GNU tar create/delete/extract cycle. Exercise both entry
+modes and at least one nested combination. These checks do not replace a
+[matched CTest run](tests/README.md#arm64-kernel-comparison).
 
 A passing exec test alone does not qualify application FD publication.
 `proc-custody /tmp` checks self and foreign image opens, including readable
-snapshots after the target is reaped. The same fixture passes on ARM64 5.10.223
+snapshots after the target is reaped. Use `proc-custody-native /tmp` outside
+Shroot: native proc files are live, not snapshots. The guest fixture passes on ARM64 5.10.223
 and 5.15.30 with Base, Lazy and direct-root entry. `proc-open-slots /tmp`
 checks foreign opens with zero or one available descriptor.
 
@@ -827,9 +826,9 @@ there is no new allocation syscall, loader dependency or kernel capability.
 Notification read-window batching relies on the baseline listener poll and
 RECV cancellation contract, not on O_NONBLOCK (RECV does not honor that flag).
 `namespace_broker.c` is the sole receiver and checks zero-time POLLIN before each
-additional receive. On cancellation after readiness, Linux 5.10 and 5.15 consume the
-pending request count and returns ENOENT when no INIT notification remains;
-it does not wait for a future guest call. The native notification-lifecycle
+additional receive. On Linux 5.10 and 5.15, a receive after cancellation
+consumes the pending request count and returns ENOENT when no INIT notification
+remains, without waiting for a future guest call. The native notification-lifecycle
 fixture repeats that exact readiness/cancellation/receive ordering 32 times,
 holding the child before its next syscall, and checks readiness is then clear.
 The guest `listener-interrupt` case in `native_suite` exercises the same
@@ -852,7 +851,7 @@ preserved orig_x0, before normal fstat decoding. Confirmed replies avoid another
 register read at the retained syscall-exit stop. Interrupted notification delivery
 retains the completed result and uses the existing shielded task-affine gate;
 protected inputs, application filters and debuggers keep their existing route.
-`test_resources.py --case fs-buffer` covers these branches, masks, CLOEXEC,
+`--case fs-buffer` covers these branches, masks, CLOEXEC,
 mutation signals, preserved registers/NZCV, file-table pressure and group termination.
 `--case fs-signals` runs the signal and shared-memory portion independently.
 `--case fs-dispatch` also checks both carriers' exact argument matching, rejected
@@ -881,17 +880,16 @@ syscall stops is never copied back into the application context.
 
 ### Cross-Process Rendezvous
 
-Private launch rendezvous reuses the registry's flags-zero pidfd, proc-descriptor
-identity and file locks, plus Unix seqpacket/SO_PEERCRED and nonblocking IO. It
-adds no newer-kernel primitive or shared-startup requirement. Discovery failure
-does not grant an alternative identity or enable application FD framing.
-Candidate message routing uses a fixed header, `SO_COOKIE`, descriptor-free
-`recvmsg(MSG_PEEK | MSG_DONTWAIT)` and a `getrandom` nonce. Scope retention shares
-existing flock leases. These operations also fit the baseline; no new pidfd
-flags, socket diagnostics or per-IO capability probe is required.
-Creation-time ancillary-format selection uses the existing IPC metadata gate,
-SQLite transaction and cookie binding. It adds no kernel primitive or probe;
-ordinary read/write remain kernel-owned.
+Production [ancillary transport](ipc-credentials.md#application-ancillary-transport)
+uses the IPC metadata gate, SQLite transactions and socket cookies. Connected
+streams retain the negotiated binding, socketpairs commit both ends together
+and named datagrams resolve the destination on send. No separate control
+handshake or per-IO capability probe is required.
+
+The [private peer fixtures](ipc-credentials.md#private-peer-agreement) test
+launch rendezvous and message routing separately. They use flags-zero pidfds,
+proc-descriptor identity, file locks, Unix seqpacket/SO_PEERCRED, `SO_COOKIE`,
+descriptor-free `recvmsg(MSG_PEEK | MSG_DONTWAIT)` and `getrandom`.
 
 ### Mount Policies And Graphs
 
@@ -921,7 +919,7 @@ additional descriptor or input buffer.
 `test_native_mounts` covers reuse, invalidation, interrupted/failed observation,
 changes during reading, escaped paths, incomplete rows and descriptor release,
 plus a real kernel-source read.
-It is included in `test_resources.py --case stores`; no newer kernel primitive
+It is included in `--case stores`; no newer kernel primitive
 or startup probe is required.
 Portable attachment graphs use the same baseline memfd interface with immutable
 `F_SEAL_WRITE` manifests, O_PATH directory rights and CLOEXEC duplication. They
@@ -1048,7 +1046,7 @@ filesystem receipts use the existing stopped-task result publication, with no
 new seccomp flag, ioctl or post-5.4 dependency.
 Sandbox-wide ordinary-IO admission uses that same GET_SYSCALL_INFO interface
 to read the real call/arguments and resume it unchanged. It retains the installed
-selectors and application filters. `test_cooperative_libc.py --sandbox` covers
+selectors and application filters. `test_cooperative_libc.py BUILD FIXTURE --sandbox` covers
 valid-FD seccomp denial, EFAULT and ordinary scalar/vector IO; resource models
 reject typed, unknown, provisional and shared-table shortcuts.
 Production proc/watch selector installation uses this task-affine owner through
@@ -1106,27 +1104,24 @@ The live inventory fixture combines those baseline operations with CLONE_FILES
 and fork, covering distinct thread groups over shared/copied tables and rollback
 after one group's application filter denies seccomp. Quiescence loans retain
 existing ptrace event/rusage and resume ownership without another kernel API.
-Logical IPv4 sysctls, including forwarding policy, use the shared typed-control transport and retained mount
-anchors; numeric values and permissions are launch-owned state, not host sysctl
-writes. They add no post-5.4 interface. Foreign proc executable selection reuses
-the existing process-image inspection, worker preparation and anonymous-image
-custody; it does not add a kernel exec or proc-FD capability requirement.
-Local typed SCM_RIGHTS custody adds a pipe EOF to the existing worker event loop;
-it needs no newer kernel API, polling loop or additional worker thread.
 
 ### Process Birth And Proc Views
 
+Foreign proc executable selection reuses process-image inspection, worker
+preparation and anonymous-image custody. It adds no kernel exec or proc-FD
+capability requirement.
+
 Managed robust-list cleanup uses baseline clone(CLONE_VM), ptrace lifecycle
 events, atomic AArch64 owner-word updates and native futex wakes. It requires
-neither host `set_robust_list` permission nor a kernel PID namespace. User and
-logical PID namespaces use the shared managed owner; Shell otherwise retains
-native registration. Private-child selection uses the existing task registry
+neither host `set_robust_list` permission nor a kernel PID namespace. Android app
+UIDs and tasks inside logical PID namespaces use this managed owner. Other
+tasks retain native registration. Private-child selection uses the task registry
 and `/proc/PID/stat`/status, not the optional `/proc/PID/task/TID/children` file.
 Exact reaping and signal preservation use wait4, rt_sigtimedwait and
-PTRACE_PEEKSIGINFO, all available before 5.10. `--case robust-futex` tests the
-component lifecycle; `test_thread_identity_runtime.py --case robust` checks
+PTRACE_PEEKSIGINFO. `--case robust-futex` tests the component lifecycle;
+`test_thread_identity_runtime.py BUILD STORE --case robust` checks
 stock glibc/musl mutexes, exec, SIGKILL, wait selection and private SIGCHLD
-exclusion. `--native-control` isolates kernel behavior from Shroot. A passing
+exclusion. `--executor shell --native-control` adds a native comparison. A passing
 6.12 device run does not qualify physical devices on 5.4, 5.10 or 5.15.
 
 PI futex words contain owner TIDs and cannot use native PI state inside a
@@ -1137,7 +1132,7 @@ propagates the acquisition result from `pthread_mutexattr_setprotocol`.
 Neither path changes the futex word or claims priority inheritance. The
 `test_thread_identity` fixture covers both libc probes, ordinary mutex fallback
 and protected tasks. This does not require host support newer than 5.4.
-The installer configures PipeWire clients, servers and WirePlumber with
+ShrootKit configures PipeWire clients, servers and WirePlumber with
 `context.data-loops` and `loop.prio-inherit = false`, including the private
 Android-audio graph and NixOS activation. This retains the data thread and
 ordinary mutex synchronization, not priority inheritance or guaranteed realtime
@@ -1218,7 +1213,7 @@ target's credentials even for the initial user namespace. A selected
 kernel-owned non-user namespace rejects the entire transaction: EPERM
 without authority in its owner, EOPNOTSUPP if a native join would be needed.
 The client fixture checks rollback, retry and retained UTS descriptors.
-`test_resources.py --case mount-namespace` covers
+`--case mount-namespace` covers
 native and tracked pidfds, duplication, descendant authority, dead targets and
 multi-namespace rollback in Base and lazy modes. Stock RootlessKit's `nsenter`
 setup is covered by the rootless Docker probe.
@@ -1282,7 +1277,7 @@ It neither reads PFNs nor requires CAP_SYS_ADMIN. Proc access is captured before
 nondumpable state and cannot be reused for a forked address space. Missing
 access, unknown VMA flags and unsupported mapping types fail preparation without
 replacing the original mapping. The kernel retains COW, truncation and DONTNEED
-semantics. `test_resources.py --case private-memory` covers the memory owner and
+semantics. `--case private-memory` covers the memory owner and
 native/guest preparation under User and Shell, including retained access after
 PR_SET_DUMPABLE=0, supervisor source capture, exact child-mm ownership and partial
 proc-capture FD exhaustion. Direct source capture uses the existing task-descriptor
@@ -1345,8 +1340,11 @@ firmware execution-policy rejection remains an error, not an implicit elevation.
 Direct-root execution retains the program and loader under one descriptor-table
 turn. Without `pidfd_getfd`, positioned ELF reads can use the pinned regular
 file. If a fresh proc open is unavailable, the task exports its already opened
-descriptions. `test_svc_patch.py --section images` covers replacement, unlink
+descriptions. `test_svc_patch.py BUILD --section images` covers replacement, unlink
 and re-execution of a sealed memfd through `/proc/self/exe`.
+
+Local typed SCM_RIGHTS custody adds a pipe EOF to the worker event loop;
+it needs no newer kernel API, polling loop or additional worker thread.
 
 Portable backing custody uses the same sealed-manifest primitive and transfers
 existing root/lower directory descriptions through SCM_RIGHTS. CLOEXEC duplication
@@ -1418,13 +1416,14 @@ For internal mapping verification the supervisor copies the stopped helper's
 already opened maps descriptor with `md_task_descriptor_copy` when permitted.
 Otherwise the helper transfers that same open description over its private
 channel. Neither route changes the quota on application `SCM_RIGHTS` sends.
-`fd_table_observation` uses task-captured proc-FD directory iteration, `lseek`,
+
+The alternative `fd_table_observation` fixture uses proc-FD directory iteration, `lseek`,
 `getdents64` and the existing `PTRACE_EVENT_EXIT` stop. It observes the table before
 `exit_files`, not after reaping. For examples of this baseline behavior, see
 Linux 5.15 [proc iteration](https://github.com/torvalds/linux/blob/v5.15/fs/proc/fd.c)
 and [exit ordering](https://github.com/torvalds/linux/blob/v5.15/kernel/exit.c).
-Denied capture/iteration remains an explicit guest-operation failure, not an
-empty receipt or a shared-service prerequisite. `--case fd-observation` covers
+Failed capture or iteration is an error, not an empty receipt. Production
+annotated returns do not use this scan. `--case fd-observation` covers
 the device policy, production private-table capture and cancellation, partial
 control faults, protected/shared-table receivers, quotas and fatal exit. The
 typed capture request reuses the same helper lifecycle, clone flags, private
@@ -1438,7 +1437,7 @@ callers, filters, full tables, cancellation, name replacement and `/dev/full`
 custody. `test_device_bind.py` checks guest device binding independently of
 that native probe. Guest mount IDs come from the retained attachment, not
 the host carrier. No post-5.4 primitive or privilege change is required.
-This is an alternative observation fixture, not the guest annotated-return path.
+
 Production annotated return uses the existing mapped kernel receipt and
 SCM_RIGHTS, including O_PATH, without proc-table capture or ADDFD_SETFD. Filtered
 input capture uses ADDFD only for admission of a table-owned channel.
@@ -1451,10 +1450,9 @@ limit; `rights-receiver-batch-reset` and `rights-receiver-pair-reset` check
 slot order across messages after a table sweep.
 `fd_channel.c` uses atomic SEND when available. With checked delivery it
 records the installed endpoint before replying and reuses that endpoint
-on retry. The exact gettid notification gate still evaluates application
-filters. Mapped export-channel admission, task-affine ADDFD results and private-helper
-admissions use the same gettid mechanism rather than depending on application
-prctl policy. A protected PID-namespace fixture denies prctl and verifies cold
+on retry. Guest policy applies to the original operation. Explicit channel
+admission uses the exact `gettid` notification gate and retains real host
+denials. A protected PID-namespace fixture denies prctl and verifies cold
 metadata export, a returned mount-table FD and bidirectional native-peer
 credentials. Unix PID snapshots use the existing logical process identities and
 SCM transport; no kernel PID namespace or newer credential API is required.
@@ -1510,7 +1508,11 @@ NOFILE and signal delivery; limits come from the existing process owner.
 
 ### Network Configuration
 
-`network_tc` implements the pre-5.15 RTM_*QDISC/TFILTER ABI for interface-owned
+Logical IPv4 sysctls, including forwarding policy, use typed controls and
+retained mount anchors. Values and permissions belong to the launch;
+changing them does not write host sysctls.
+
+`network_tc` implements the guest `RTM_*QDISC` and `RTM_*TFILTER` ABI for interface-owned
 HTB direct queues and fixed-offset IPv4 u32/csum actions. It uses the existing
 managed Ethernet fabric, not host qdiscs, raw sockets or newer kernel APIs.
 Bandwidth classes and unsupported classifiers/actions fail with EOPNOTSUPP;
@@ -1529,20 +1531,6 @@ baseline; no reader/writer endpoint is retained. `--case mount-namespace`,
 Chromium and glycin cover these paths under shell identity.
 Native statx may return mount ID zero for anonymous objects; the adapter retains
 that result instead of treating it as a failed mount lookup.
-The logical v2 freezer uses existing PTRACE_INTERRUPT stops and eventfd wakeups,
-not host cgroup permissions or injected SIGSTOP. `test_cgroup_guest` covers
-freeze/thaw, nested membership and newborn tasks; stock CUPS exercises Snap's
-freezer workflow. No post-5.4 interface is added.
-
-`cgroup_resources` reads baseline per-thread proc stat/status and
-`sched_getaffinity` only for requested accounting or machine-set discovery.
-CPU/memory policies and sampled `memory.peak` are userspace interfaces, not
-dependencies on host cgroup controller files. Hierarchical `pids.max` uses existing
-birth reservations and reap ownership. `test_resources.py --case cgroup` covers
-Base/lazy entry, controller replacement, policy validation, RSS deduplication,
-terminal CPU accounting, threads, clone3, quota failures, watches and zombies;
-the same suite runs with `--kernel-profile linux-5.15`. No host cgroup access or
-new kernel facility is required.
 
 Managed `/proc/net/route` and `/proc/net/ipv6_route` snapshots use the existing
 network namespace model and baseline proc formats. `/proc/swaps` describes an
@@ -1618,21 +1606,29 @@ copy obtains the host's socket-specific errno without replacing the live filter.
 The `socket-filter-copy` C case compares the failure with a native socket and
 checks the retained program. Packet sockets in `network_ethernet` use the same queues
 and virtual interface model; no host AF_PACKET or CAP_NET_RAW is acquired.
-`PACKET_IGNORE_OUTGOING` is a guest setting (introduced upstream before 5.15),
-not a newer host requirement. `test_socket_filter.c`, `test_netlink_filter.c`
+`PACKET_IGNORE_OUTGOING` is a guest setting, not a host requirement.
+`test_socket_filter.c`, `test_netlink_filter.c`
 and `test_network_ethernet.{c,py}` exercise admission, filtering, descriptor
 lifetime, virtual delivery and negative namespace/capability cases. Queue buffer
 force options retain the host kernel's capability checks, including EPERM under
 shell identity; an emulated guest capability cannot enlarge the host limit.
 
-Namespace-handle bind mounts use retained typed providers, baseline sealed
-memfd carriers, O_PATH and descriptor duplication. They do not call host mount
-or setns and introduce no post-5.4 dependency. Carrier reads are never reopened
-through proc: the retained description supplies the descriptor, as for anonymous
-ELF images. `--case mount-namespace` covers path/FD aliases, owner exit, recursive
-bind, copy-cycle prevention, authority and repeated lazy retirement.
-
 ### Cgroups And Device Policy
+
+The logical v2 freezer uses existing PTRACE_INTERRUPT stops and eventfd wakeups,
+not host cgroup permissions or injected SIGSTOP. `test_cgroup_guest` covers
+freeze/thaw, nested membership and newborn tasks; stock CUPS exercises Snap's
+freezer workflow. No post-5.4 interface is added.
+
+`cgroup_resources` reads baseline per-thread proc stat/status and
+`sched_getaffinity` only for requested accounting or machine-set discovery.
+CPU/memory policies and sampled `memory.peak` are userspace interfaces, not
+dependencies on host cgroup controller files. Hierarchical `pids.max` uses existing
+birth reservations and reap ownership. `--case cgroup` covers
+Base/lazy entry, controller replacement, policy validation, RSS deduplication,
+terminal CPU accounting, threads, clone3, quota failures, watches and zombies;
+the same suite runs with `--kernel-profile linux-5.15`. No host cgroup access or
+new kernel facility is required.
 
 Logical `CLONE_NEWCGROUP`, namespace handles/ioctls and `setns` use the same
 resource transactions and control-file carriers. Captured hierarchy roots and
@@ -1642,24 +1638,23 @@ mounted proc, clone/unshare/setns, retained handles, removed roots, owner checks
 and `fsopen` capture under UID 2000.
 
 Named v1 membership hierarchies (`none,name=NAME`) use the same `cgroup` owner,
-typed controls and pre-5.15 mount/fsconfig ABI. They require no host cgroup
+typed controls and guest mount/fsconfig ABI. They require no host cgroup
 mount or newer kernel. The guest cgroup tests cover name validation, independent
 memberships, repeated legacy/FD mounts, fork, namespace-root capture and retired
 controls. Release agents and unsupported controller combinations fail explicitly.
 
-Logical cgroup-device BPF uses the userspace ABI available before 5.15, sealed
-memfd carriers and the existing control-FD delivery/ownership contract. It never
+Logical cgroup-device BPF uses sealed memfd carriers and the shared
+control-FD delivery and ownership contract. It never
 calls host bpf or requires CAP_BPF, native cgroup hooks, BTF or a newer kernel.
 `cgroup_program`, `bpf_map`, `fs_handle`, `namespace_bpf` and `fs_bpf` own this permissive bookkeeping.
-Hash-map CRUD, key iteration, map-ID lookup and program-held map references use
-the pre-5.15 BPF ABI. Bounded map memory belongs to the launch's cgroup registry;
+Hash-map operations, key iteration, map-ID lookup and program-held map references
+use guest BPF commands. Bounded map memory belongs to the launch's cgroup registry;
 descriptor duplication and SCM_RIGHTS use the same sealed control carriers as
 programs. Map lookups and stack instructions are admitted as program metadata,
 not executed in Android or advertised as device-policy enforcement.
 Instruction queries retain the admitted bytecode with map IDs rather than host
 pointers; variable-length replies copy only the requested prefix. Metadata-only
-queries do not transfer instructions. This uses the pre-5.15 program-info ABI,
-not host JIT or BTF support.
+queries do not transfer instructions.
 Unsupported commands/features fail explicitly rather than falling through to
 the host. The `guest_cgroup_bpf` CTest and `test_cgroup_bpf.py` store runner use
 the same native fixture for program/attachment lifetime, protected exec,
@@ -1669,6 +1664,13 @@ bad-pointer returns, shared descriptor identity, program-held map lifetime and
 two-stage instruction queries with short buffers, short ABI and invalid pointers.
 
 ### Mount API And Transient Filesystems
+
+Namespace-handle bind mounts use retained typed providers, baseline sealed
+memfd carriers, O_PATH and descriptor duplication. They do not call host mount
+or setns and introduce no post-5.4 dependency. Carrier reads are never reopened
+through proc: the retained description supplies the descriptor, as for anonymous
+ELF images. `--case mount-namespace` covers path/FD aliases, owner exit, recursive
+bind, copy-cycle prevention, authority and repeated lazy retirement.
 
 The descriptor mount API (`fsopen`, `fspick`, `fsconfig`, `fsmount`, `move_mount`,
 `mount_setattr`) follows
@@ -1680,10 +1682,9 @@ origin/ADDFD/SCM_RIGHTS delivery mechanisms. No newer kernel interface is needed
 for inode-backed filesystems, proc, sysfs, devpts and binfmt_misc. Read-only
 reconfiguration affects the superblock, not a separate `MOUNT_ATTR_RDONLY`
 placement. A sealed lower-only overlay cannot become writable. Persistent
-inode stores deny future writes without revoking existing
-writable descriptions or shared mappings (see namespace-providers.md).
-It never forwards privileged mount operations to Android. Other filesystem
-reconfiguration is explicitly unsupported.
+inode stores deny future writes without revoking [existing writable descriptions
+or shared mappings](namespace-providers.md#logical-filesystems). Other
+filesystem reconfiguration is explicitly unsupported.
 Provider superblock read-only policy follows aliases, namespace copies, live
 control descriptors and exported host projections through the existing sealed
 policy mapping. The imported mapping grants observation, not remount authority.
@@ -1751,7 +1752,7 @@ link and retains its original mount policy; it never changes dumpability or
 requires pidfd_getfd permission. `test_proc_policy.py` covers protected metadata,
 reopening, directory reads and no-follow link identity. Signal delivery after
 guest ptrace uses the existing GETSIGINFO/SETSIGINFO primitives and target PID
-view; `test_thread_identity_runtime.py --debuggers` covers libc's set-ID signal
+view; `test_thread_identity_runtime.py BUILD STORE --debuggers` covers libc's set-ID signal
 handshake across debugger/target namespace boundaries.
 
 `open_tree` and `STATX_ATTR_MOUNT_ROOT` use the same logical mount identity and
@@ -1781,9 +1782,9 @@ caller's PID view without passing unknown guest IDs to host process groups.
 `--case devpts` covers error ordering, background setters and both PID views.
 `test_terminal_attributes.py` exercises the extended ABI through CPython.
 
-`sysfs_view` retains the existing logical network owner and exposes its loopback
-state through typed control files, O_PATH provenance and a private native name
-tree. Legacy mount and fsopen share this provider; no host sysfs mount or
+`sysfs_view` exposes the logical network's interfaces, bridges and ports
+through typed control files, O_PATH provenance and a private native name tree.
+Legacy mount and fsopen share this provider; no host sysfs mount or
 post-5.4 API is used. `test_sysfs.py` covers namespace authority and capture,
 live netlink updates, retained/bound files, cgroup nesting, unsupported mutations,
 stock util-linux mounting and repeated detached retirement under UID 2000.
@@ -1804,6 +1805,7 @@ matching host requirement. Unadapted guest syscalls retain native errors.
 
 | Interface | Owner and checks | Behavior without host support |
 | --- | --- | --- |
+| `clone3` extensions: `set_tid`, `CLONE_CLEAR_SIGHAND`, `CLONE_INTO_CGROUP` | [Process birth](#process-birth-and-proc-views), `clone_call`, `supervisor_descriptors.c` and `supervisor_task.c`; `test_clone3.py`. | Resolve logical PIDs and cgroup placement before birth. Forward only host fields. If native disposition reset is unavailable, reset caught handlers in the stopped child before guest entry. Explicit native PID requests still require host support. |
 | `SECCOMP_USER_NOTIF_FLAG_CONTINUE` (5.5) | Notification, namespace and watch brokers; `test_notification_result` and guest listener tests. | A rejected continuation has executed no IO. Revalidate the live request and delegate, or finish a known scalar query. |
 | `openat2` and resolve flags (5.6) | `host_open.c`, native read provider; host-open and guest resolver tests. | [Pinned path resolution](#host-opens-and-filter-admission) or task-affine dispatch. Never turn a denied constrained open into an unconstrained one. |
 | `pidfd_getfd` (5.6) | `task_descriptor.c`, descriptor and task owners; capture, debugger and quota tests. | Transfer the same open description through the owning table when authorized. A pidfd alone grants no access. |
@@ -1829,12 +1831,12 @@ precedence; availability of these syscalls on the host does not change this poli
 | Interface | First upstream kernel | Owner and purpose | Behavior without it |
 | --- | --- | --- | --- |
 | `F_DUPFD_QUERY` | 6.10 | `ofd_order.c` compares open descriptions for [directory cursor ordering](#native-storage). `test_ofd_order` covers exact and conservative ordering. | Only initial `EINVAL`, `ENOSYS`, `EPERM` or `EACCES` select inode ordering without `kcmp` or merged offsets. Later exact-comparison errors propagate. |
-| `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` / `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` | 6.0 | Graphics DMA-BUF fence bridge; `render_device.c` probes allocation/export/poll/import once per Turnip-enabled launch. Check strict and completion-owned admission separately from GPU ordering, idle release and cancellation under Wayland. | `turnip-completion-v1` permits Mesa completion plus compositor-held read leases only after successful allocation and `ENOTTY`/`ENOSYS` on sync-file export. Legacy DMA-BUF validation and readiness are still required; `EPERM` is not absence. The older `turnip` profile remains bridge-only. Modern ioctls retain the native GPU dependency path. Neither profile is a Shroot startup prerequisite. |
+| `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` / `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` | 6.0 | Graphics DMA-BUF fence bridge; `render_device.c` probes allocation/export/poll/import once per Turnip-enabled launch. Check strict and completion-owned admission separately from GPU ordering, idle release and cancellation under Wayland. | `turnip-completion-v1` permits Mesa completion plus compositor-held read leases only after successful allocation and `ENOTTY`/`ENOSYS` on sync-file export. DMA-BUF validation and readiness are required; `EPERM` is not absence. The `turnip` profile requires the sync-file bridge. Modern ioctls retain the native GPU dependency path. Neither profile is a Shroot startup prerequisite. |
 | `PIDFD_THREAD` | 6.9 | `task_descriptor.c` owns pidfd acquisition; `supervisor_descriptors.c` owns ordered table capture; `task_lifetime.c` owns exact-thread liveness. | Without the flag, capture can use a leader's pidfd only under a running turn on the identical file table; otherwise export from the caller. Exact-task clients without that proof never use another task. Liveness retains `/proc/<tid>/stat`: a process pidfd observes group death, not exact-thread death. |
 | `pidfs` filesystem identity | 6.9 | `fd_filesystem.c` supplies statfs metadata for an actual retained pidfd when Android denies native fstatfs. It identifies the kernel object and compares its superblock with anon_inodefs; it does not grant process access. `test_kernel_baseline.c` compares native and denial-injected results; `test_proc_root_guest.py` covers proc aliases, duplicates, peer pidfds and protected callers. | For anon_inodefs pidfds, a reference FD on the same mount supplies the actual statfs. If access to that mount is also denied, use baseline simple_statfs with zero FSID. Non-pidfd denials remain errors. |
 | `SECCOMP_IOCTL_NOTIF_SET_FLAGS` / `SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP` | 6.6 | `namespace_broker.c`: optional notification scheduling hint. | Failed ioctl leaves normal notification wakeups enabled; no permission or affinity change. Success does not guarantee CPU co-location: the scheduler still owns placement, and not every FD-install completion uses this hint. |
 | `fchmodat2` | 6.5; `AT_EMPTY_PATH` in 6.6 | `namespace.c` translates store metadata through the worker. `host_file.c` owns chmod of retained native objects for proc aliases and native mounts. `file_calls.c` also has a native direct-backend path. | Logical metadata and retained native objects use baseline primitives; O_PATH remains valid and retained symlinks are rejected without following their targets. Direct native syscall passthrough retains ENOSYS/flag errors. `test_host_open` and the native-metadata guest fixture cover retained-object behavior. |
-| `setxattrat`, `getxattrat`, `listxattrat`, `removexattrat` | 6.13 | `file_calls.c` decodes the versioned guest arguments and dirfd/empty-path selection into the shared xattr provider. `test_resources.py --case xattr` covers store metadata, native attachments, direct execution and original guest seccomp selectors. | No new host syscall is used: existing namespace metadata and legacy native xattr calls serve both ABI generations. Ordinary legacy calls retain their existing worker path. |
+| `setxattrat`, `getxattrat`, `listxattrat`, `removexattrat` | 6.13 | `file_calls.c` decodes the versioned guest arguments and dirfd/empty-path selection into the shared xattr provider. `--case xattr` covers store metadata, native attachments, direct execution and original guest seccomp selectors. | No new host syscall is used: existing namespace metadata and legacy native xattr calls serve both ABI generations. Ordinary legacy calls retain their existing worker path. |
 | `open_tree_attr` | 6.15 | `namespace_mount_fd.c` and `fs_mount_change.c` extend the shared tree-open operation with mount attributes committed before FD publication. `test_mount_api.py` covers detached/attached trees, recursive policy, validation and failed-clone cleanup. | The logical mount provider uses baseline descriptor operations, not the new host syscall. Existing mount attribute restrictions, including unsupported ID mapping, remain explicit. |
 | `SO_PEERPIDFD` | 6.5 | `test_proc_root_guest.py`: optional coverage of native peer-pidfd fields in logical fdinfo. | ENOPROTOOPT/EINVAL/ENOSYS skips only this optional acquisition; baseline pidfd_open and fdinfo assertions still run. This is not a runtime prerequisite. |
 | `SO_PASSPIDFD` / `SCM_PIDFD` | 6.5 | `socket_control.h`, `ipc_io_host.c`, `task_receive.c`, `socket_ancillary.c` and `fs_wire.c`: receive, custody, CLOEXEC publication and cleanup of kernel-generated pidfds. An authenticated brokered sender carries its original flags-zero pidfd (baseline 5.3), never substitutes the broker's PIDFD. `ipc-peer` checks cleanup on rejected private packet reads and peeks; `ipc-ancillary` compares native/guest scalar, batch, peek, truncation, filtered receives and exact sender identity; with systemd, verify notification delivery and FD-store recovery after restart. | The socket option retains native ENOPROTOOPT/EINVAL when unavailable; no synthetic support or startup requirement. The optional pidfd fixture reports that absence; ordinary credential and rights tests still run. Negative pidfd payloads remain errno values, not owned descriptors. |
@@ -1960,7 +1962,7 @@ OCI services and render runners. Other runners using `test_oci_services.Suite`
 can select it with `SHROOT_TEST_KERNEL_PROFILE=linux-5.15`. They require an
 explicit fixture build; installed APK helpers are not silently substituted.
 Native controls and standalone component tests remain unmodified unless
-explicitly run with `kernel_baseline --host NATIVE-FIXTURE`.
+explicitly run through the [kernel profile launcher](tests/README.md#kernel-profiles).
 
 This is a host capability ceiling, not a kernel emulator. Existing syscall
 semantics, pidfs identity, statx result masks, scheduling, SELinux and guest-native
@@ -1971,7 +1973,7 @@ to the inventory and extend this profile or their focused tests as appropriate.
 Profile timings include the test filter and measure fallback costs on the actual
 host, not predicted performance on an older kernel.
 
-`test_resources.py --case kernel-baseline` compares native capabilities and this
+`--case kernel-baseline` compares native capabilities and this
 profile, with both Base and lazy SVC. It executes the resource model plus
 production private-thread proc capture and mapped descriptor/data/import
 workflows. Exact-task handle cases include
@@ -2006,7 +2008,7 @@ independent shell execution separately from guest admission.
 
 ### Optional Probe Coverage
 
-`test_resources.py --case pidfd-table` is a separate 6.9+ feasibility check,
+`--case pidfd-table` is a separate 6.9+ feasibility check,
 not part of the baseline suite or production adapter. Sixteen cases cover
 same-group private-table getfd with ordinary/nondumpable tasks, zero to three
 available result slots, shared file offset, O_PATH, helper filter death and
@@ -2021,7 +2023,7 @@ chmod handles logical objects, native attachments and borrowed proc-FD targets w
 direct passthrough preserves the host error. It does not certify arbitrary guest
 libraries or replace execution on physical devices running 5.4, 5.10 or 5.15.
 
-`test_resources.py --case fd-messages` includes an optional exact Unix-socket
+`--case fd-messages` includes an optional exact Unix-socket
 diagnostic probe. The request and inode/cookie validation are already present in
 [Linux 5.15](https://github.com/torvalds/linux/blob/v5.15/net/unix/diag.c#L243-L305),
 but the tested shell policy returns EACCES. This probe is not a runtime dependency;
@@ -2110,8 +2112,9 @@ FD generation before retiring a borrowed slot; only an uninterrupted table turn
 can refresh that generation after its own close. Shared-table replacement and
 filtered/unfiltered native-wait fixtures cover these paths.
 
-ARM64 PTRACE_SYSEMU and its pre-seccomp ordering exist in Android common 5.15;
-PTRACE_INTERRUPT/SEIZE and GET_SYSCALL_INFO predate the 5.4 minimum.
+Checkpoint admission requires ARM64 PTRACE_SYSEMU before seccomp evaluation,
+PTRACE_INTERRUPT/SEIZE and GET_SYSCALL_INFO. Verify those operations on the
+target kernel; a profile cannot supply missing ptrace semantics.
 The guest-only startup private-helper probe exercises
 the restricted owner; rejection is a native runtime failure, never a reason to
 disable an unrelated host service or silently fall back to signal-forcing BRKs.
@@ -2144,7 +2147,8 @@ markers is not a fix for faulting memory access.
 ### Lazy SVC And Publication Coverage
 
 The default [lazy-entry owner](tests/svc-rewriting.md)
-(`SHROOT_MACHINE_ENTRY=0` selects Base) uses no hardware-breakpoint experiment. `svc_runtime.c` prepares private frames and nearby RX pools;
+(`--env SHROOT_MACHINE_ENTRY=0` selects Base with `shroot exec`) uses private
+frames and nearby RX pools prepared by `svc_runtime.c`.
 `svc_registry.c` publishes a single SVC replacement through baseline
 PTRACE_POKETEXT after actual syscall execution. It requires HWCAP_ATOMICS,
 4/16/64 KiB-aligned frame/guard layout, MAP_FIXED_NOREPLACE (4.17) and firmware permission

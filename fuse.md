@@ -224,16 +224,16 @@ shared-mapping write/truncate visibility across opens and fork, write protection
 and carrier FD limits. Application checks with stock clients under Android
 UID 2000 cover:
 
-- `rofiles`: mutations, concurrent append, `F_SETFL`, positional IO, inotify
+- rofiles-fuse: mutations, concurrent append, `F_SETFL`, positional IO, inotify
   lifetimes and daemon-wait cancellation. Ordinary operations use stock cache
   TTLs; a separate zero-TTL mount verifies actual daemon waits across
   SIGSTOP/SIGCONT, descriptor reuse and daemon death.
-- `portal`: stock document export, Flatpak read/write and live revocation.
-- `session`: production graphical-wrapper cleanup with live document exports,
+- Document portal: stock document export, Flatpak read/write and live revocation.
+- Session cleanup: production graphical-wrapper cleanup with live document exports,
   an unrelated FUSE provider, daemon death and a foreign mount that must remain
   attached. Checks source-file preservation and command exit status. The portal
   case uses this same wrapper instead of a test-only unmount trap.
-- `squashfs`: concurrent reads, ELF/script execution, provider-source set-ID
+- SquashFS: concurrent reads, ELF/script execution, provider-source set-ID
   metadata and nosuid suppression, shared-library loading, read-only shared mmap
   with writable shared-mapping rejection,
   private mmap interrupted by non-SA_RESTART signals with a stopped daemon,
@@ -241,7 +241,7 @@ UID 2000 cover:
   a seccomp filter rejecting invalid syscalls, noexec and a file retained through
   lazy unmount. The filter catches early-wait completion that restores registers
   before the cancelled syscall has actually exited.
-- `close`: controlled daemon errors, delayed replies, shared FD-table reuse,
+- Descriptor closure: controlled daemon errors, delayed replies, shared FD-table reuse,
   signals, caller death, replacement/range closes, debugger/exec/exit barriers and the
   connection-scoped unsupported-operation cache, with and without a guest filter.
 

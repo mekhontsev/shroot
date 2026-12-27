@@ -8,6 +8,7 @@ This configures guest networking, not the host firewall or native-kernel isolati
 - [Command Line](#command-line)
 - [Launch Profiles](#launch-profiles)
 - [Tunnels and packet observation](#tunnels-and-packet-observation)
+- [Publications](#publications)
 - [Network Namespaces](#network-namespaces)
 - [Traffic Control](#traffic-control)
 - [TUN/TAP Packet Transport](#tuntap-packet-transport)
@@ -89,7 +90,8 @@ network between independent supervisors.
 
 Bridge DNS uses a launch-private, read-only view of the installed resolver's
 usable non-loopback addresses. Prepare that resolver through the
-[environment library](library.md), or supply repeated `--dns ADDRESS` options.
+[environment library](library.md), or supply up to three distinct
+`--dns ADDRESS` options.
 Without a usable resolver, bridge startup fails instead of silently choosing a
 public service. Explicit DNS also works in host/routed modes; none rejects it.
 Use dotted decimal IPv4 without leading zeroes, including in IPv6 literals.
@@ -118,7 +120,7 @@ and a private guest namespace in one fabric: gateway bridge `10.88.0.1/24` and
 loopback and per-family default routes. Independent launches reuse
 these logical addresses without sharing ports or owners. The supervisor owns
 both namespaces; the fabric's peer list remains weak, avoiding a reference cycle.
-Routed remains a supported low-level mode, not an obsolete bridge alias.
+Routed gives the guest the uplink directly instead of preparing this bridge.
 
 Private loopback normally uses host IP sockets. Only with `--network none`
 and automatic transport,
@@ -843,8 +845,7 @@ the pending errno, not the queue. Disabling the option discards the queue.
 The queue does not independently wake a native poll or epoll waiter.
 
 The scope is logical socket admission and managed packet transport, not host
-ICMP injection. UID 2000 cannot send arbitrary host ICMP errors to external
-native peers. Established native UDP sockets do not have a synthetic ICMP error
+ICMP injection. Established native UDP sockets do not have a synthetic ICMP error
 queue or asynchronous refusal delivery; a later policy denial can discard their
 traffic. Use the packet transport when wire-level error delivery is required.
 Ordinary socket read/write remains native; these limitations must not be
@@ -985,8 +986,8 @@ ownership cycles and stale FD-reuse events; namespace/endpoint teardown and
 reactor join release all associated resources.
 
 This is flow-level compatibility, not native packet conntrack or a host firewall.
-Backing ports remain reachable outside the logical policy. There is no Android
-firewall mutation, guest daemon, external library or shared-startup prerequisite.
+Backing ports remain reachable outside the logical policy. The forwarding
+owner requires no host firewall mutation, guest daemon or external service.
 The native model tests, stock nft traffic fixture and Podman bridge fixture
 separately verify rules, data IO and lifecycle. Docker 29's nftables backend runs
 through these same operations with userland-proxy disabled; its explicit
@@ -1014,8 +1015,9 @@ and ephemeral-range settings also govern routed endpoint allocation. Ping group
 configuration does not imply an ICMP transport.
 `bridge-nf-call-iptables=1` describes the shared IPv4 bridge filtering path;
 disabling this separate hook model is unsupported, not silently accepted.
-Forwarding starts enabled only in the explicitly selected routed launch root.
-New/copied network namespaces default to zero. The boolean gates external
+Forwarding starts enabled in the routed launch root and the bridge's
+gateway, not in the bridge guest. New child namespaces default to zero.
+The boolean gates external
 destination selection through a different routing owner, without blocking that
 owner's own connections or intercepting data IO on established streams.
 Interface controls resolve a name once to a namespace-local policy lifetime.
@@ -1098,8 +1100,10 @@ Mount authorization belongs to that network namespace's user owner. The limited
 tree contains the selected namespace's `class/net` inventory, relative device/subsystem links,
 identity/MTU/flags/operstate/carrier attributes and `fs/cgroup` for separate mounts.
 Bridges expose read-only `bridge/stp_state=0`: forwarding has no STP state
-machine, and netlink does not accept enabling one. Bridge-port sysfs attributes
-remain unavailable; callers may fall back to their readiness delay.
+machine, and netlink does not accept enabling one. A bridge lists its ports
+under `brif`. Each port exposes `master`, `brport/bridge` and read-only
+`brport/state` (disabled or forwarding). Detaching and reattaching a port
+creates a new membership; the old state descriptor returns `ENODEV`.
 `network_model` supplies the same atomic link snapshot to sysfs, ioctl and
 netlink, including veth peer indices and operational state. A veth has carrier
 only when both ends are up; a bridge needs an active port. Loopback retains

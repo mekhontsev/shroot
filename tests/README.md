@@ -93,60 +93,40 @@ separately below.
 
 ### ARM64 Kernel Comparison
 
-The kernel comparison boots ARM64 kernels in QEMU (KVM or HVF), with
-4 KiB pages and an unprivileged test user (UID 1000, no effective capabilities).
-These are real kernels, not capability profiles.
+Use [ARM64 VMs](../kernel-compatibility.md#arm64-kernel-vm-checks) to compare
+real kernels, not just capability profiles. Reference kernels include Ubuntu
+5.4.0-216-generic, Debian 5.10.0-32-arm64 and Ubuntu 5.15.0-208-generic
+(4 KiB pages, UID 1000, no effective capabilities).
 
-| Kernel | L1 | L2 (outer Base, inner Lazy) |
-| --- | --- | --- |
-| Ubuntu 5.4.0-216-generic (5.4.291) | 310/310 | 310/310 in complementary sets of 4 and 306 |
-| Debian 5.10.0-32-arm64 (5.10.223) | 305/305 | 302/305 in the full run; all three failures passed on rerun |
-| Ubuntu 5.15.0-208-generic (5.15.225) | 305/305 | 299/305 and 301/305 in full runs; all seven distinct failures passed on rerun |
+1. Record runtime and fixture hashes, accelerator, storage and exact CTest
+   selection. For example, `ctest --test-dir build -N -LE 'benchmark|recursive'`
+   lists the non-benchmark, non-recursive selection for this build.
+2. Run the same selection at each requested depth. Record the entry mode at
+   each level. Reconcile by test name, not totals. A successful focused
+   retry does not establish a clean run of the whole selection.
+3. Check native controls before attributing a failure to Shroot. Include
+   descriptor delivery with a single free slot, keeping the UID-wide rights
+   budget independent of the number of open descriptors. Check the actual
+   delivery path in both Base and Lazy.
+4. Qualify distribution workloads separately. For example, use Debian with
+   systemd and Alpine with OpenRC to check service lifecycle, containers and
+   k3s. For a network policy check, repeat traffic assertions after the
+   receiving node restarts.
 
-These are per-kernel coverage results, not a single build across all hosts.
-The 5.4 L2 sets were reconciled by test name. Changes to listener ID validation
-and the last-slot test were checked separately: a full 5.4 L1 run, the
-updated inbox component and 13 affected L2 tests. The last-slot check fills
-the table, then releases one FD without lowering the UID-wide rights budget
-to the number of open descriptors. It passed with every Base/Lazy nesting
-pair on all three kernels, both normally and with the `linux-5.4` profile.
-Stock glibc and musl controls on 5.4 and 5.10 exercise the same guest ABI.
-
-Headless Debian 13 and Alpine 3.25 workloads included image operations,
-systemd or OpenRC, Docker, Podman, rootless containers, LXC, selected LTP
-tests and single- and two-node k3s. The Alpine Base checks on 5.4 and 5.10
-verify NetworkPolicy transitions before and after the receiving node restarts.
-These checks do not qualify every driver or package. Netavark IPv6 loopback
-publication and BuildKit 0.33.0 cancellation cleanup also failed in native
-controls without Shroot. BuildKit 0.34.1 passed the same cleanup check.
-Debugger fixtures are not a full distribution debugger workflow.
-
-Compare matched workloads on the same VM host. In three rounds on Pi 5
-with KVM, median Lazy FD-range times were 1.031/1.010/0.205 s on
-5.4/5.10/5.15 respectively. Marking a range costs more without native
-`CLOSE_RANGE_CLOEXEC`. Median Lazy exec times were 0.463/0.398/0.421 s.
-VM timings do not predict Android performance.
-
-On Android 16 (API 36, Linux 6.12.23, 4 KiB pages, SELinux enforcing),
-User and Shell passed `kernel-baseline` (35/35 and 36/36) with each of
-`linux-5.4` and `linux-5.10`. The 5.4 profile also passed proc custody
-(26/26 and 28/28) and ancillary IO (109/109 and 110/110). In Base and Lazy,
-both executors used the inbox, split and atomic paths respectively for
-5.4, 5.10 and 5.15. An independent private-loopback test on the three VM
-kernels exercised the same paths without profiles, including as the outer
-runtime of a nested launch.
-This is not a physical Android 5.4, 5.10, 5.15 or 16 KiB page-size result.
+A VM does not reproduce Android's inherited seccomp policy or SELinux domain.
+On Android, run the [kernel profiles](#kernel-profiles) under each target
+identity. This tests fallback selection, not the scheduler, driver or firmware
+of a phone running the corresponding kernel.
 
 ### Nested Runtime
 
 `test_nested_runtime.py BUILD --case nested` creates disposable outer and inner
 stores using the same helper binaries. All four Base/lazy combinations cover
 startup, fork/exec/wait, exit status, arguments, environment, hardlink/symlink
-metadata and descriptor isolation. `--depth 3` extends this to eight combinations
-and 24 launches. Both depths pass on the Android Termux host above.
+metadata and descriptor isolation. `--depth 3` exercises eight combinations.
 
 `--case resources` also defaults to two runtimes. It checks PID namespaces,
-message queues, device binds and descriptor metadata with routed networking.
+message queues, cgroup BPF, device binds and descriptor metadata with routed networking.
 It verifies the admitted entry mode at every level and counts Lazy completions
 in the innermost runtime. Its native control covers PID selectors only.
 
@@ -158,26 +138,16 @@ The mapping case runs the two SHM_LOCK launches under one parent. This lets
 the second launch unlock the segment while the first launch's resident is
 still alive, including when that parent is itself a guest.
 
-In the distribution test, Alpine hosts Debian. All 272 native functional cases
-completed from Debian across the full run and focused rechecks, including FIFO
-and two-layer OCI import into Debian's inode-backed temporary directory. The
-glibc runtime starts a third guest for debugger and signal tests. The recursive
-case adds a fourth guest and checks all 12 launches across the four innermost
-Base/lazy combinations. The 272 cases do not all run in the fourth guest.
+To exercise a musl-built supervisor and worker, build Shroot with Alpine's
+own toolchain inside an Android-hosted Alpine environment. Use it to start
+Debian and run the glibc build there. A debugger or signal fixture that
+launches one more guest exercises three runtimes; the default nested case
+exercises four. Running a musl application alone does not test a musl-built
+runtime.
 
-These are functional results, not first-level timing guarantees. The RPC
-fixture checks 1,000 consecutive descriptor exchanges at every depth; its
-separate `stress` mode runs 100,000. Fourth-level launches took 37-68 s each; qualification used
-longer test deadlines and a longer filesystem-worker startup deadline in the
-measurement build. These checks do not cover nested execution on 16 KiB pages
-or the full distribution GUI/container matrix.
-
-Alpine 3.23.8 running inside the Android-hosted runtime builds Shroot with GCC
-15.2 and its stock musl toolchain. The standalone checks cover the
-installed/relocated bundle, netlink descriptor admission, Base/lazy nested
-launches, debugger and signal controls. The outer runtime keeps the Termux UID;
-guest root is logical. This covers a musl-built supervisor and worker, not only
-musl applications running under an Android-built runtime.
+The RPC fixture checks 1,000 descriptor exchanges at every depth; its separate
+`stress` mode runs 100,000. Keep the workload unchanged when increasing the
+observer's time budget.
 
 `--case debugger` exercises the same C scenarios used by
 `test_debugger_runtime.py`: syscall-info mutation, signal interruption of
@@ -204,8 +174,9 @@ and machine-context fixtures under Base and lazy entry, including ignored signal
 and interrupts during native signal-frame construction. Machine-context groups
 (`frame`, `alias`, `native`, `kernel`) retain all 77 alias cases and the native
 frame controls. CTest registers
-`nested_debugger_*`, `nested_signals_*`, `nested_mappings_*` and `nested_nested`; these supplement, not
-replace, ordinary runtime and ELF tests. Debugger and signal names separate Base
+`nested_debugger_*`, `nested_signals_*`, `nested_mappings_*` and `nested_waits_*`.
+The `recursive` label selects `nested_nested` and `nested_waits_l2`, which
+start two runtimes. Debugger and signal names separate Base
 (`0`) from lazy (`1`) so a failed variant can be repeated independently.
 Debugger TRACE cases also accept `--scenario seccomp-trace:openat` (or
 `install`, `wait-restart`, `getpid`, `getuid`, `getpgid`, `sigmask`, `skip`); signal interruption
@@ -233,7 +204,8 @@ startup and teardown. A watchdog cutoff is not a completion time.
 
 `--depth` counts the runtimes created by the recursive fixture, not runtimes
 already enclosing it. Plan the total depth explicitly: inside Debian hosted by
-Alpine, `--depth 1` exercises level three; the default adds levels three and four.
+Alpine, `--depth 1` exercises level three; `--case nested` defaults to adding
+levels three and four.
 `ctest --test-dir build -LE 'benchmark|recursive'` separates ordinary contracts from this extra
 recursion, then `test_nested_runtime.py BUILD --case nested --depth N` checks the
 chosen additional levels. This is a test-plan choice, not a runtime depth limit.
@@ -269,6 +241,11 @@ an explicit native build and disposable fixture directories, and need no MCP
 configuration. Assertions, Base/lazy entry selection and host-kernel profiles
 are shared with the MagicDesk executors. An installed store must be supplied
 explicitly; local tests never select a global distribution.
+
+For fixtures that create directories in a prepared store, the guest needs
+`/bin/sh` and the requested utilities on its search path. The fixture appends
+`/nix/var/nix/profiles/system/sw/bin` to the guest's `PATH` for setup and
+cleanup only. It does not change the workload's environment.
 
 ```sh
 python tests/test_resources.py build --executor local --case supervisor-state
@@ -328,6 +305,7 @@ directory. Other `tests/` paths refer to this native repository.
 | Bubblewrap, namespaces, credentials and application filters | [Namespace fixtures](namespaces.md) |
 | OCI images, mounts, filesystem operations and watches | [Filesystem workflows](filesystem-workflows.md) |
 | Entry contracts, stock musl/glibc workloads and native/PRoot comparisons | [Cooperative entry](cooperative-entry.md), [runtime contract](../cooperative-entry.md) |
+| Compare runtime builds and interpret timings | [Performance](performance.md) |
 | Browser workload and sandbox evidence | [Browser fixtures](browser/README.md) |
 | Kernel seccomp/ptrace controls | [Sandbox controls](sandbox-research.md) |
 | Shared regression under real Android application and shell identities | [Host execution identities](host-execution.md) |

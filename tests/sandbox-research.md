@@ -1,6 +1,7 @@
 # Seccomp And Ptrace Controls
 
-These native fixtures isolate kernel behavior under the selected shell executor.
+These native fixtures isolate kernel behavior under the selected
+[executor](README.md#fixture-transports).
 They are not a second production backend or a browser-certification suite.
 Production Shroot uses selective TRACE/USER_NOTIF interception; application
 SIGSYS handlers and alternate stacks belong to the application. See the
@@ -71,15 +72,14 @@ Build with `SHROOT_BUILD_TESTS=ON`, then supply two raw AArch64
 `sock_filter` arrays captured from guest `seccomp`/`prctl` installation:
 
 ```sh
-cmake --build BUILD --target test_seccomp_entry
+cmake --build BUILD --target test_seccomp_entry service bootstrap supervisor run image
 python tests/test_seccomp_entry.py BUILD FILE_FILTER FD_FILTER \
-  --rounds 5 --executor shell
-python tests/test_seccomp_entry.py APK_BUILD FILE_FILTER FD_FILTER \
-  --rounds 5 --executor app
+  --rounds 5 --executor local
 ```
 
-The App executor requires a fixture APK containing the exact helpers in
-`APK_BUILD`. Inputs must permit the measured operations: `FILE_FILTER` allows
+For Android adapter checks, use `--executor shell` or `--executor app`.
+The app executor requires a fixture APK containing the exact helpers in
+the selected build. Inputs must permit the measured operations: `FILE_FILTER` allows
 `newfstatat`, `openat` and `close`; `FD_FILTER` allows `fstat` and `close`.
 Both must deny `renameat` with ERRNO. The runner records their SHA-256 hashes.
 Do not infer a browser process role from a filter's filename.
@@ -99,12 +99,9 @@ including eligible direct entry after publication.
 Separate instrumented controls check actual cooperative completions; timing
 runs omit instrumentation. Rounds alternate forward/reverse mode order,
 with CPU-frequency evidence outside each command and no affinity/frequency lock.
-Native here means an Android native fixture, not a prepared chroot benchmark.
-
-The matched Shell and User measurements with Chromium 149 filters are
-`495f84bfa6af4c05aa15ea8d9b66d538` and `4bf747776a154aba97e113b6511d274b`
-under `build/seccomp-entry-results`. They retain filter hashes, mode order and
-CPU observations; they are not whole-browser timings.
+Native here means direct execution under the selected identity, not a chroot.
+The reports in `build/seccomp-entry-results` retain filter hashes, mode order
+and CPU observations; they are not whole-browser timings.
 
 ### Integration Boundary
 
@@ -159,11 +156,13 @@ service single-step. Build the controls with `SHROOT_BUILD_TESTS=ON`:
 
 ```sh
 cmake --build BUILD --target test_signal_checkpoint
-python tests/test_signal_checkpoint.py BUILD
+python tests/test_signal_checkpoint.py BUILD --executor local
 ```
 
-The runner uses UID 2000 and records the kernel, fixture hash, controls, timings
-and cleanup in `build/signal-checkpoints`. The bounded fixture compares BRK,
+The local runner keeps the caller's UID. To test through an Android adapter,
+select [the matching executor](README.md#fixture-transports). The runner records
+the kernel, fixture hash, controls, timings and cleanup under
+`build/signal-checkpoints`. The bounded fixture compares BRK,
 single-step, syscall entry/exit, seccomp TRACE and two SYSEMU conventions. It
 also compares two ways to re-deliver retained real signals: injection at
 syscall exit, and a supervisor-originated `tkill` using the retained signal's
@@ -180,14 +179,14 @@ Observed on the test phone's Android 16 / Linux 6.12 kernel:
 | PTRACE_SYSEMU checkpoint | Preserves action and mask; the marker is skipped before kernel seccomp, including KILL by number/IP and concurrent TSYNC | Must be scoped to owned service execution; real syscalls encountered there need native admission, not emulation |
 | Retained signal sent externally | Preserves disposition, siginfo and native restart decisions when delivery stops are chained without executing userspace between them | Combined entry/seccomp/exit and native job-stop controls pass; regenerating retained job-control signals is not equivalent to keeping them pending in the kernel |
 
-The fixture has 168 positive/control cases and 16 expected KILL-policy rejection
-controls. Coverage includes installed/ignored and blocked/unblocked SIGTRAP,
+The fixture separates successful checkpoints from expected KILL-policy
+rejections. Coverage includes installed/ignored and blocked/unblocked SIGTRAP,
 shared dispositions, protected memory, existing pending standard signals and
 `RLIMIT_SIGPENDING=0`. Exhausted kernel signal storage retains native loss of
 queued sender metadata rather than pretending that the kernel stored it.
 A shared progress marker verifies that replay stops do not execute the original
 application continuation prematurely. These are native protocol tests, not
-168 passing Shroot application workloads.
+Shroot application workloads.
 
 The additional SYSEMU controls cover:
 
@@ -236,7 +235,7 @@ their final BRK or a racy VMA precheck.
 Run the bounded copy investigation without the complete checkpoint matrix:
 
 ```sh
-python tests/test_signal_checkpoint.py BUILD --copy-fault
+python tests/test_signal_checkpoint.py BUILD --copy-fault --executor local
 ```
 
 It retains the six negative LDR controls and adds 72 native self-`process_vm`
@@ -251,19 +250,14 @@ not integrated Shroot copy implementations or coverage of every kernel.
 The same mode compares the production `guest_copy.S` with self-`process_vm` and
 a pipe round trip, rotating five rounds of 32768 copies of 128 bytes. Reports
 retain raw timings, medians and CPU-frequency context over the command envelope,
-not per-thread execution frequency. The recorded fixture medians are 0.19 ms for
-userspace, 6.8 ms for either `process_vm` direction and 8.4 ms for the pipe.
-The roughly 0.2 microsecond extra cost per kernel copy excludes PID lookup and
-adapter integration; it is not a measured whole-application slowdown.
+not per-thread execution frequency. These timings exclude PID lookup and
+adapter integration; they do not measure application slowdown.
 
-No production path is changed by this experiment. The normal supervisor shield
-already unblocks synchronous faults, but cannot protect an ignored disposition
+The normal supervisor shield unblocks synchronous faults, but cannot protect an ignored disposition
 or the caller-mask cooperative path. Existing task helpers share `CLONE_SIGHAND`,
 so moving a load there does not isolate the damage. A reliable conditional path
 would have to account for native mask/action changes and concurrent peers;
 checking VMAs before a load or repairing a handler after the fault is insufficient.
-Keep this limitation explicit rather than adding a per-copy kernel trip or a
-separate helper lifecycle solely for this case.
 
 ### Combined Replay Protocol
 

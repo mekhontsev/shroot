@@ -56,7 +56,8 @@ separate from successful namespace package-lifecycle checks.
   Delivery state belongs to the RPC response, not the common operation result.
   The service writes directly into its retained reply buffer. Notifications use
   one reusable 64 KiB worker buffer, so directory batches are not limited by the
-  RPC frame's 4 KiB payload. Neither path allocates an output buffer per operation.
+  RPC directory reply's 4 KiB limit. Larger typed values have separate wire
+  bounds. Neither path allocates an output buffer per operation.
   Image-open replies additionally carry a bounded object ID and canonical path,
   captured with the descriptor in one namespace transaction.
 
@@ -252,8 +253,10 @@ SCM_RIGHTS, preserving its open-file description; data traffic never uses RPC.
 A request carries at most
 two borrowed base FDs via SCM_RIGHTS; -1 explicitly denotes the namespace root.
 There is no implicit service cwd. Create/open replies transfer a native file
-description to the caller, received with CLOEXEC. IO, mmap and file locks do not
-cross the service; they operate on the actual shared kernel object.
+description to the caller, received with CLOEXEC. For ordinary native-backed
+files, data IO, mmap and file locks operate on the shared kernel object.
+Controlled descriptions such as [FUSE handles](fuse.md) retain their own
+IO and mapping contracts.
 Image preparation uses a read-only open operation that returns both the exact
 descriptor and its logical identity. A sealed catalogue image retains its original
 namespace object ID. Sealing fixes the bytes, not the right to execute them:

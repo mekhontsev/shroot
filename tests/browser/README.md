@@ -36,7 +36,8 @@ control requires the distribution's `setpriv` on `PATH`. See Chromium's
 [helper selection](https://chromium.googlesource.com/chromium/src/+/main/sandbox/linux/suid/client/setuid_sandbox_host.cc).
 The test uses the packaged ELF's stored guest set-ID metadata without
 `--admit-elf`. This does not turn its backing into a host set-ID executable or
-grant Android root. All four runs select the same guest user, `2000:2000`.
+grant Android root. All four runs select the same non-root guest user
+(`--user`, default `2000:2000`), independently of the host identity.
 With the automatic user/PID route, all four must render. With the explicit
 set-ID route, the fourth sets `no_new_privs` and must reject helper elevation
 before rendering, installing application filters or changing its proc root.

@@ -164,8 +164,9 @@ executes `test_mount_capacity.c` in Base and Lazy using a disposable minimal sto
 It checks 192 simultaneous guest bind mounts, distinct mountinfo identities,
 namespace-copy isolation, detached directory FDs and slot reuse with a different
 source tree. It is also registered as the `guest_mount_capacity` CTest.
-The native mount-graph fixture checks all 512 slots, copies, exact FD cleanup and
-graph transport beyond one SCM_RIGHTS message.
+The native [mount-graph fixture](filesystem-workflows.md) checks the full
+mount capacity, copies, exact FD cleanup and graph transport beyond one
+SCM_RIGHTS message.
 
 `guest_mqueue` runs `test_mqueue_guest.c` in Base and Lazy on a disposable image:
 mount/fsopen capture, shared metadata, isolated IPC owners, setns, copied and
@@ -291,15 +292,17 @@ nondumpable owners retain the caller-side permission check.
 
 CMake's `SHROOT_BUILD_TESTS` builds `test_credentials` for the identity,
 account resolution, registry and inode contracts, plus `credentials_guest` for
-intercepted calls. The device runner accepts a prepared device-side OCI layout:
+intercepted calls. Supply the runner with a prepared local OCI layout:
 
 ```sh
 python tests/test_credentials_runtime.py BUILD LOCAL_LAYOUT --packages debian
 python tests/test_credentials_runtime.py BUILD LOCAL_LAYOUT --packages alpine
 ```
 
-The runner accepts `--executor app|shell` or `SHROOT_TEST_EXECUTOR` and creates
-its own preserved-ownership image and instance under that identity. It checks independent root/non-root launches, chmod/chown/access,
+The runner uses the [local executor](README.md#fixture-transports) by default.
+Select an Android adapter with `--executor` or `SHROOT_TEST_EXECUTOR`.
+It creates a preserved-ownership image and instance under that identity,
+then checks independent root/non-root launches, chmod/chown/access,
 hardlinks, group copying and EFAULT, nondumpable processes, per-thread raw IDs,
 libc set-ID coordination, fork/exec, auxv and irreversible credential drops.
 Signal checks run without a PID namespace: foreign launch/guardian targets are

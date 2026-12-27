@@ -103,13 +103,21 @@ capacity requires logical CAP_SYS_RESOURCE and is capped at 1 MiB. Host authorit
 never changes. IPC_INFO/SEM_INFO/MSG_INFO, indexed enumeration and MSG_COPY are
 not implemented. These are not POSIX semaphore APIs.
 
-`test_resources.py --case namespaces` includes UTS/IPC clone, unshare, nonleader
+`test_resources.py BUILD --case namespaces` includes UTS/IPC clone, unshare, nonleader
 exec across IPC namespaces, protected memory, invalid combined flags, key/ID
 separation, semaphore wakeups, SEM_UNDO and SHM mappings retained across nested
 namespace changes. The same
 workflows are included in the full resource suite.
 
-`test_sysv_runtime.py` covers vector rollback, wait/wakeup, signals, removal,
+Run the guest checks with a disposable store and its GCC toolchain, or
+provide the matching guest binary with `--fixture PATH`:
+
+```sh
+python tests/test_sysv_runtime.py OUTPUT --instance STORE --build BUILD
+```
+
+Select individual cases with repeated `--case NAME`. The suite covers
+vector rollback, wait/wakeup, signals, removal,
 timeouts, zero waiters, fork/exec/thread undo, SIGKILL, SETVAL clearing undo,
 message ordering/truncation/copy errors, queue capacity, permissions, nondumpable
 callers, independent launches and supervisor-death recovery.

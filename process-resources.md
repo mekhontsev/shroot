@@ -65,7 +65,9 @@ ancestor permission checks. `cgroup` reserves v2 placement before a
 `CLONE_INTO_CGROUP` birth. Failed creation releases both reservations; publication
 follows the confirmed child. A requested native ancestor PID still requires the
 host kernel's permission and its native `clone3` ABI. Guest IDs and cgroup handles never substitute for
-unrelated host objects.
+unrelated host objects. If the host lacks `CLONE_CLEAR_SIGHAND`, the
+stopped child resets caught dispositions before guest execution, retaining
+ignored signals and the inherited mask. See [host ABI adaptation](kernel-compatibility.md).
 
 Clone-created and received pidfds acquire logical identity on use through exact
 descriptor capture, not a guessed FD number. `test_clone3.py` covers Base and
@@ -252,6 +254,7 @@ mount traversal or cache lookup results. Different views, native roots and
 attachments retain composed traversal. Absolute paths ignore an unused base;
 openat2 scoped resolution still validates it. The anchor fixture compares SQL
 step/transaction counts with the unannotated path and checks stale-base errors.
+
 ## Resource Changes
 
 `unshare` prepares candidate guest-owned resources before resuming the kernel
@@ -283,6 +286,7 @@ waiting for vfork completion. `close_range` with CLOSE_RANGE_UNSHARE uses the sa
 prepare/commit/rollback transaction as `unshare(CLONE_FILES)`, then applies its
 range operation only after kernel success. Ordinary close_range, close and
 descriptor-flag calls use their actual results without emulating native data IO.
+
 ## Boundaries
 
 Concurrent named environments and launch-local attachments are not kernel Linux
@@ -333,7 +337,12 @@ supervisor transfer does not preserve journal contents.
 Unmanaged processes retain native admission for process directories and
 `status`, `stat`, `limits` and `cgroup`; these reads do not invent guest identity
 or cgroup membership for Android tasks.
-Foreign `/proc/PID/mem` and signalfd sender translation remain outside this contract.
+Opening `/proc/PID/mem` for a managed target requires guest admission as well
+as a native open. An existing descriptor follows the original
+[address space](process-lifetime.md#robust-mutex-ownership), not a new exec image.
+Selected `signalfd` reads translate known sender identities in the
+[PID view](namespace-providers.md#pid-and-proc-views); arbitrary queued
+payloads are not PID references.
 Inherited native proc descriptors retain their original view. Internal helper
 threads are filtered in a logical PID proc mount, not in Android's native procfs.
 Guest ptrace limitations are recorded in [debugging](debugging.md).
