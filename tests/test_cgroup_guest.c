@@ -613,6 +613,14 @@ static void resource_controllers(void) {
     close(snapshot);
     assert(writing("/tmp/cgv2/resources/cpu.weight","0")<0 && errno==EINVAL);
     assert(writing("/tmp/cgv2/resources/cpu.weight","42")==2);
+    assert(writing("/tmp/cgv2/resources/memory.min"," max \n")==6);
+    read_text("/tmp/cgv2/resources/memory.min",text,sizeof(text)); assert(!strcmp(text,"max\n"));
+    assert(writing("/tmp/cgv2/resources/memory.min","\n")==1);
+    read_text("/tmp/cgv2/resources/memory.min",text,sizeof(text)); assert(!strcmp(text,"0\n"));
+    assert(writing("/tmp/cgv2/resources/memory.low","max")==3);
+    read_text("/tmp/cgv2/resources/memory.low",text,sizeof(text)); assert(!strcmp(text,"max\n"));
+    assert(writing("/tmp/cgv2/resources/memory.low","\n")==1);
+    read_text("/tmp/cgv2/resources/memory.low",text,sizeof(text)); assert(!strcmp(text,"0\n"));
     assert(writing("/tmp/cgv2/resources/memory.max","1")==1);
     assert(writing("/tmp/cgv2/resources/memory.high","max")==3);
     assert(writing("/tmp/cgv2/resources/memory.oom.group","2")<0 && errno==EINVAL);

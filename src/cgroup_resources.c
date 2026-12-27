@@ -58,8 +58,16 @@ void md_cgroup_policy_reset(struct md_cgroup_policy *p,unsigned mask) {
     if (mask&MD_CG_CPUSET) { CPU_ZERO(&p->cpus); CPU_ZERO(&p->mems); }
 }
 static int integer(const char *text,int unlimited,uint64_t *out) {
-    if (unlimited && !strcmp(text,"max")) { *out=UINT64_MAX; return 0; }
-    if (!*text || strspn(text,"0123456789")!=strlen(text)) return -EINVAL;
+    size_t length=strlen(text);
+    if (unlimited) {
+        while (*text==' ' || *text=='\t' || *text=='\n' || *text=='\r' || *text=='\f' || *text=='\v') ++text;
+        length=strlen(text);
+        while (length && (text[length-1]==' ' || text[length-1]=='\t' || text[length-1]=='\n'
+                || text[length-1]=='\r' || text[length-1]=='\f' || text[length-1]=='\v')) --length;
+        if (!length) { *out=0; return 0; }
+        if (length==3 && !memcmp(text,"max",3)) { *out=UINT64_MAX; return 0; }
+    }
+    if (!length || strspn(text,"0123456789")!=length) return -EINVAL;
     errno=0; unsigned long long value=strtoull(text,NULL,10);
     if (errno || value>INT64_MAX) return -ERANGE;
     *out=value; return 0;
@@ -139,7 +147,8 @@ int md_cgroup_policy_write(struct md_cgroup_policy *p,unsigned file,char *text,c
         if (value<1000 || period<1000 || period>1000000) return -EINVAL;
         p->values[file]=value; p->period=period; return 0;
     }
-    int unlimited=file==MD_CG_MEMORY_MAX || file==MD_CG_MEMORY_HIGH || file==MD_CG_MEMORY_SWAP_MAX;
+    int unlimited=file==MD_CG_MEMORY_MIN || file==MD_CG_MEMORY_LOW
+        || file==MD_CG_MEMORY_HIGH || file==MD_CG_MEMORY_MAX || file==MD_CG_MEMORY_SWAP_MAX;
     int error=integer(text,unlimited,&value); if (error) return error;
     if ((file==MD_CG_CPU_WEIGHT && (!value || value>10000))
             || (file==MD_CG_CPU_BURST && value>1000000)
