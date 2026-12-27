@@ -225,6 +225,7 @@ struct network_socket {
         struct md_network_raw4 raw4;
         struct {
             int capped_ack,extended_ack,strict_check;
+            uint32_t peer_group;
             struct md_network_listener listener;
             struct md_network_control_queue replies;
         };
@@ -714,14 +715,24 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
     if (nr==SYS_connect) {
         if (size<sizeof(sa_family_t) || size>sizeof(struct sockaddr_storage)) return -EINVAL;
         const struct sockaddr_nl *address=data;
-        if (address->nl_family==AF_UNSPEC) return 0;
+        if (address->nl_family==AF_UNSPEC) {
+            pthread_mutex_lock(&space->fabric->lock);
+            s->peer_group=0;
+            pthread_mutex_unlock(&space->fabric->lock);
+            return 0;
+        }
         if (address->nl_family!=AF_NETLINK) return -EAFNOSUPPORT;
         if (size<sizeof(*address)) return -EINVAL;
         /* Only the namespace's kernel catalogue is an addressable peer.
-         * Unconnected sends already use this default destination. */
-        if (address->nl_pid || address->nl_groups) return -EOPNOTSUPP;
+         * Connected multicast retains the kernel's first-group destination. */
+        if ((address->nl_pid || address->nl_groups)
+                && !md_identity_capable_in(identity,space->owner,CAP_NET_ADMIN)) return -EPERM;
+        if (address->nl_pid) return -EOPNOTSUPP;
+        unsigned group=address->nl_groups ? (unsigned)__builtin_ctz(address->nl_groups)+1 : 0;
+        if (group && !(supported_groups(s)&(1U<<(group-1)))) return -EOPNOTSUPP;
         pthread_mutex_lock(&space->fabric->lock);
         int error=ensure_port(s,pid);
+        if (!error) s->peer_group=group;
         pthread_mutex_unlock(&space->fabric->lock); return error;
     }
     if (nr==SYS_bind) {
@@ -738,7 +749,9 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
         if (capacity<sizeof(struct sockaddr_nl)) return -EINVAL;
         pthread_mutex_lock(&space->fabric->lock);
         struct sockaddr_nl address={.nl_family=AF_NETLINK,
-            .nl_pid=nr==SYS_getsockname ? s->listener.port : 0,.nl_groups=nr==SYS_getsockname ? s->listener.groups.mask : 0};
+            .nl_pid=nr==SYS_getsockname ? s->listener.port : 0,
+            .nl_groups=nr==SYS_getsockname ? s->listener.groups.mask
+                : s->peer_group ? 1U<<(s->peer_group-1) : 0};
         pthread_mutex_unlock(&space->fabric->lock);
         memcpy(data,&address,sizeof(address)); return sizeof(address);
     }
@@ -747,14 +760,17 @@ long md_network_socket_call(struct md_fd_object *object, const struct md_identit
         int address_error=md_network_netlink_destination(destination,&groups);
         if (address_error) return address_error;
         if (size<sizeof(struct nlmsghdr)) return -EINVAL;
+        int explicit_destination=destination && destination->size;
         pthread_mutex_lock(&space->fabric->lock);
         int error=ensure_port(s,pid);
         uint32_t port=s->listener.port;
+        unsigned peer_group=s->peer_group;
         int capped_ack=s->capped_ack,strict=s->strict_check;
         pthread_mutex_unlock(&space->fabric->lock);
         if (error) return error;
+        if (!explicit_destination && peer_group) groups=1U<<(peer_group-1);
         if (groups) {
-            if (!md_identity_capable_in(identity,space->owner,CAP_NET_ADMIN)) return -EPERM;
+            if (explicit_destination && !md_identity_capable_in(identity,space->owner,CAP_NET_ADMIN)) return -EPERM;
             unsigned group=(unsigned)__builtin_ctz(groups)+1;
             if (!(supported_groups(s)&(1U<<(group-1)))) return -EOPNOTSUPP;
             struct md_network_packet header={.group=group,.port=port,

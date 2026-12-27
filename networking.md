@@ -254,8 +254,11 @@ of silently ignoring them. Route dumps accept the header's table selector and
 the extended `RTA_TABLE` selector, with the latter taking precedence; unknown
 tables yield an empty dump, not the main table. Strict dumps also filter by
 protocol and route type; legacy dumps retain their unfiltered header semantics.
-Kernel-peer connect/getpeername retain netlink
-address semantics; non-kernel destinations are unsupported.
+Kernel-peer connect/getpeername retain netlink address semantics, including a
+connected multicast destination to the first selected supported group.
+Addressless sends use that retained destination; an explicit per-message
+destination overrides it. Multicast permission is checked when connecting or
+on each explicit multicast send. Non-kernel destinations are unsupported.
 `network_packet` owns queued datagram framing and translates requested packet
 information and kernel SCM_CREDENTIALS, including ancillary truncation. Protocol
 membership and multicast delivery stay separate from native socketpair carriers.

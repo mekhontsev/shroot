@@ -96,6 +96,72 @@ static int reject_after_notification(void *context,const void *data,size_t size)
     assert(m->ifa_family==AF_INET6);
     return -EAGAIN;
 }
+static void connected_kernel_group(void) {
+    struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
+    struct md_identity root=md_identity_new(0,0),user=md_identity_new(1000,1000);
+    struct md_fd_object *sender,*receiver; int sender_fd,receiver_fd;
+    assert(!md_network_socket_open(n,&root,AF_NETLINK,SOCK_RAW,NETLINK_ROUTE,&sender,&sender_fd));
+    assert(!md_network_socket_open(n,&root,AF_NETLINK,SOCK_RAW,NETLINK_ROUTE,&receiver,&receiver_fd));
+    unsigned long args[6]={0};
+    const uint32_t groups=RTMGRP_LINK|RTMGRP_IPV4_ROUTE;
+    struct sockaddr_nl address={.nl_family=AF_NETLINK,.nl_groups=groups};
+    assert(!md_network_socket_call(receiver,&root,SYS_bind,args,&address,sizeof(address),sizeof(address),44,NULL,NULL,NULL));
+    assert(md_network_socket_call(sender,&user,SYS_connect,args,&address,sizeof(address),sizeof(address),43,NULL,NULL,NULL)==-EPERM);
+    address=(struct sockaddr_nl){.nl_family=AF_NETLINK,.nl_groups=groups};
+    assert(!md_network_socket_call(sender,&root,SYS_connect,args,&address,sizeof(address),sizeof(address),43,NULL,NULL,NULL));
+    assert(md_network_socket_call(sender,&user,SYS_connect,args,&address,sizeof(address),sizeof(address),43,NULL,NULL,NULL)==-EPERM);
+    struct sockaddr_nl peer={0};
+    assert(md_network_socket_call(sender,&root,SYS_getpeername,args,&peer,sizeof(peer),0,43,NULL,NULL,NULL)==sizeof(peer));
+    assert(peer.nl_family==AF_NETLINK && !peer.nl_pid && peer.nl_groups==RTMGRP_LINK);
+
+    struct packet message;
+    struct nlmsghdr *h=(void *)message.bytes;
+    *h=(struct nlmsghdr){.nlmsg_len=NLMSG_LENGTH(sizeof(struct ifinfomsg)),.nlmsg_type=RTM_GETLINK,.nlmsg_flags=NLM_F_REQUEST};
+    *(struct ifinfomsg *)NLMSG_DATA(h)=(struct ifinfomsg){.ifi_family=AF_UNSPEC};
+    assert(md_network_socket_call(sender,&user,SYS_write,args,h,sizeof(message),h->nlmsg_len,43,NULL,NULL,NULL)==h->nlmsg_len);
+    struct test_route_event event;
+    assert(test_route_event_read(receiver_fd,&event));
+    test_route_event_body(&event,RTNLGRP_LINK,RTM_GETLINK,sizeof(struct ifinfomsg));
+    assert(event.envelope.uid==1000 && event.envelope.gid==1000);
+    assert(!test_route_event_read(receiver_fd,&event));
+
+    struct md_network_send destination={.size=sizeof(struct sockaddr_nl)};
+    address=(struct sockaddr_nl){.nl_family=AF_NETLINK,.nl_groups=RTMGRP_IPV4_ROUTE};
+    memcpy(destination.value,&address,sizeof(address));
+    assert(md_network_socket_call(sender,&user,SYS_sendto,args,h,sizeof(message),h->nlmsg_len,43,&destination,NULL,NULL)==-EPERM);
+    assert(!test_route_event_read(receiver_fd,&event));
+    assert(md_network_socket_call(sender,&root,SYS_sendto,args,h,sizeof(message),h->nlmsg_len,43,&destination,NULL,NULL)==h->nlmsg_len);
+    assert(test_route_event_read(receiver_fd,&event));
+    test_route_event_body(&event,RTNLGRP_IPV4_ROUTE,RTM_GETLINK,sizeof(struct ifinfomsg));
+    assert(!test_route_event_read(receiver_fd,&event));
+
+    address=(struct sockaddr_nl){.nl_family=AF_NETLINK};
+    memcpy(destination.value,&address,sizeof(address));
+    assert(md_network_socket_call(sender,&user,SYS_sendto,args,h,sizeof(message),h->nlmsg_len,43,&destination,NULL,NULL)==h->nlmsg_len);
+    assert(!test_route_event_read(receiver_fd,&event));
+    assert(md_network_socket_call(sender,&user,SYS_write,args,h,sizeof(message),h->nlmsg_len,43,NULL,NULL,NULL)==h->nlmsg_len);
+    assert(test_route_event_read(receiver_fd,&event));
+    test_route_event_body(&event,RTNLGRP_LINK,RTM_GETLINK,sizeof(struct ifinfomsg));
+    assert(!test_route_event_read(receiver_fd,&event));
+    address=(struct sockaddr_nl){.nl_family=AF_NETLINK};
+    assert(!md_network_socket_call(sender,&root,SYS_connect,args,&address,sizeof(address),sizeof(address),43,NULL,NULL,NULL));
+    assert(md_network_socket_call(sender,&root,SYS_getpeername,args,&peer,sizeof(peer),0,43,NULL,NULL,NULL)==sizeof(peer));
+    assert(peer.nl_family==AF_NETLINK && !peer.nl_groups);
+    assert(md_network_socket_call(sender,&root,SYS_write,args,h,sizeof(message),h->nlmsg_len,43,NULL,NULL,NULL)==h->nlmsg_len);
+    assert(!test_route_event_read(receiver_fd,&event));
+    address=(struct sockaddr_nl){.nl_family=AF_NETLINK,.nl_groups=RTMGRP_LINK};
+    assert(!md_network_socket_call(sender,&root,SYS_connect,args,&address,sizeof(address),sizeof(address),43,NULL,NULL,NULL));
+    address=(struct sockaddr_nl){.nl_family=AF_UNSPEC};
+    assert(!md_network_socket_call(sender,&root,SYS_connect,args,&address,sizeof(sa_family_t),sizeof(sa_family_t),43,NULL,NULL,NULL));
+    assert(md_network_socket_call(sender,&root,SYS_getpeername,args,&peer,sizeof(peer),0,43,NULL,NULL,NULL)==sizeof(peer));
+    assert(peer.nl_family==AF_NETLINK && !peer.nl_pid && !peer.nl_groups);
+    assert(md_network_socket_call(sender,&root,SYS_write,args,h,sizeof(message),h->nlmsg_len,43,NULL,NULL,NULL)==h->nlmsg_len);
+    assert(!test_route_event_read(receiver_fd,&event));
+
+    close(sender_fd); md_fd_object_release(sender);
+    close(receiver_fd); md_fd_object_release(receiver);
+    md_identity_release(&user); md_identity_release(&root); md_network_namespace_release(n);
+}
 static void route_prefixes(void) {
     struct md_network_namespace *n=md_network_namespace_new(NULL,MD_NETWORK_ROUTED);
     struct md_identity root=md_identity_new(0,0);
@@ -831,6 +897,7 @@ static void peer_deletion(const struct md_identity *root) {
     md_network_namespace_release(peer); md_network_namespace_release(n);
 }
 void test_network_route(void) {
+    connected_kernel_group();
     link_flags();
     neighbor_ioctl();
     vxlan_neighbors();
