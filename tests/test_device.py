@@ -113,6 +113,7 @@ def main():
               + "/md-lifecycle-test " + root + "/libshroot_guest_run.so " + root + "/rootfs/tmp/imported-rootfs "
               + root + "/second-store",
               contains=["PASS lifecycle: double-fork/setsid descendant uses namespace after root exit",
+                        "PASS lifecycle: command exit terminates its detached descendant",
                         "PASS lifecycle: TERM escalation",
                         "PASS lifecycle: frontend SIGKILL",
                         "PASS lifecycle: namespace owner failure",

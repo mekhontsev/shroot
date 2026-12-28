@@ -311,6 +311,11 @@ environment overrides are separate from the worker's host environment.
 Unlisted inherited descriptors are closed before the worker begins storage
 operations. Arguments are passed directly to `exec`, never through a shell.
 
+Set `SHROOT_EXIT_WITH_COMMAND` in `shroot_launch_options.flags` to stop the
+remaining guest tree on command exit. Without it, descendants may keep the
+job alive. Both modes retain the job's resources through
+[tree cleanup](process-lifetime.md#cancellation).
+
 For a managed launch, set `shroot_launch_options.network` to `"none"`,
 `"bridge"` or `"routed"`. Add `SHROOT_PACKET_NETWORK` to `flags` to select
 [`--network-stack packet`](networking.md#tunnels-and-packet-observation).

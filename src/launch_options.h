@@ -4,6 +4,7 @@
 #include <limits.h>
 
 enum md_host_mode { MD_HOST_NONE, MD_HOST_FULL, MD_HOST_NATIVE };
+#define MD_EXIT_WITH_COMMAND "--exit-with-command"
 
 static inline int md_owner_fd(const char *value) {
     unsigned long fd = 0;

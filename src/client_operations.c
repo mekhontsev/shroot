@@ -145,7 +145,8 @@ static void options(struct shroot_arguments *args, const char *name, const char 
 static int launch_command(shroot_context *context, const char *library, const char *selector,
         const struct shroot_launch_options *launch, const struct shroot_io *io, shroot_job **out) {
     struct shroot_arguments args = {0};
-    const unsigned flags=SHROOT_STATISTICS|SHROOT_DIAGNOSTICS|SHROOT_SIGNAL_DIAGNOSTICS|SHROOT_PACKET_NETWORK|SHROOT_USB_PROVIDER|SHROOT_RENDER_PROVIDER;
+    const unsigned flags=SHROOT_STATISTICS|SHROOT_DIAGNOSTICS|SHROOT_SIGNAL_DIAGNOSTICS
+        |SHROOT_PACKET_NETWORK|SHROOT_USB_PROVIDER|SHROOT_RENDER_PROVIDER|SHROOT_EXIT_WITH_COMMAND;
     if (!launch || launch->kind < SHROOT_RUN || launch->kind > SHROOT_LOGIN || launch->flags & ~flags
             || ((launch->flags&SHROOT_USB_PROVIDER) && (!launch->usb_provider || !*launch->usb_provider))
             || ((launch->flags&SHROOT_RENDER_PROVIDER) && (!launch->render_provider || !*launch->render_provider))
@@ -187,6 +188,7 @@ static int launch_command(shroot_context *context, const char *library, const ch
         shroot_argument(&args, md_socket_options[route->kind].option);
         shroot_argument(&args, route->source); shroot_argument(&args, route->target);
     }
+    if (launch->flags & SHROOT_EXIT_WITH_COMMAND) shroot_argument(&args, MD_EXIT_WITH_COMMAND);
     if (launch->flags & SHROOT_STATISTICS) shroot_argument(&args, "--statistics");
     if (launch->flags & (SHROOT_DIAGNOSTICS | SHROOT_SIGNAL_DIAGNOSTICS))
         shroot_argument(&args, launch->flags & SHROOT_SIGNAL_DIAGNOSTICS ? "--diagnostics=signals" : "--diagnostics");

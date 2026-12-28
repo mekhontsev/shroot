@@ -142,8 +142,9 @@ static int image_launch(enum md_image_command kind, mode_t caller_mask, int argc
     const char *gamepad_endpoint = NULL, *usb_provider = NULL, *render_provider = NULL;
     const char *path_prefix = NULL;
     const char *diagnostics = NULL;
-    int position = 1, statistics = 0;
+    int position = 1, statistics = 0, exit_with_command = 0;
     while (position < argc && strcmp(argv[position], "--")) {
+        if (!strcmp(argv[position], MD_EXIT_WITH_COMMAND)) { exit_with_command = 1; position++; continue; }
         if (!strcmp(argv[position], "--statistics") && !statistics) { statistics = 1; position++; continue; }
         if ((!strcmp(argv[position], "--diagnostics") || !strcmp(argv[position], "--diagnostics=signals")) && !diagnostics) {
             diagnostics=argv[position++]; continue;
@@ -239,7 +240,7 @@ static int image_launch(enum md_image_command kind, mode_t caller_mask, int argc
     layers[login_account]=(struct layer){account_env,sizeof(account_env)/sizeof(*account_env)};
     layers[!login_account]=(struct layer){env,env_count};
     layers[2]=(struct layer){overrides,override_count};
-    size_t launch_count=3+2*owners->count+statistics+!!diagnostics+2+2*!!hostname_override
+    size_t launch_count=3+2*owners->count+statistics+!!diagnostics+exit_with_command+2+2*!!hostname_override
         +md_network_profile_arguments(&network,NULL)+2*!!gamepad_endpoint+2*!!usb_provider+2*!!render_provider+2*guest_user+2*!!group_text
         +3*(attachment_count+routes.count)+2*!!path_prefix+1+total+1;
     for (unsigned i=0;i<3;++i) launch_count+=2*layers[i].count;
@@ -277,6 +278,7 @@ static int image_launch(enum md_image_command kind, mode_t caller_mask, int argc
             launch[n++] = "--owner-fd";
             launch[n++] = owners->values[i];
         }
+        if (exit_with_command) launch[n++] = MD_EXIT_WITH_COMMAND;
         if (statistics) launch[n++] = "--statistics";
         if (diagnostics) launch[n++] = (char *)diagnostics;
         launch[n++] = "--cwd"; launch[n++] = (char *)working;

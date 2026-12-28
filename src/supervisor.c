@@ -114,6 +114,7 @@ static struct md_pending_queue retry_queues[2];
 struct md_task_wait task_wait;
 struct md_debugger *debugger;
 pid_t leader;
+static int exit_with_command;
 unsigned live, total, images, signals, copy_faults, fstat_failures;
 unsigned calls;
 struct denial denials[64];
@@ -425,6 +426,15 @@ void cancel_tree(int status) {
     result=status; cancelling=1;
     cancellation_arm(2);
     cancel_children(SIGTERM);
+}
+
+void command_exited(int status) {
+    /* The command has been reaped. Its PID can now be reused, and only
+     * remaining members of this launch may receive the shutdown signal. */
+    leader = 0;
+    if (cancelling) return;
+    if (exit_with_command && live) cancel_tree(status);
+    else result = status;
 }
 
 static void describe_pending_tasks(void) {
@@ -830,6 +840,7 @@ int main(int argc, char **argv) {
     long seconds = 0;
     while (argument < argc) {
         if (!strcmp(argv[argument], "--diagnostics")) diagnostics = 1;
+        else if (!strcmp(argv[argument], MD_EXIT_WITH_COMMAND)) exit_with_command = 1;
         else if (!strcmp(argv[argument], "--diagnostics=signals")) signal_diagnostics = 1;
         else if (!strcmp(argv[argument], "--owner-fd") || !strcmp(argv[argument],"--residency-fd")) {
             int residency=!strcmp(argv[argument],"--residency-fd");

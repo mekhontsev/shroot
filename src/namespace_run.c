@@ -31,7 +31,7 @@ void md_boot(uintptr_t *stack) {
         md_die("usage: guest-run --store HOST_PATH [--cwd GUEST_PATH] -- PROGRAM [ARGS]", -EINVAL);
     const char *store = NULL, *cwd = "/", *home = "/tmp", *admit = NULL, *run_deadline = NULL;
     const char *diagnostics = NULL;
-    int statistics = 0;
+    int statistics = 0, exit_with_command = 0;
     struct md_arguments owners;
     md_arguments_init(&owners);
     const char *user = NULL;
@@ -49,6 +49,7 @@ void md_boot(uintptr_t *stack) {
         if (md_equal(argv[program], "--diagnostics") || md_equal(argv[program], "--diagnostics=signals")) {
             diagnostics = argv[program++]; continue;
         }
+        if (md_equal(argv[program], MD_EXIT_WITH_COMMAND)) { exit_with_command = 1; program++; continue; }
         if (md_equal(argv[program], "--statistics")) { statistics = 1; program++; continue; }
         if (program + 1 >= argc) md_die("missing launch option value", -EINVAL);
         int bind_kind=md_attachment_kind(argv[program]);
@@ -143,7 +144,7 @@ void md_boot(uintptr_t *stack) {
         char resident_fd[32]; md_decimal(resident_fd,(unsigned)residency[1]);
         struct md_arguments arguments;
         md_arguments_init(&arguments);
-        long error=md_arguments_reserve(&arguments,argc-program+36+2*!!usb_provider+2*!!render_provider+2*owners.count+3*(md_connections.count+attachment_count)
+        long error=md_arguments_reserve(&arguments,argc-program+36+exit_with_command+2*!!usb_provider+2*!!render_provider+2*owners.count+3*(md_connections.count+attachment_count)
             +md_network_profile_arguments(&network,NULL));
         if (error<0) md_die("launch arguments",error);
         char **args=arguments.values;
@@ -151,6 +152,7 @@ void md_boot(uintptr_t *stack) {
         unsigned n = 1;
         args[n++]="--residency-fd"; args[n++]=resident_fd;
         if (diagnostics) args[n++] = (char *)diagnostics;
+        if (exit_with_command) args[n++] = MD_EXIT_WITH_COMMAND;
         if (statistics) args[n++] = "--statistics";
         for (size_t i = 0; i < owners.count; ++i) { args[n++] = "--owner-fd"; args[n++] = owners.values[i]; }
         if (run_deadline) { args[n++] = "--deadline-seconds"; args[n++] = (char *)run_deadline; }

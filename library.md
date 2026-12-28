@@ -48,6 +48,12 @@ In `shroot exec alpine --user 0:0 ls -la`, Shroot reads `--user 0:0` and
 passes `-la` to `ls`. The explicit separator in `shroot exec alpine -- ls -la`
 is optional unless the first command word starts with a dash.
 
+By default a launch waits for all its descendants. Use `--exit-with-command`
+when the foreground command owns the session: once it exits, Shroot stops
+and reaps remaining descendants of that launch and returns the command's
+status. Do not use this option for a launcher that hands off to a background
+process you want to keep running.
+
 The backup is also a Linux ARM64 container image: `docker load -i alpine.tar.zst`.
 `restore` creates an independent writable environment from a Shroot snapshot
 or an ordinary OCI archive. `install SOURCE --oci --name NAME` accepts a local

@@ -2,12 +2,14 @@
 #define SHROOT_LAUNCH_USAGE_H
 
 #include <stdio.h>
+#include "launch_options.h"
 
 static inline void shroot_launch_usage(FILE *out) {
     fputs("Launch options:\n"
         "  --user current|UID[:GID]|NAME[:GROUP]   --hostname NAME\n"
         "  --cwd PATH   --env KEY=VALUE   --path-prefix PATH\n"
         "  --entrypoint PROGRAM (run only)\n"
+        "  " MD_EXIT_WITH_COMMAND "   terminate remaining descendants when the command exits\n"
         "  --network host|none|bridge|routed   --dns IP\n"
         "  --network-stack auto|packet  (packet requires a managed network)\n"
         "  --subnet CIDR   --gateway IP   --ip IPv4   --ip6 IPv6\n"

@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 struct message { char kind; int pid, guard; };
+enum { EXIT_WITH_COMMAND = 5 };
 static void wait_failure(void);
 static void ready(int fd, short events) {
     /* EVENT_WAIT: fixture handshake/process exit; timeout fails the test, never proves progress. */
@@ -71,6 +72,11 @@ int main(int argc, char **argv) {
     pid_t child = fork();
     assert(child >= 0);
     if (child) {
+        if (mode == EXIT_WITH_COMMAND) {
+            /* Keep the command alive until its detached grandchild is ready. */
+            ready(socket, POLLIN);
+            assert(read(socket, &command, 1) == 1 && command == 'g');
+        }
         if (mode == 3) raise(SIGUSR2);
         _exit(37);
     }
@@ -89,6 +95,16 @@ int main(int argc, char **argv) {
         }
         /* EVENT_WAIT: termination fixture intentionally survives until guardian escalation. */
         for (;;) pause();
+    }
+    if (mode == EXIT_WITH_COMMAND) {
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGTERM);
+        assert(!sigprocmask(SIG_BLOCK, &mask, NULL));
+        report(socket, 'L', guard);
+        int signo;
+        assert(!sigwait(&mask, &signo) && signo == SIGTERM);
+        assert(send(socket, "t", 1, MSG_NOSIGNAL) == 1);
+        _exit(0);
     }
     ready(rootfd, POLLIN);
     close(rootfd);
@@ -209,7 +225,11 @@ static struct run start(const char *runner, const char *store, int mode, const c
         char socket[32], behavior[32];
         snprintf(socket, sizeof(socket), "%d", sockets[1]);
         snprintf(behavior, sizeof(behavior), "%d", mode);
-        execl(runner, runner, "--store", store, "--", "/usr/bin/md-lifecycle-fixture", socket, behavior, environment, NULL);
+        if (mode == EXIT_WITH_COMMAND)
+            execl(runner, runner, "--store", store, "--exit-with-command", "--",
+                  "/usr/bin/md-lifecycle-fixture", socket, behavior, environment, NULL);
+        else
+            execl(runner, runner, "--store", store, "--", "/usr/bin/md-lifecycle-fixture", socket, behavior, environment, NULL);
         _exit(126);
     }
     close(sockets[1]);
@@ -231,7 +251,8 @@ static struct run start(const char *runner, const char *store, int mode, const c
         data = receive(run.socket, &stopped);
         assert(data.kind == 'S');
     }
-    ready(run.root, POLLIN);
+    if (mode == EXIT_WITH_COMMAND) alive(run.root);
+    else ready(run.root, POLLIN);
     alive(run.fd); alive(run.guard); alive(run.supervisor); alive(run.leaf);
     return run;
 }
@@ -271,6 +292,14 @@ int main(int argc, char **argv) {
     assert(send(first.socket, "g", 1, MSG_NOSIGNAL) == 1);
     finished(&first, 37);
     alive(second.fd); alive(second.leaf); alive(sentinel_fd);
+    struct run scoped = start(argv[1], argv[2], EXIT_WITH_COMMAND, "first");
+    assert(send(scoped.socket, "g", 1, MSG_NOSIGNAL) == 1);
+    ready(scoped.socket, POLLIN);
+    char receipt;
+    assert(read(scoped.socket, &receipt, 1) == 1 && receipt == 't');
+    finished(&scoped, 37);
+    alive(second.fd); alive(second.leaf); alive(sentinel_fd);
+    puts("PASS lifecycle: command exit terminates its detached descendant and retains command status");
     assert(send(second.socket, "g", 1, MSG_NOSIGNAL) == 1);
     finished(&second, 37);
     puts("PASS lifecycle: double-fork/setsid descendant uses namespace after root exit; root status and concurrent isolation");

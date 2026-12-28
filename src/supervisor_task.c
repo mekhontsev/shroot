@@ -1317,7 +1317,6 @@ static void refresh_exit_parent(struct thread *t) {
 void task_terminal_event(struct thread *t,pid_t pid,int status) {
     status=process_reboot_status(pid,status);
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    if (pid == leader && !cancelling) result = code;
     if (code) SUPERVISOR_TRACE("PROBE exit pid=%d status=%d ready=%d calls=%u\n", pid, code, t->ready, t->calls);
     int debugging=md_debugger_active(debugger);
     if (debugging) refresh_exit_parent(t);
@@ -1341,7 +1340,8 @@ void task_terminal_event(struct thread *t,pid_t pid,int status) {
         t->resources.pid=NULL;
     }
     if (debugging) md_debugger_exit(debugger,pid,status,t->parent);
-    release_thread(t); return;
+    release_thread(t);
+    if (pid == leader) command_exited(code);
 }
 
 void task_exit_event(struct thread *t,pid_t pid) {

@@ -135,6 +135,7 @@ _Noreturn void fail(const char *what, const char *file, int line);
 void adapter_progress(void);
 void cancel_children(int signal);
 void cancel_tree(int status);
+void command_exited(int status);
 
 
 #endif

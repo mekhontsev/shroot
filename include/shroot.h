@@ -182,7 +182,10 @@ enum shroot_launch_flags {
     SHROOT_PACKET_NETWORK = 8,
     /* Opt into the usb_provider tail of shroot_launch_options. */
     SHROOT_USB_PROVIDER = 16,
-    SHROOT_RENDER_PROVIDER = 32
+    SHROOT_RENDER_PROVIDER = 32,
+    /* On command exit terminate and reap remaining descendants of this
+     * launch. Preserve the command's status. By default wait for the tree. */
+    SHROOT_EXIT_WITH_COMMAND = 64
 };
 struct shroot_launch_options {
     enum shroot_launch_kind kind;

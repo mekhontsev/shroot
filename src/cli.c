@@ -40,6 +40,7 @@ int cli_launch(const struct cli_context *cli, shroot_store *store, shroot_librar
     int at = 0, r=0;
     while (!r && at < argc && argv[at][0]=='-' && strcmp(argv[at], "--")) {
         const char *name = argv[at++];
+        if (!strcmp(name, MD_EXIT_WITH_COMMAND)) { options.flags |= SHROOT_EXIT_WITH_COMMAND; continue; }
         if (!strcmp(name, "--statistics")) { options.flags |= SHROOT_STATISTICS; continue; }
         if (!strcmp(name, "--diagnostics")) { options.flags |= SHROOT_DIAGNOSTICS; continue; }
         if (!strcmp(name, "--diagnostics=signals")) { options.flags |= SHROOT_SIGNAL_DIAGNOSTICS; continue; }
