@@ -230,8 +230,10 @@ actual descriptor's owner.
 
 After a resident duplicate of an unannotated FD commits in a private table,
 the owner publishes its two exact unannotated slots and a mask of slot groups
-containing metadata, including IO hints and loans. Empty groups allow local
-close across successive duplicates. Local duplication requires either an
+containing metadata, including IO hints, loans and pending flag marks.
+Proven unannotated slots allow local close and `F_SETFD` across successive
+duplicates. These are actual kernel calls, not predictions of the slot's
+existence or its current flags. Local duplication requires either an
 FD-bookkeeping-only route for the original call or fully armed provider
 selectors. A fixed-target duplicate requires both slots to be unannotated.
 An allocating duplicate goes straight to the kernel if its entire destination

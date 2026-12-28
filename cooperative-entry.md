@@ -1003,9 +1003,10 @@ withdraws an unused offer or waits for the claimed close's completion.
 Only a contested completion needs a separate receipt. This grants neither
 a general shared-table view nor permission to close a replacement.
 
-When local execution is unavailable, close and duplication start at the
-task owner unless the resident caller saw the
-filesystem worker issue the source FD or holds its native lease. Tagged words
+When local execution is unavailable, close, duplication and `F_SETFD` start
+at the task owner unless the resident caller saw the filesystem worker
+issue the source FD or holds its native lease. Setting a descriptor flag
+does not change the slot's origin or its choice of owner. Tagged words
 of recent worker-issued slots only select the destination. Inherited FDs, reuse, or a
 different range of numbers need no synchronization of hints: both owners validate
 the live slot before acting. No periodic worker probe is needed.

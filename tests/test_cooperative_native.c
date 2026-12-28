@@ -333,6 +333,13 @@ static void descriptor_lease(void) {
     assert(md_entry_view_descriptor(&c)==-1 && md_fd_view_native_mutation(&c.descriptor,SYS_close,args));
     args[0]=1025; assert(md_fd_view_native_mutation(&c.descriptor,SYS_close,args));
     args[0]=1024; assert(!md_fd_view_native_mutation(&c.descriptor,SYS_close,args));
+    args[1]=F_SETFD; args[2]=FD_CLOEXEC;
+    assert(!md_fd_view_native_mutation(&c.descriptor,SYS_fcntl,args));
+    args[0]=1025;
+    assert(md_fd_view_native_mutation(&c.descriptor,SYS_fcntl,args)==MD_FD_LOCAL);
+    args[1]=F_SETFL;
+    assert(!md_fd_view_native_mutation(&c.descriptor,SYS_fcntl,args));
+    args[1]=F_DUPFD_CLOEXEC;
     args[0]=0; args[2]=2048;
     assert(md_fd_view_native_mutation(&c.descriptor,SYS_fcntl,args)==MD_FD_CHECK_ROUTE);
     absent.duplicates=1; md_fd_view_publish_absence(&c.descriptor,&absent);

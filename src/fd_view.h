@@ -70,12 +70,18 @@ static inline uint64_t md_fd_checked_prefix(const struct md_fd_absence *a,int mi
     return a->checkable & md_fd_suffix_conflicts(a,minimum)
         & ((UINT64_C(1)<<md_fd_group((unsigned)result))-1);
 }
+static inline int md_fd_slot_setter(long nr,unsigned command) {
+    return nr==SYS_fcntl && command==F_SETFD;
+}
 static inline enum md_fd_view_route md_fd_view_native_mutation(const struct md_fd_view *v,long nr,const uint64_t args[6]) {
     if (nr!=SYS_close && nr!=SYS_dup && nr!=SYS_dup3 && nr!=SYS_fcntl) return 0;
-    if (nr==SYS_fcntl && (unsigned)args[1]!=F_DUPFD && (unsigned)args[1]!=F_DUPFD_CLOEXEC) return 0;
+    int setter=md_fd_slot_setter(nr,(unsigned)args[1]);
+    if (nr==SYS_fcntl && !setter && (unsigned)args[1]!=F_DUPFD && (unsigned)args[1]!=F_DUPFD_CLOEXEC) return 0;
     if (atomic_load_explicit(&v->descriptor,memory_order_acquire)!=MD_FD_VIEW_UNTRACKED
             || !md_fd_absent(&v->absence,(int)args[0])) return 0;
-    if (nr==SYS_close) return MD_FD_LOCAL;
+    /* No destination or OFD state to validate. The kernel still checks
+     * whether the slot exists and performs the actual flag change. */
+    if (nr==SYS_close || setter) return MD_FD_LOCAL;
     enum md_fd_view_route neutral=v->absence.duplicates ? MD_FD_LOCAL : MD_FD_CHECK_ROUTE;
     if (nr==SYS_dup3) return md_fd_absent(&v->absence,(int)args[1]) ? neutral : MD_FD_VIA_OWNER;
     /* An allocating dup may choose ANY free slot at or above its minimum.

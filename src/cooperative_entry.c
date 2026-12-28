@@ -534,7 +534,7 @@ classified:
     /* Most anonymous descriptors have no filesystem origin. Only offer the
      * worker mutations of descriptors it actually issued or currently leases.
      * Both owners still resolve the live slot under the file-table turn. */
-    int task_fd=tid>0 && md_entry_close_or_dup(call->number,call->args)
+    int task_fd=tid>0 && md_entry_slot_mutation(call->number,call->args)
         && !md_entry_worker_fd(c,(unsigned)call->args[0])
         && ((int)call->args[0]<0 || md_entry_view_descriptor(c)!=(int)call->args[0] || !c->descriptor.kind)
         && resident_client(client);

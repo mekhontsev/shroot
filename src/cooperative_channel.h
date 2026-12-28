@@ -29,14 +29,17 @@ static inline int md_entry_native_open(int number,const uint64_t args[6]) {
 static inline int md_entry_close_or_dup(int number,const uint64_t args[6]) {
     return number==SYS_close || md_descriptor_duplicate_call(number,(unsigned)args[1]);
 }
+static inline int md_entry_slot_mutation(int number,const uint64_t args[6]) {
+    return md_entry_close_or_dup(number,args) || md_fd_slot_setter(number,(unsigned)args[1]);
+}
 
 static inline int md_entry_native_fd(int number,const uint64_t args[6]) {
     if (number==SYS_epoll_pwait) return !(int)args[3] && !args[4];
     if (number==SYS_ioctl) return (unsigned)args[1]==FIONREAD;
-    if (number==SYS_lseek || md_entry_close_or_dup(number,args)) return 1;
+    if (number==SYS_lseek || md_entry_slot_mutation(number,args)) return 1;
     if (number!=SYS_fcntl) return 0;
     switch ((unsigned)args[1]) {
-    case F_SETFD: case F_GETFD: case F_GETFL: case F_SETFL: return 1;
+    case F_GETFD: case F_GETFL: case F_SETFL: return 1;
     default: return 0;
     }
 }

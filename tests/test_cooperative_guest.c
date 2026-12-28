@@ -140,11 +140,20 @@ static void fd_discovery(void) {
         int source=i%8 ? counter : file;
         long copy=discovery_fd(SYS_fcntl,source,F_DUPFD_CLOEXEC,16);
         assert(copy>=16);
+        /* A library may explicitly set the flag even after an atomic dup.
+         * Neither an identical setter nor a change creates a new OFD. */
+        assert(!discovery_fd(SYS_fcntl,copy,F_SETFD,FD_CLOEXEC));
+        if (i<8) {
+            assert(fcntl(copy,F_GETFD)==FD_CLOEXEC);
+            assert(!discovery_fd(SYS_fcntl,copy,F_SETFD,0));
+            assert(fcntl(copy,F_GETFD)==0 && fcntl(counter,F_GETFD)==FD_CLOEXEC);
+        }
         if (source==file) assert(discovery_fd(SYS_lseek,copy,1,SEEK_CUR)==(long)i/8+1);
         else if (i==1) assert(eventfd_write(copy,1)==0);
         assert(!discovery_close(copy));
         if (source==counter) assert(discovery_close(copy)==-EBADF);
         if (i==2) {
+            assert(discovery_fd(SYS_fcntl,copy,F_SETFD,FD_CLOEXEC)==-EBADF);
             assert(discovery_fd(SYS_dup3,file,copy,O_CLOEXEC)==copy);
             struct stat st;
             assert(!fstat(copy,&st) && S_ISREG(st.st_mode));
