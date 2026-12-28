@@ -54,6 +54,7 @@ struct md_fs_worker {
     const struct md_ipc_inherited *inherited;
     const struct md_input_launch *input;
     const char *usb_provider;
+    const char *render_provider;
     const struct md_network_profile *network;
     const struct md_identity *login;
     const char *hostname_override;
@@ -235,7 +236,7 @@ static int runtime_open(struct md_fs_worker *w,struct worker_runtime *runtime,
         if (error) fprintf(stderr,"Shroot resolver: %s; supply --dns IP or prepare /etc/resolv.conf\n",strerror(-error));
     }
     w->network=NULL;
-    if (!error) { startup_stage(w,"render"); md_fs_render_prepare(fs); }
+    if (!error) { startup_stage(w,"render"); error=md_fs_render_prepare(fs,w->render_provider); }
     struct md_device_files *files=&runtime->files;
     int managed=(w->input && w->input->endpoint ? MD_DEVICE_INPUT : 0)
         | (w->usb_provider ? MD_DEVICE_USB : 0);
@@ -399,6 +400,7 @@ int md_fs_worker_start(const char *store, const char *endpoint, const char *admi
         w->attachments=launch->attachments; w->attachment_count=launch->attachment_count;
         w->inherited=launch->inherited; w->input=launch->input; w->network=launch->network;
         w->usb_provider=launch->usb_provider;
+        w->render_provider=launch->render_provider;
     }
     w->completed_tail = &w->completed;
     w->submitted_tail = &w->submitted;

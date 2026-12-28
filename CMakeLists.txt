@@ -41,7 +41,7 @@ install(TARGETS shroot shroot-static EXPORT ShrootTargets LIBRARY DESTINATION li
 install(EXPORT ShrootTargets NAMESPACE Shroot:: DESTINATION lib/cmake/Shroot COMPONENT Shroot)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/ShrootConfig.cmake" "${CMAKE_CURRENT_BINARY_DIR}/ShrootConfigVersion.cmake"
     DESTINATION lib/cmake/Shroot COMPONENT Shroot)
-install(FILES include/shroot.h DESTINATION include COMPONENT Shroot)
+install(FILES include/shroot.h include/shroot_render.h DESTINATION include COMPONENT Shroot)
 install(FILES LICENSE embedding.md library.md DESTINATION share/doc/shroot COMPONENT Shroot)
 set(SHROOT_DEFAULT_LIBRARY "" CACHE STRING "Absolute package-specific CLI library (empty: XDG user data)")
 if(NOT SHROOT_DEFAULT_LIBRARY STREQUAL "" AND NOT IS_ABSOLUTE "${SHROOT_DEFAULT_LIBRARY}")
@@ -680,11 +680,11 @@ if(SHROOT_BUILD_TESTS)
     target_compile_options(test_input_uinput PRIVATE -iquote ${src} -UNDEBUG)
     guest_executable(test_input_guest STANDALONE tests/test_input_guest.c)
     target_compile_options(test_input_guest PRIVATE -UNDEBUG)
-    guest_executable(test_render_device tests/test_render_device.c ${src}/render_device.c
-        ${src}/render_sysfs.c ${src}/private_tree.c)
+    guest_executable(test_render_device tests/test_render_device.c ${src}/fs_render.c ${src}/render_device.c
+        ${src}/render_sysfs.c ${src}/private_tree.c ${src}/fs_wire.c)
     target_compile_options(test_render_device PRIVATE -iquote ${src} -UNDEBUG)
     target_link_options(test_render_device PRIVATE -Wl,--wrap=open -Wl,--wrap=ioctl -Wl,--wrap=stat
-        -Wl,--wrap=write -Wl,--wrap=close)
+        -Wl,--wrap=fstat -Wl,--wrap=write -Wl,--wrap=close)
     guest_executable(test_render_guest tests/test_render_guest.c)
     target_compile_options(test_render_guest PRIVATE -UNDEBUG)
     target_compile_options(test_elf PRIVATE -iquote ${src} -UNDEBUG)

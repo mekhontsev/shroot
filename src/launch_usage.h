@@ -26,6 +26,7 @@ static inline void shroot_launch_usage(FILE *out) {
         "Integration and diagnostics:\n"
         "  --owner-fd FD   --gamepad-endpoint ENDPOINT\n"
         "  --usb-provider ENDPOINT   attach USB devices via an abstract Unix socket\n"
+        "  --render-provider ENDPOINT   enable a local render queue on the virtual DRM node\n"
         "  --statistics   --diagnostics   --diagnostics=signals\n", out);
 }
 #endif

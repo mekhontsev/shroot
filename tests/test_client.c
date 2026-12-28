@@ -77,7 +77,8 @@ static void arguments(shroot_context *context, const char *directory) {
     struct shroot_launch_options options = {.kind=SHROOT_EXEC, .arguments=argv, .environment=overrides,
         .binds=binds, .bind_count=sizeof(binds)/sizeof(*binds),
         .routes=routes, .route_count=sizeof(routes)/sizeof(*routes),
-        .network="bridge", .flags=SHROOT_PACKET_NETWORK|SHROOT_USB_PROVIDER, .usb_provider="selected device",
+        .network="bridge", .flags=SHROOT_PACKET_NETWORK|SHROOT_USB_PROVIDER|SHROOT_RENDER_PROVIDER, .usb_provider="selected device",
+        .render_provider="selected queue",
         .ports=mappings, .subnets=subnets, .gateways=gateways};
     shroot_job *job = NULL;
     assert(!shroot_launch(store, &options, &io, &job));
@@ -100,6 +101,7 @@ static void arguments(shroot_context *context, const char *directory) {
     assert(strstr(output, "--gateway\n192.0.2.1\n--gateway\n2001:db8::1\n"));
     assert(strstr(output, "--network\nbridge\n--network-stack\npacket\n") && strstr(output, "-p\n127.0.0.1:8080:80\n"));
     assert(strstr(output,"--usb-provider\nselected device\n"));
+    assert(strstr(output,"--render-provider\nselected queue\n"));
     assert(strstr(output, "--\n/bin/program\nspaces ' ; $(false)\n\n"));
     fclose(file);
     options.network="routed"; options.ports=ports; options.subnets=NULL; options.gateways=NULL;
@@ -110,11 +112,15 @@ static void arguments(shroot_context *context, const char *directory) {
     rewind(file); memset(output,0,sizeof(output)); assert(fread(output,1,sizeof(output)-1,file)>0);
     assert(strstr(output,"--network\nrouted\n") && strstr(output,"-p\nauto\n"));
     assert(!strstr(output,"--usb-provider"));
+    assert(!strstr(output,"--render-provider"));
     fclose(file);
     options.flags = SHROOT_USB_PROVIDER;
     options.usb_provider = NULL;
     assert(shroot_launch(store, &options, &io, &job) == -EINVAL && !job);
-    options.flags = 32;
+    options.flags = SHROOT_RENDER_PROVIDER;
+    options.render_provider = NULL;
+    assert(shroot_launch(store, &options, &io, &job) == -EINVAL && !job);
+    options.flags = 64;
     assert(shroot_launch(store, &options, &io, &job) == -EINVAL && !job);
     options.flags = 0;
     char *launch_env[] = {"SHROOT_TEST_MODE=launch", NULL};

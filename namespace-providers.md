@@ -584,6 +584,53 @@ its proc-FD alias. Bind and remount select that dentry rather than an anonymous
 data-IO carrier; namespace handles keep their separate typed bind identity.
 Read-only checks use provider metadata, not the carrier's regular-file type.
 
+## DRM Render Node
+
+A graphics stack opts in with one exact newline-terminated line in the
+regular guest file `/etc/shroot/render-node`. The line specifies how the
+producer and consumer synchronize shared DMA-BUFs, not a GPU driver:
+
+| Profile | Required behavior |
+| --- | --- |
+| `dma-buf-sync-file-v1` | The host must support exporting and importing DMA-BUF sync files. |
+| `dma-buf-completion-v1` | Prefer the same bridge. If export is unsupported, the producer must finish writes before handoff and the consumer must retain the buffer until reads complete. |
+
+The second contract must be established by the integrating stack. Polling
+alone cannot observe unpublished GPU work. A permission denial is not a
+missing ioctl. Installed `turnip` and `turnip-completion-v1` profiles retain
+their additional KGSL access requirement and select the first and second
+contract respectively.
+
+At launch Shroot checks a real system-heap allocation and the selected
+[synchronization contract](kernel-compatibility.md). It publishes a free
+`/dev/dri/renderD*` character device (major 226) and matching sysfs identity.
+Discover it by `DRM_IOCTL_VERSION` name `shroot`, never a fixed minor. It does
+not replace a native device or implement GPU command submission. A missing
+or unknown profile or missing host capability leaves this node absent without
+preventing launch.
+
+`--render-provider NAME` optionally enables the queue ABI in
+[`shroot_render.h`](include/shroot_render.h) on an admitted node. NAME is a
+nonempty abstract Unix `SOCK_SEQPACKET` name without its leading NUL. Use a
+fresh name per authorization scope. If the allocated DMA-BUF's filesystem
+identity cannot be established, discovery remains available (version 1.0)
+but the queue is not advertised (version 1.1). Queue support does not imply
+that a provider is listening or supports a particular operation.
+
+Discovery-only nodes (1.0) use the platform bus. A queue-capable node (1.1)
+has one virtual PCI display adapter instead. Its guest-local ID
+`5348:5254` identifies neither a physical GPU nor its vendor. The PCI bus,
+driver (`shroot`), DRM class and character-device links resolve to the same
+adapter and render minor across sysfs mounts. This is device discovery only:
+there are no PCI registers, host bus pass-through or display outputs.
+The adapter is selected at launch, not when a client first uses the queue.
+
+Each command queue connects on allocation to a same-UID peer. Its memory FD
+is shared once; attachments carry captured DMA-BUF descriptors. Submissions
+notify the provider without copying or interpreting the command stream.
+Aliases retain the queue independently of the original render FD. The
+provider owns the command format and completion protocol.
+
 ## USB Device Provider
 
 `--usb-provider NAME` attaches a set of usbfs character devices to a

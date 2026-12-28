@@ -181,7 +181,8 @@ enum shroot_launch_flags {
     /* Request packet transport throughout a managed network (not host). */
     SHROOT_PACKET_NETWORK = 8,
     /* Opt into the usb_provider tail of shroot_launch_options. */
-    SHROOT_USB_PROVIDER = 16
+    SHROOT_USB_PROVIDER = 16,
+    SHROOT_RENDER_PROVIDER = 32
 };
 struct shroot_launch_options {
     enum shroot_launch_kind kind;
@@ -210,6 +211,10 @@ struct shroot_launch_options {
     /* Abstract Unix stream name, without the leading NUL. Only read with
      * SHROOT_USB_PROVIDER; see namespace-providers.md for the wire contract. */
     const char *usb_provider;
+    /* Abstract Unix seqpacket name without the leading NUL, read only with
+     * SHROOT_RENDER_PROVIDER. Adds queues to an admitted render node;
+     * does not require graphics for launch. See namespace-providers.md. */
+    const char *render_provider;
 };
 /* EXEC starts a new supervised tree in this store, not an exec in a live tree.
  * The runtime, including PTY and process-tree cleanup, remains out of process. */

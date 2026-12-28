@@ -8,22 +8,40 @@
 #include <string.h>
 #include <unistd.h>
 
-void md_fs_render_prepare(struct md_filesystem *fs) {
+/* Installed driver-specific profiles also required access to their native GPU.
+ * Preserve that prerequisite only for those profiles, including after restore. */
+static int render_profile(struct md_filesystem *fs,enum md_render_sync *sync) {
     struct md_fs_request q={.operation=MD_FS_OPEN,.directory={-1,-1},
         .path={"/etc/shroot/render-node",NULL},.flags=O_RDONLY|O_CLOEXEC|O_NONBLOCK};
     struct md_fs_result out;
     md_fs_view_execute(fs,&q,&out,NULL);
     struct stat st;
     int fd=md_fs_take_regular(&out,&st);
-    if (fd<0) return;
+    if (fd<0) return 0;
     char profile[32];
     ssize_t length;
     do length=read(fd,profile,sizeof(profile)); while (length<0 && errno==EINTR);
     close(fd);
-    static const char completion[]="turnip-completion-v1\n";
-    int completion_owned=length==(ssize_t)sizeof(completion)-1 && !memcmp(profile,completion,sizeof(completion)-1);
-    int selected=completion_owned || (length==7 && !memcmp(profile,"turnip\n",7));
-    if (!selected) return;
-    int error=md_render_device_admit(&fs->render_device,completion_owned);
-    if (error) fprintf(stderr,"Shroot: render-node unavailable: %s; retaining existing graphics path\n",strerror(-error));
+    if (length<=0 || length!=st.st_size || (size_t)length>=sizeof(profile) || memchr(profile,0,length))
+        return 0;
+    profile[length]=0;
+    if (!strcmp(profile,"dma-buf-sync-file-v1\n")) *sync=MD_RENDER_SYNC_FILE;
+    else if (!strcmp(profile,"dma-buf-completion-v1\n")) *sync=MD_RENDER_COMPLETION;
+    else {
+        if (!strcmp(profile,"turnip\n")) *sync=MD_RENDER_SYNC_FILE;
+        else if (!strcmp(profile,"turnip-completion-v1\n")) *sync=MD_RENDER_COMPLETION;
+        else return 0;
+        int gpu=open("/dev/kgsl-3d0",O_RDWR|O_CLOEXEC);
+        if (gpu<0) return -errno;
+        close(gpu);
+    }
+    return 1;
+}
+int md_fs_render_prepare(struct md_filesystem *fs,const char *provider) {
+    if (provider && !md_render_provider_valid(provider)) return -EINVAL;
+    enum md_render_sync sync;
+    int result=render_profile(fs,&sync);
+    if (result>0) result=md_render_device_admit(&fs->render_device,sync,provider);
+    if (result<0) fprintf(stderr,"Shroot: render-node unavailable: %s; retaining existing graphics path\n",strerror(-result));
+    return 0;
 }

@@ -327,7 +327,7 @@ static void accounts(struct md_inode_store *s) {
     int retained=0;
     for (unsigned i=0;i<3;++i) {
         assert(md_guest_account_resolve(&fs,1000,&account)==-EINVAL);
-        md_fs_render_prepare(&fs);
+        assert(!md_fs_render_prepare(&fs,NULL));
         assert(!fs.render_device.ops);
         int current=(int)md_test_open_fds();
         if (i) {

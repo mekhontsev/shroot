@@ -75,16 +75,20 @@ def guest():
         for name in ('block', 'dev/block', 'kernel'):
             assert (a / name).is_dir() and os.listdir(a / name) == [], name
         render = sorted((Path('/sys/class/drm')).glob('renderD*'))
-        assert sorted(os.listdir(a / 'bus')) == (['platform'] if render else [])
+        buses = sorted(os.listdir(a / 'bus'))
+        assert buses == sorted(os.listdir('/sys/bus'))
         assert sorted(os.listdir(a / 'dev/char')) == sorted(
             '226:' + node.name.removeprefix('renderD') for node in render)
         if render:
-            assert os.listdir(a / 'devices/platform') == ['shroot-gpu']
+            if buses == ['pci']:
+                assert os.listdir(a / 'bus/pci/drivers') == ['shroot']
+            else:
+                assert buses == ['platform'] and os.listdir(a / 'devices/platform') == ['shroot-gpu']
             assert sorted(node.name for node in (a / 'class/drm').iterdir()) == [node.name for node in render]
             for node in render:
                 assert (a / 'class/drm' / node.name / 'dev').read_text() == node.joinpath('dev').read_text()
         else:
-            assert not (a / 'devices/platform').exists()
+            assert not buses and not (a / 'devices/platform').exists() and not (a / 'devices/pci0000:00').exists()
         # Container managers expose selected sysfs subtrees through separate binds.
         for name in ('block', 'bus', 'class', 'dev', 'devices', 'kernel'):
             call(40, a / name, alias, 0, 4096, 0)

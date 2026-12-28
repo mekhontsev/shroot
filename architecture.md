@@ -462,6 +462,11 @@ The optional [USB provider](namespace-providers.md#usb-device-provider)
 publishes the host's selected devices and supplies a native descriptor on open.
 The host owns permission prompts; transfers use the kernel, not the provider.
 
+The optional [DRM render node](namespace-providers.md#drm-render-node)
+reports DMA-BUF capabilities independently of the chosen GPU. The guest stack
+owns driver selection and synchronization. A launcher can additionally supply
+a queue provider; Shroot transfers descriptors, not application command data.
+
 An explicit `--socket-host-path` route connects to the host pathname directly.
 In an attached directory the namespace walker instead selects the socket
 object; a retained descriptor keeps that selection stable until the kernel

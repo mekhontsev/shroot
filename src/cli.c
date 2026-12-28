@@ -75,6 +75,7 @@ int cli_launch(const struct cli_context *cli, shroot_store *store, shroot_librar
                 {"--user", &options.user}, {"--cwd", &options.cwd}, {"--entrypoint", &options.entrypoint},
                 {"--hostname", &options.hostname}, {"--gamepad-endpoint", &options.gamepad_endpoint},
                 {"--usb-provider", &options.usb_provider},
+                {"--render-provider", &options.render_provider},
                 {"--path-prefix", &options.path_prefix},
                 {"--network-stack", &stack},
                 {"--network", &options.network}, {"--ip", &options.ip}, {"--ip6", &options.ip6}
@@ -87,6 +88,7 @@ int cli_launch(const struct cli_context *cli, shroot_store *store, shroot_librar
         }
     }
     if (options.usb_provider) options.flags|=SHROOT_USB_PROVIDER;
+    if (options.render_provider) options.flags|=SHROOT_RENDER_PROVIDER;
     if (stack && !strcmp(stack,"packet")) options.flags|=SHROOT_PACKET_NETWORK;
     else if (stack && strcmp(stack,"auto")) r=-EINVAL;
     if (at < argc && !strcmp(argv[at], "--")) ++at;

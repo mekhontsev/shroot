@@ -35,7 +35,7 @@ struct md_filesystem {
     struct md_provider_tree *devices; /* borrowed launch-owned /dev projection */
     struct md_device_events *device_events; /* borrowed launch-owned event publisher */
     struct md_pty_events *pty_events; /* launch-owned native terminal observation */
-    struct md_control_file render_device; /* launch-admitted optional KGSL discovery */
+    struct md_control_file render_device; /* optional DMA-BUF discovery for this launch */
     struct md_resource_wakeup *wakeup; /* borrowed filesystem event-loop owner */
     const char *ipc_store;
     struct md_fs_statistics *statistics;
@@ -48,7 +48,7 @@ static inline int md_fs_ipc_admission_pending(const struct md_filesystem *fs,uns
     return !fs->ipc && fs->ipc_store && (operation==MD_FS_IPC || operation==MD_FS_IPC_PEER
         || operation==MD_FS_SOCKET_BIND || operation==MD_FS_SOCKET_NAME);
 }
-void md_fs_render_prepare(struct md_filesystem *);
+int md_fs_render_prepare(struct md_filesystem *,const char *provider);
 /* Request-local authentication, independent of transport. Keep this context
  * until delivery/cancellation finishes; the borrowed filesystem outlives it.
  * No registry lookup is repeated at execution or publication. */

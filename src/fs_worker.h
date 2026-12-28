@@ -71,6 +71,7 @@ struct md_fs_worker_launch {
     const struct md_ipc_inherited *inherited;
     const struct md_input_launch *input;
     const char *usb_provider;
+    const char *render_provider;
     const struct md_network_profile *network;
 };
 int md_fs_worker_start(const char *store, const char *endpoint, const char *admit, struct md_task_registry *, struct md_fd_exchanges *,

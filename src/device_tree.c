@@ -198,7 +198,7 @@ int md_device_tree_populate(struct md_provider_tree *tree,struct md_control_file
     if (render.ops) {
         char path[32]; snprintf(path,sizeof(path),"dri/renderD%u",md_render_device_minor(render));
         if (mkdirat(md_provider_tree_root(tree),"dri",0755)) return -errno;
-        int error=publish(tree,path,render,0);
+        int error=publish(tree,path,render,md_render_device_has_queue(render));
         if (error) return error;
     }
     if (r->mode==PREPARING) r->mode=PORTABLE;
