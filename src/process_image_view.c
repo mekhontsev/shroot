@@ -74,7 +74,7 @@ static int image_seals(void *context) {
 }
 static const struct md_control_file_ops image_ops={.retain=image_retain,.release=image_release,
     .stat=image_stat,.read=image_read,.access=image_access,.filesystem=TMPFS_MAGIC,
-    .descriptor=image_descriptor,.seals=image_seals,.mappable=1};
+    .descriptor=image_descriptor,.seals=image_seals,.mappable=1,.mapping_readonly=1};
 struct md_control_file md_process_executable_view(struct md_process_executable *image) {
     return (struct md_control_file){image ? &image_ops : NULL,image};
 }

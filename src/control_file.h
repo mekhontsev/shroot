@@ -62,7 +62,9 @@ struct md_control_file {
 /* Typed ioctl marshalling. Providers never dereference guest addresses. Some
  * Linux requests (notably EVIOCSFF) return data despite an _IOW encoding. */
 enum { MD_CONTROL_IN=1, MD_CONTROL_OUT=2, MD_CONTROL_STRING=4, MD_CONTROL_INDIRECT=8,
-    MD_CONTROL_ACK=16, MD_CONTROL_FD=32, MD_CONTROL_CONST=64, MD_CONTROL_IOCTL_MAX=16384 };
+    MD_CONTROL_ACK=16, MD_CONTROL_FD=32, MD_CONTROL_CONST=64,
+    /* Synchronous ioctl_open result, transferred to the caller with CLOEXEC. */
+    MD_CONTROL_RETURN_FD=128, MD_CONTROL_IOCTL_MAX=16384 };
 enum { MD_CONTROL_IO_MAX=65536 };
 /* Bounded pointed-to byte arrays, following the fixed argument in transport.
  * Offsets address native-width pointer/size_t fields in that argument. The
@@ -177,6 +179,10 @@ struct md_control_file_ops {
     /* Optional independent per-open state; dup/fork retain the same context. */
     void *(*open)(void *,const struct md_control_opener *,int flags);
     int (*ioctl_spec)(void *,unsigned command,struct md_control_ioctl *);
+    /* Transfer a native descriptor, or return zero with an owned control
+     * view whose carrier and OFD are published together by the host. */
+    int (*ioctl_open)(void *,const struct md_control_actor *,unsigned command,
+        const void *,size_t,struct md_control_file *);
     long (*ioctl)(void *,const struct md_control_actor *,unsigned command,
         unsigned long value,void *data,size_t size);
     long (*ioctl_async)(void *,const struct md_control_actor *,unsigned command,

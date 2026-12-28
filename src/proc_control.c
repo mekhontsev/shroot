@@ -198,6 +198,7 @@ static long control_ioctl(void *memory,void *argument) {
     }
     result=md_guest_buffer_control(MD_BUFFER_CONTROL_IOCTL,0,0);
     if (result<0) return result;
+    if (direction&MD_CONTROL_RETURN_FD) return md_guest_buffer_result(O_CLOEXEC,0,memory);
     offset=layout.size;
     for (unsigned i=0;i<layout.fields;++i) {
         const struct md_control_ioctl_field *f=&layout.field[i];

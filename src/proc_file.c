@@ -242,9 +242,12 @@ unsigned long md_proc_file_filesystem(const struct md_proc_file *f) {
 }
 int md_proc_file_mapping(const struct md_proc_file *f,unsigned protection,unsigned flags) {
     if (!f || !f->control || (!f->control->mappable && !f->control->mapping)) return -ENODEV;
-    if (f->flags&O_PATH) return -EBADF;
-    if ((f->flags&MD_O_ACCMODE)==O_WRONLY) return -EACCES;
-    return (flags&MAP_SHARED) && (protection&PROT_WRITE) ? -EACCES : 0;
+    int mode=md_proc_file_flags(f);
+    if (mode&O_PATH) return -EBADF;
+    if ((mode&MD_O_ACCMODE)==O_WRONLY) return -EACCES;
+    if ((flags&MAP_SHARED) && (protection&PROT_WRITE) &&
+            ((mode&MD_O_ACCMODE)!=O_RDWR || f->control->mapping_readonly)) return -EACCES;
+    return 0;
 }
 int md_proc_file_fcntl(struct md_proc_file *f,int command,unsigned long argument,long *out) {
     if (!f) return 0;

@@ -1898,6 +1898,7 @@ void descriptors_buffer_control(struct thread *t,const struct supervisor_control
         if (result) break;
         long size=md_control_ioctl_size(&spec);
         if (size<0) { result=size; break; }
+        if ((spec.direction&MD_CONTROL_RETURN_FD) && !file.ops->ioctl_open) { result=-EPROTO; break; }
         struct md_buffer_span span;
         result=md_buffer_span(&t->fs.buffer,&span);
         if (!result && (size_t)size>span.size) result=-EOVERFLOW;
@@ -1912,6 +1913,23 @@ void descriptors_buffer_control(struct thread *t,const struct supervisor_control
         if (!result && (spec.direction&MD_CONTROL_FD)) {
             int number; memcpy(&number,(char *)span.data+spec.descriptor,sizeof(number));
             if (!actor.descriptor || actor.descriptor->count!=1 || number!=actor.descriptor_number) result=-EBADF;
+        }
+        if (!result && (spec.direction&MD_CONTROL_RETURN_FD)) {
+            struct md_control_file view={0};
+            int fd=file.ops->ioctl_open(file.context,&actor,command,span.data,(size_t)size,&view);
+            if (fd<0) { result=fd; break; }
+            struct md_fs_buffer_open opened={.fd=fd,.flags=O_CLOEXEC};
+            if (view.ops) {
+                opened.fd=-1;
+                opened.object=md_proc_file_control_object(view.ops,view.context,
+                    &(struct md_control_opener){.identity=&t->identity,.network=t->resources.network},
+                    O_RDWR|O_CLOEXEC,NULL,&opened.fd);
+                result=!opened.object ? -errno : opened.fd<0 ? -EPROTO : 0;
+                md_control_file_release(view);
+                if (result) { md_fs_buffer_open_release(&opened); break; }
+            }
+            result=buffer_stage_rights(t,opened);
+            break;
         }
         if (!result && !md_control_ioctl_constant(&spec,span.data)) result=file.ops->ioctl_async
             ? file.ops->ioctl_async(file.context,&actor,command,t->execution.request.args[2],span.data,(size_t)size,&t->control.pending)
