@@ -1,10 +1,15 @@
 #ifndef MD_SOCKET_CALLS_H
 #define MD_SOCKET_CALLS_H
 #include "fs.h"
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 
 #include "syscall_catalog.h"
+/* These operations belong to the socket queue, not its network interface. */
+static inline int md_socket_queue_ioctl(unsigned command) {
+    return command==FIONREAD || command==FIONBIO || command==TIOCOUTQ;
+}
 /* No address to translate. Socket-specific routing is a separate decision. */
 static inline int md_socket_payload_native(long nr, unsigned long address) {
     return !address && (nr==SYS_sendto || nr==SYS_recvfrom);

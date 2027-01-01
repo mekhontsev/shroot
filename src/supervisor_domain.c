@@ -279,7 +279,8 @@ unsigned domain_descriptor_policy(struct thread *t,const struct seccomp_data *ca
     unsigned policy=0;
     int interface=call->nr==SYS_ioctl && md_network_interface_ioctl(call->args[1])
         && md_network_socket_namespace(object);
-    if (call->nr==SYS_ioctl && md_network_socket_offline(object)) policy|=MD_DISPATCH_OFFLINE_SOCKET;
+    if (call->nr==SYS_ioctl && !md_socket_queue_ioctl(call->args[1]) && md_network_socket_offline(object))
+        policy|=MD_DISPATCH_OFFLINE_SOCKET;
     if (md_network_socket_control(object) || interface) policy|=MD_DISPATCH_NETWORK_CONTROL;
     if (md_network_endpoint_is(object) && !interface) {
         policy|=MD_DISPATCH_NETWORK_DATA;

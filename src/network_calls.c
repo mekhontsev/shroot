@@ -127,7 +127,7 @@ long md_network_data_call(long nr,const unsigned long *a,int local_option) {
     if (nr==SYS_read || nr==SYS_write || nr==SYS_readv || nr==SYS_writev
             || md_socket_payload_native(nr,a[4])
             || ((nr==SYS_getsockopt || nr==SYS_setsockopt) && !option)
-            || (nr==SYS_ioctl && (a[1]==FIONBIO || a[1]==FIONREAD || a[1]==TIOCOUTQ)))
+            || (nr==SYS_ioctl && md_socket_queue_ioctl(a[1])))
         return md_raw(nr,a[0],a[1],a[2],a[3],a[4],a[5]);
     if (nr==SYS_sendto || nr==SYS_recvfrom || nr==SYS_sendmsg || nr==SYS_recvmsg)
         return data_message(nr,a,NULL,NULL);
@@ -180,15 +180,14 @@ static long control_call(long nr,const unsigned long *a,enum md_packet_prefix pr
      * peer identity. Let the kernel own validation, dup sharing and timeouts. */
     if ((nr==SYS_setsockopt || nr==SYS_getsockopt) && queue_option(a[1],a[2]))
         return md_raw(nr,a[0],a[1],a[2],a[3],a[4],a[5]);
-    if (nr==SYS_ioctl && a[1]==FIONREAD) {
+    if (nr==SYS_ioctl && md_socket_queue_ioctl(a[1])) {
+        if ((unsigned)a[1]!=FIONREAD) return RAW3(ioctl,a[0],a[1],a[2]);
         int bytes=0;
         long error=RAW3(ioctl,a[0],a[1],&bytes);
         if (error) return error;
         if (bytes>=(int)prefix) bytes-=(int)prefix;
         return md_write_memory((void *)a[2],&bytes,sizeof(bytes));
     }
-    if (nr==SYS_ioctl && (a[1]==FIONBIO || a[1]==TIOCOUTQ))
-        return RAW3(ioctl,a[0],a[1],a[2]);
     if (nr==SYS_read || nr==SYS_readv || nr==SYS_recvfrom || nr==SYS_recvmsg || nr==SYS_recvmmsg)
         return md_network_packet_receive(nr,a,prefix);
     if (invalid_input_length(nr,a)) return -EINVAL;

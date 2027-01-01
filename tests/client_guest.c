@@ -18,6 +18,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -261,7 +262,11 @@ static int offline_socket(int listener) {
     assert(!connect(client,(const void *)&bus,sizeof(bus)));
     int peer=accept4(listener,NULL,NULL,SOCK_CLOEXEC);
     char byte;
-    assert(peer>=0 && send(peer,"x",1,0)==1 && recv(client,&byte,1,MSG_DONTWAIT)==1 && byte=='x');
+    assert(peer>=0 && send(peer,"x",1,0)==1);
+    int queued=-1;
+    assert(!ioctl(client,FIONREAD,&queued) && queued==1);
+    assert(recv(client,&byte,1,MSG_DONTWAIT)==1 && byte=='x');
+    assert(!ioctl(client,FIONREAD,&queued) && !queued);
     assert(!close(peer) && !close(client) && !close(listener) && !unlink(bus.sun_path));
     int local=socket(AF_UNIX,SOCK_SEQPACKET,PF_UNIX);
     int next=socket(AF_UNIX,SOCK_SEQPACKET,0);

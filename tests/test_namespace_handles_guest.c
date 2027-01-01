@@ -983,33 +983,45 @@ static void offline_network(void) {
     char byte; assert(read(inherited[1],&byte,1)==1 && byte=='a');
     assert(write(local[0],"b",1)==1 && read(local[1],&byte,1)==1 && byte=='b');
     int copy=dup(local[0]); assert(copy>=0);
+    /* A second socket in the same namespace must still see the binding
+     * when the calling task moves elsewhere. */
+    int independent=socket(AF_UNIX,SOCK_STREAM,0); assert(independent>=0);
     const unsigned long driver_command=_IOR('z',19,unsigned);
     unsigned value=0;
     for (unsigned i=0;i<2;++i)
         assert(ioctl(local[i],driver_command,&value)<0 && errno==ENOTTY);
     assert(!setns(host,CLONE_NEWNET));
     assert(!stat("/proc/self/ns/net",&after) && before.st_ino==after.st_ino);
-    struct sockaddr_un address={.sun_family=AF_UNIX}; memcpy(address.sun_path+1,"md-offline",10);
-    assert(!bind(copy,(void *)&address,sizeof(address)));
-    check_unix_name(local[0],0,&address,sizeof(address));
+    struct sockaddr_un address={.sun_family=AF_UNIX};
+    assert(!bind(copy,(void *)&address,sizeof(sa_family_t)));
+    socklen_t address_size=sizeof(address);
+    assert(!getsockname(copy,(void *)&address,&address_size));
+    assert(address_size>offsetof(struct sockaddr_un,sun_path)+1 && address_size<=sizeof(address)
+        && address.sun_family==AF_UNIX && !address.sun_path[0]);
+    check_unix_name(local[0],0,&address,address_size);
+    check_unix_name(local[1],1,&address,address_size);
     assert(ioctl(copy,driver_command,&value)<0 && errno==ENOTTY);
     int enabled=1;
+    assert(!ioctl(copy,FIONBIO,&enabled));
+    int current_flags=fcntl(local[0],F_GETFL);
+    assert(current_flags>=0 && (current_flags&O_NONBLOCK));
+    int queued=-1;
+    assert(!ioctl(copy,TIOCOUTQ,&queued) && queued==0);
     assert(!setsockopt(copy,SOL_SOCKET,SO_PASSCRED,&enabled,sizeof(enabled)));
     pid_t child=fork(); assert(child>=0);
     if (!child) {
         assert(!unshare(CLONE_NEWUSER|CLONE_NEWNET));
         assert(setns(host,CLONE_NEWNET)<0 && errno==EPERM);
-        assert(bind(copy,(void *)&address,sizeof(address))<0 && errno==EINVAL);
-        check_unix_name(copy,0,&address,sizeof(address));
-        int independent=socket(AF_UNIX,SOCK_STREAM,0);
-        assert(independent>=0 && bind(independent,(void *)&address,sizeof(address))<0 && errno==EADDRINUSE);
+        assert(bind(copy,(void *)&address,address_size)<0 && errno==EINVAL);
+        check_unix_name(copy,0,&address,address_size);
+        assert(bind(independent,(void *)&address,address_size)<0 && errno==EADDRINUSE);
         close(independent);
         _exit(0);
     }
     int status;
     /* EVENT_WAIT: namespace child exits; fixture alarm bounds a stuck syscall. */
     assert(waitpid(child,&status,0)==child && WIFEXITED(status) && !WEXITSTATUS(status));
-    close(copy); close(host);
+    close(independent); close(copy); close(host);
     for (unsigned i=0;i<2;++i) { close(local[i]); close(inherited[i]); }
     puts("PASS offline network: retained identity, loopback lookup, inherited IO, anonymous IPC and namespace authority");
 }
