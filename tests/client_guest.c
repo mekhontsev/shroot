@@ -270,6 +270,13 @@ static int offline_socket(int listener) {
     peer=accept4(local,NULL,NULL,SOCK_CLOEXEC);
     assert(peer>=0 && send(next,"y",1,0)==1 && recv(peer,&byte,1,0)==1 && byte=='y');
     assert(!close(peer) && !close(next) && !close(local) && !unlink(local_bus.sun_path));
+    int receiver=socket(AF_UNIX,SOCK_DGRAM,0),sender=socket(AF_UNIX,SOCK_DGRAM,PF_UNIX);
+    assert(receiver>=0 && sender>=0 && !bind(receiver,(const void *)&bus,sizeof(bus)));
+    assert(sendto(sender,"z",1,0,(const void *)&bus,sizeof(bus))==1);
+    struct iovec payload={&byte,1};
+    struct msghdr message={.msg_iov=&payload,.msg_iovlen=1};
+    assert(recvmsg(receiver,&message,MSG_DONTWAIT)==1 && byte=='z');
+    assert(!close(receiver) && !close(sender) && !unlink(bus.sun_path));
     puts("PASS offline exec: fresh Unix sockets, local services and cross-namespace pathname IPC");
     return 0;
 }

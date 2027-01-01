@@ -342,7 +342,7 @@ int md_network_socket_open(struct md_network_namespace *n, const struct md_ident
         if (!md_identity_capable_in(identity,n->owner,CAP_NET_RAW)) return -EPERM;
         if (base!=SOCK_RAW && base!=SOCK_DGRAM) return -ESOCKTNOSUPPORT;
         if (protocol<0 || protocol>UINT16_MAX) return -EINVAL;
-    } else if (family==AF_UNIX || family==AF_INET || family==AF_INET6) {
+    } else if (family==AF_INET || family==AF_INET6) {
         if (base!=SOCK_DGRAM || protocol) return -EPROTONOSUPPORT;
     } else return -EAFNOSUPPORT;
     struct network_socket *s=calloc(1,sizeof(*s)); if (!s) return -ENOMEM;

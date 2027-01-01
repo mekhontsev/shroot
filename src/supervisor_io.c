@@ -1187,7 +1187,7 @@ void io_buffer_control(struct thread *t,const struct supervisor_control_request 
 
 static struct receive_owner *receive_prepare(struct thread *t,unsigned policy) {
     if (t->execution.request.nr!=SYS_recvmsg || !t->execution.prepared || !t->endpoint[0]
-            || (policy&(MD_DISPATCH_NETWORK_ADAPTER|MD_DISPATCH_OFFLINE_SOCKET))
+            || (policy&MD_DISPATCH_NETWORK_ADAPTER)
             || t->io.receive || t->descriptors.order.table || t->descriptors.running || t->descriptors.fs_order.fs
             || t->debug.options || t->debug.call_active || t->debug.step_call
             || md_debugger_traced(debugger,t->pid)) return NULL;
