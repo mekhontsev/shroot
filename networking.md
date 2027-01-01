@@ -222,6 +222,9 @@ resource transaction as the other namespace kinds. A new namespace is offline;
 it never silently falls back to Android networking. Existing sockets retain
 their original authority. Anonymous Unix socketpairs remain kernel IPC, with
 namespace annotations retained through descriptor-table operations.
+AF_UNIX sockets are native local IPC and remain available in private network
+namespaces; they do not depend on routed network endpoints. Explicit abstract
+addresses retain host namespace semantics.
 
 `network_calls` supplies bounded requests through the existing mapped transport;
 `network_namespace` owns control-socket carriers and `network_route` owns the

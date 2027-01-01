@@ -132,7 +132,8 @@ def network_inbox(build, instance, wall):
 
     for entry, mode in (('0', 'base'), ('1', 'lazy')):
         launch(entry, mode, ['--network', 'none'], 'private-loopback', 'PASS private loopback: no off-link route')
-        launch(entry, mode, ['--user', '0:0'], 'offline-exec', 'PASS offline exec: guest seqpacket denied')
+        launch(entry, mode, ['--user', '0:0'], 'offline-exec',
+               'PASS offline exec: fresh Unix sockets, local services and cross-namespace pathname IPC')
 
 
 def main():

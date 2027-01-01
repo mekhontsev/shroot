@@ -766,17 +766,16 @@ static void network_argument_widths(int route) {
     int pair[2]; assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
     int enabled=1,domain=-1,available=-1;
     socklen_t size=sizeof(domain);
-    long denied=syscall(SYS_setsockopt,high|pair[0],high|SOL_SOCKET,high|SO_PASSCRED,
+    long pass=syscall(SYS_setsockopt,high|pair[0],high|SOL_SOCKET,high|SO_PASSCRED,
         &enabled,high|sizeof(enabled));
-    int refusal=errno;
     int monitor=syscall(SYS_socket,high|AF_NETLINK,high|SOCK_DGRAM|SOCK_CLOEXEC,high|NETLINK_KOBJECT_UEVENT);
     long get=syscall(SYS_getsockopt,high|route,high|SOL_SOCKET,high|SO_DOMAIN,&domain,&size);
     long set=syscall(SYS_setsockopt,route,high|SOL_NETLINK,high|NETLINK_PKTINFO,&enabled,high|sizeof(enabled));
     long query=syscall(SYS_ioctl,route,high|FIONREAD,&available);
-    if (denied!=-1 || refusal!=EOPNOTSUPP || monitor<0 || get || set || query)
-        fprintf(stderr,"network widths: offline=%ld/%d monitor=%d get=%ld set=%ld ioctl=%ld\n",
-            denied,refusal,monitor,get,set,query);
-    assert(denied==-1 && refusal==EOPNOTSUPP);
+    if (pass || monitor<0 || get || set || query)
+        fprintf(stderr,"network widths: passcred=%ld monitor=%d get=%ld set=%ld ioctl=%ld\n",
+            pass,monitor,get,set,query);
+    assert(!pass);
     struct sockaddr_un unnamed={.sun_family=AF_UNIX};
     assert(syscall(SYS_sendto,pair[0],"x",1,0,&unnamed,high)==1);
     char byte;
@@ -798,6 +797,12 @@ static void network_argument_widths(int route) {
     struct sockaddr_nl address={.nl_family=AF_NETLINK};
     assert(!syscall(SYS_bind,monitor,&address,high|sizeof(address)));
     assert(!close(monitor) && !close(pair[0]) && !close(pair[1]));
+}
+static void check_unix_name(int fd,int peer,const struct sockaddr_un *expected,socklen_t size) {
+    struct sockaddr_un actual;
+    socklen_t bytes=sizeof(actual);
+    int error=peer ? getpeername(fd,(void *)&actual,&bytes) : getsockname(fd,(void *)&actual,&bytes);
+    assert(!error && bytes==size && !memcmp(&actual,expected,size));
 }
 int test_netlink_filter_guest(void);
 static void offline_network(void) {
@@ -985,15 +990,20 @@ static void offline_network(void) {
     assert(!setns(host,CLONE_NEWNET));
     assert(!stat("/proc/self/ns/net",&after) && before.st_ino==after.st_ino);
     struct sockaddr_un address={.sun_family=AF_UNIX}; memcpy(address.sun_path+1,"md-offline",10);
-    assert(bind(copy,(void *)&address,sizeof(address))<0 && errno==EOPNOTSUPP);
+    assert(!bind(copy,(void *)&address,sizeof(address)));
+    check_unix_name(local[0],0,&address,sizeof(address));
     assert(ioctl(copy,driver_command,&value)<0 && errno==ENOTTY);
     int enabled=1;
-    assert(setsockopt(copy,SOL_SOCKET,SO_PASSCRED,&enabled,sizeof(enabled))<0 && errno==EOPNOTSUPP);
+    assert(!setsockopt(copy,SOL_SOCKET,SO_PASSCRED,&enabled,sizeof(enabled)));
     pid_t child=fork(); assert(child>=0);
     if (!child) {
         assert(!unshare(CLONE_NEWUSER|CLONE_NEWNET));
         assert(setns(host,CLONE_NEWNET)<0 && errno==EPERM);
-        assert(bind(copy,(void *)&address,sizeof(address))<0 && errno==EOPNOTSUPP);
+        assert(bind(copy,(void *)&address,sizeof(address))<0 && errno==EINVAL);
+        check_unix_name(copy,0,&address,sizeof(address));
+        int independent=socket(AF_UNIX,SOCK_STREAM,0);
+        assert(independent>=0 && bind(independent,(void *)&address,sizeof(address))<0 && errno==EADDRINUSE);
+        close(independent);
         _exit(0);
     }
     int status;

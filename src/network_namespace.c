@@ -319,7 +319,7 @@ int md_network_socket_open(struct md_network_namespace *n, const struct md_ident
         struct md_fd_object **out, int *fd) {
     if (!md_network_namespace_managed(n)) return -EINVAL;
     if (type&~(SOCK_CLOEXEC|SOCK_NONBLOCK|15)) return -EINVAL;
-    if (family==AF_UNIX && md_network_endpoint_enabled(n)) {
+    if (family==AF_UNIX) {
         int native=socket(family,type|SOCK_CLOEXEC,protocol);
         if (native<0) return -errno;
         struct md_fd_object *object=md_network_socket_new(n);

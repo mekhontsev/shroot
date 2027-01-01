@@ -96,19 +96,6 @@ long md_socket_pair(const struct md_fs *fs, const unsigned long *a, int offline,
     return md_descriptor_pair(SYS_socketpair,a,!identify ? MD_PAIR_ORIGINS :
         !offline && private_table ? MD_PAIR_PEER_ONLY : MD_PAIR_ORIGINS_AND_PEER);
 }
-long md_socket_offline_error(long nr, const unsigned long *a) {
-    /* Offline socketpairs have no address namespace or autobind. Payload and
-     * SCM_RIGHTS on their established connection remain native. */
-    if (nr==SYS_sendto) return a[4] && (unsigned)a[5] ? -EOPNOTSUPP : 0;
-    if (nr==SYS_sendmmsg) return -EOPNOTSUPP;
-    if (nr==SYS_sendmsg) {
-        struct md_msghdr message;
-        long error=md_read_memory(&message,(void *)a[1],sizeof(message));
-        if (error) return error;
-        return message.msg_name && message.msg_namelen ? -EOPNOTSUPP : 0;
-    }
-    return 0;
-}
 static long connect_socket(const struct md_fs *fs, int fd, const struct sockaddr_un *name, unsigned length) {
     long tracked = md_socket_identity_call(fs, MD_IPC_CONNECT_BEGIN, fd, -1, 0, name, length);
     if (tracked < 0) return tracked;

@@ -25,5 +25,4 @@ long md_socket_address_output(void *target,void *length_address,const void *data
 long md_socket_address_result(void *target,socklen_t capacity,void *length_address,const void *data,socklen_t size);
 long md_socket_call(const struct md_fs *, const char *, long, const unsigned long *,unsigned long);
 long md_socket_pair(const struct md_fs *, const unsigned long *, int offline,int private_table);
-long md_socket_offline_error(long nr, const unsigned long *);
 #endif

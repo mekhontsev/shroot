@@ -150,10 +150,6 @@ long md_guest_execute(const struct md_guest_execution *call) {
     }
     if (policy&MD_DISPATCH_NETWORK_CONTROL) return md_network_call(nr,args);
     if ((policy&MD_DISPATCH_NETWORK_SCOPED) && nr==SYS_socket) return md_network_open(args);
-    if (policy&MD_DISPATCH_OFFLINE_SOCKET) {
-        long error=md_socket_offline_error(nr,args);
-        if (error) return error;
-    }
     if (nr==SYS_socketpair) return md_socket_pair(&md_files,args,
         !!(policy&MD_DISPATCH_NETWORK_SCOPED),!!(policy&MD_DISPATCH_PRIVATE_PAIR));
     return policy&(MD_DISPATCH_PATHS|MD_DISPATCH_NATIVE_IDS) ? execute_scoped(call) : execute_files(&md_files,call);

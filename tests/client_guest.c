@@ -2,6 +2,7 @@
 #include "test_directory_entries.h"
 #include "test_fd_count.h"
 #include "test_tmpfile.h"
+#include <assert.h>
 #include <errno.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -24,6 +25,7 @@
 #include <linux/netlink.h>
 #include <linux/capability.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/syscall.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -226,6 +228,51 @@ static int private_loopback(void) {
     return 0;
 }
 
+static const struct sockaddr_un bus={.sun_family=AF_UNIX,.sun_path="/tmp/private-network-bus"};
+static const struct sockaddr_un local_bus={.sun_family=AF_UNIX,.sun_path="/tmp/private-network-local-bus"};
+static int offline_exec(const char *program) {
+    /* A system service inherits the filesystem, not the bus's netns. */
+    int listener=socket(AF_UNIX,SOCK_STREAM|SOCK_NONBLOCK,0);
+    assert(listener>=0 && !bind(listener,(const void *)&bus,sizeof(bus)) && !listen(listener,1));
+    char number[32];
+    snprintf(number,sizeof(number),"%d",listener);
+    assert(!unshare(CLONE_NEWNET));
+    execl(program,program,"offline-socket",number,(char *)NULL);
+    perror("private exec"); return 1;
+}
+static int offline_socket(int listener) {
+    const int types[]={SOCK_STREAM,SOCK_DGRAM,SOCK_SEQPACKET};
+    for (unsigned i=0;i<sizeof(types)/sizeof(*types);i++) for (int p=0;p<=1;p++) {
+        int fd=socket(AF_UNIX,types[i]|SOCK_NONBLOCK|SOCK_CLOEXEC,p ? PF_UNIX : 0);
+        if (fd<0) { fprintf(stderr,"private AF_UNIX type=%d protocol=%d: %s\n",types[i],p,strerror(errno)); return 1; }
+        /* Exec used a private receiver. A guest must get a fresh socket,
+         * never that already bound or connected service descriptor. */
+        assert(fcntl(fd,F_GETFD)==FD_CLOEXEC && (fcntl(fd,F_GETFL)&O_NONBLOCK));
+        struct sockaddr_un name;
+        socklen_t size=sizeof(name);
+        assert(!getsockname(fd,(void *)&name,&size) && size==offsetof(struct sockaddr_un,sun_path));
+        size=sizeof(name);
+        assert(getpeername(fd,(void *)&name,&size)<0 && errno==ENOTCONN);
+        assert(!close(fd));
+    }
+    assert(socket(AF_UNIX,SOCK_STREAM,42)<0 && errno==EPROTONOSUPPORT);
+    int client=socket(AF_UNIX,SOCK_STREAM|SOCK_CLOEXEC,0),enabled=1;
+    assert(client>=0 && !setsockopt(client,SOL_SOCKET,SO_PASSCRED,&enabled,sizeof(enabled)));
+    assert(!connect(client,(const void *)&bus,sizeof(bus)));
+    int peer=accept4(listener,NULL,NULL,SOCK_CLOEXEC);
+    char byte;
+    assert(peer>=0 && send(peer,"x",1,0)==1 && recv(client,&byte,1,MSG_DONTWAIT)==1 && byte=='x');
+    assert(!close(peer) && !close(client) && !close(listener) && !unlink(bus.sun_path));
+    int local=socket(AF_UNIX,SOCK_SEQPACKET,PF_UNIX);
+    int next=socket(AF_UNIX,SOCK_SEQPACKET,0);
+    assert(local>=0 && next>=0 && !bind(local,(const void *)&local_bus,sizeof(local_bus)) && !listen(local,1));
+    assert(!connect(next,(const void *)&local_bus,sizeof(local_bus)));
+    peer=accept4(local,NULL,NULL,SOCK_CLOEXEC);
+    assert(peer>=0 && send(next,"y",1,0)==1 && recv(peer,&byte,1,0)==1 && byte=='y');
+    assert(!close(peer) && !close(next) && !close(local) && !unlink(local_bus.sun_path));
+    puts("PASS offline exec: fresh Unix sockets, local services and cross-namespace pathname IPC");
+    return 0;
+}
 static int inherited_umask(const char *value) {
     char *end;
     unsigned long expected = strtoul(value, &end, 8);
@@ -311,20 +358,8 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && !strncmp(argv[1], "umask=", 6)) return inherited_umask(argv[1] + 6);
     if (argc==2 && !strcmp(argv[1],"private-loopback")) return private_loopback();
-    if (argc==2 && !strcmp(argv[1],"offline-exec")) {
-        if (unshare(CLONE_NEWNET)) { perror("private network"); return 1; }
-        execl(argv[0],argv[0],"offline-socket",NULL);
-        perror("private exec"); return 1;
-    }
-    if (argc==2 && !strcmp(argv[1],"offline-socket")) {
-        /* Exec just used this exact receiver in a private table. Once the
-         * guest has entered, an offline namespace admits datagrams only. */
-        int fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_NONBLOCK|SOCK_CLOEXEC,0);
-        if (fd>=0) { close(fd); fputs("guest received a private receiver\n",stderr); return 1; }
-        if (errno!=EPROTONOSUPPORT) { perror("offline socket"); return 1; }
-        puts("PASS offline exec: guest seqpacket denied");
-        return 0;
-    }
+    if (argc==2 && !strcmp(argv[1],"offline-exec")) return offline_exec(argv[0]);
+    if (argc==3 && !strcmp(argv[1],"offline-socket")) return offline_socket(atoi(argv[2]));
     if (argc>=3 && !strcmp(argv[1],"exec-filter-pressure")) return exec_filter_pressure(argv+2);
     if (argc==2 && (!strcmp(argv[1],"descriptor-batches") || !strcmp(argv[1],"mixed-descriptors"))) {
         int mixed=!strcmp(argv[1],"mixed-descriptors");

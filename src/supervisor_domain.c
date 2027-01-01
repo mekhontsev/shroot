@@ -394,10 +394,6 @@ int domain_call(struct thread *t,const struct seccomp_data *call,struct user_pt_
             execution_begin(t,call,r,"network-call-mask");
             return 1;
         }
-        if ((policy&MD_DISPATCH_OFFLINE_SOCKET) && (nr==SYS_bind || nr==SYS_connect || nr==SYS_listen
-                || (nr==SYS_setsockopt && (int)call->args[1]==SOL_SOCKET && (int)call->args[2]==SO_PASSCRED))) {
-            return_value(t,r,-EOPNOTSUPP); return 1;
-        }
     }
     if (nr == SYS_unshare) {
         if (t->phase==DISPATCHING && t->execution.request.nr==SYS_close_range
