@@ -691,19 +691,21 @@ static atomic_int listener_timeout;
 static int startup_gate=-1;
 static _Thread_local int startup_waits;
 static _Thread_local int64_t first_deadline;
-static int device_reached=-1,device_continue=-1;
+static int device_reached=-1;
 static _Thread_local int device_wait;
+long __real_md_event_wait_fd(int,short,int64_t);
 static void gate_write(int fd) {
     uint64_t value=1;
     assert(write(fd,&value,sizeof(value))==sizeof(value));
 }
 static void gate_read(int fd) {
     uint64_t value;
+    assert(!__real_md_event_wait_fd(fd,POLLIN,md_event_now()+30000000000LL));
     assert(read(fd,&value,sizeof(value))==sizeof(value) && value==1);
 }
 static void device_gate(void) {
     if (device_reached<0) return;
-    gate_write(device_reached); gate_read(device_continue);
+    gate_write(device_reached); gate_read(startup_gate);
 }
 struct md_provider_tree *__real_md_device_tree_new(int,int);
 struct md_provider_tree *__wrap_md_device_tree_new(int parent,int hide) {
@@ -713,10 +715,11 @@ int __real_md_fuse_device_node(struct md_control_file *);
 int __wrap_md_fuse_device_node(struct md_control_file *out) {
     device_gate(); return __real_md_fuse_device_node(out);
 }
-long __real_md_event_wait_fd(int,short,int64_t);
 long __wrap_md_event_wait_fd(int fd,short events,int64_t deadline) {
+    /* Release the listener only after wait_ready samples initial progress.
+     * Each retry then releases the worker from the preceding device gate. */
+    if (startup_waits==1 || device_wait) gate_write(startup_gate);
     if (device_wait) {
-        if (device_wait>1) gate_write(device_continue);
         if (device_wait<3) {
             gate_read(device_reached); ++device_wait;
             return -ETIMEDOUT;
@@ -725,8 +728,6 @@ long __wrap_md_event_wait_fd(int fd,short events,int64_t deadline) {
     }
     if (startup_waits==1) {
         startup_waits=2; first_deadline=deadline;
-        uint64_t one=1;
-        assert(write(startup_gate,&one,sizeof(one))==sizeof(one));
         /* Deliver the first deadline after real startup progress. Waiting
          * does not consume the ready FD; the retry must still observe it. */
         long r=__real_md_event_wait_fd(fd,events,deadline);
@@ -737,8 +738,7 @@ long __wrap_md_event_wait_fd(int fd,short events,int64_t deadline) {
 }
 int __real_md_fs_listener_bind(const char *);
 int __wrap_md_fs_listener_bind(const char *endpoint) {
-    if (startup_gate>=0)
-        assert(!__real_md_event_wait_fd(startup_gate,POLLIN,md_event_now()+30000000000LL));
+    if (startup_gate>=0) gate_read(startup_gate);
     return atomic_exchange(&listener_timeout,0) ? -ETIMEDOUT : __real_md_fs_listener_bind(endpoint);
 }
 static void worker_start_failure(const char *store) {
@@ -770,16 +770,14 @@ static void worker_start_failure(const char *store) {
     startup_waits=1;
     assert(!md_fs_worker_start(store,endpoint,NULL,NULL,NULL,NULL,&worker));
     assert(!startup_waits && !md_fs_worker_stop(worker));
-    assert(!close(startup_gate)); startup_gate=-1;
     /* Observe two real phases on either side of publishing the portable nodes.
      * Neither elapsed wall time nor worker scheduling decides the result. */
-    device_reached=eventfd(0,EFD_CLOEXEC); device_continue=eventfd(0,EFD_CLOEXEC);
-    assert(device_reached>=0 && device_continue>=0);
+    device_reached=eventfd(0,EFD_CLOEXEC|EFD_NONBLOCK); assert(device_reached>=0);
     device_wait=1;
     int r=md_fs_worker_start(store,endpoint,NULL,NULL,NULL,NULL,&worker);
     assert(!r && !device_wait && !md_fs_worker_stop(worker));
-    assert(!close(device_reached) && !close(device_continue));
-    device_reached=device_continue=-1;
+    assert(!close(device_reached) && !close(startup_gate));
+    device_reached=startup_gate=-1;
     assert(md_test_open_fds()==before);
     char mounts[PATH_MAX];
     assert(snprintf(mounts,sizeof(mounts),"%s/mounts",store)<PATH_MAX);
